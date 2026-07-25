@@ -78,6 +78,16 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     feed = load_feed(Path(args.feed))
     result = plan(feed=feed, policy=policy, health={}, now=datetime.now(timezone.utc))
+
+    # Warning: never write a refused result. `plan` returns an empty
+    # config with the refusal, so an unconditional write replaced the
+    # Generated Config with an empty model list. Ticket 10 owns the
+    # full safety rail; this gate is the minimum that stops a known
+    # bad write.
+    if result.refusal is not None:
+        print(redact(f"Refused to write: {result.refusal}", mapping), file=sys.stderr)
+        return 1
+
     out_path = Path(args.out)
     write_config(result.config, out_path)
 

@@ -139,8 +139,17 @@ def _passes_baseline(offering: Offering) -> bool:
 def _admit_offering(offering, policy: Policy, candidates: list[str]) -> bool:
     """Apply the quality gate. Return whether the Offering is admitted.
 
-    An Offering with no score is a Candidate: recorded in `candidates`,
-    admitted only when Policy's `approved_candidates` names it.
+    An Offering with no score is a Candidate. Policy's
+    `approved_candidates` admits it. An Offering the Policy does not
+    name is recorded in `candidates`, which the report prints as
+    "awaiting approval".
+
+    Warning: do not record an approved Candidate in `candidates`. It
+    waits for nothing. `PlanReport.candidates` states this contract,
+    and `cli.cmd_generate` prints the list under "Candidates awaiting
+    approval". An earlier version appended every unscored Offering, so
+    the operator read 19 already-approved Offerings as still awaiting a
+    decision.
 
     This reads `offering.coding_score` only, never `capabilities`. The
     spec's "Selection" section explains why the `coding` capability
@@ -154,8 +163,10 @@ def _admit_offering(offering, policy: Policy, candidates: list[str]) -> bool:
     """
     score = offering.coding_score
     if score is None:
+        if offering.id in policy.approved_candidates:
+            return True
         candidates.append(offering.id)
-        return offering.id in policy.approved_candidates
+        return False
     return score >= policy.quality.minimum_coding_score
 
 
@@ -167,15 +178,29 @@ def _is_sunsetting(offering: Offering, record: OfferingHealth | None) -> bool:
     Feed gives the warning (`availability.status`); the Probe decides
     whether the Offering still works.
 
-    "Still works" is read from Health State when Health State holds a
-    record for this Offering: `record.last_success_at is not None`
-    means it has answered at least once. Staleness is judged on
+    "Still works" is read from OUR Health State only. The Offering is
+    Sunsetting when Health State holds a record for it and
+    `record.last_success_at is not None`, which means our own Probe
+    answered at least once. Staleness is judged on
     `record.last_success_at`, never `record.last_attempt_at`: the
     latter advances on a failing attempt too, so reading it instead
     could mistake a live-but-failing Offering for a working one. An
-    Offering with a record that has never answered is not Sunsetting —
-    the rule keeps working capacity, it is not a route in for a model
-    that has never worked.
+    Offering with no record, or with a record that has never answered,
+    is not Sunsetting — the rule keeps working capacity, it is not a
+    route in for a model that the Feed disowns.
+
+    Warning: do not fall back to the Feed's own
+    `availability.last_success_at`. An earlier version did, and
+    correction 6 in `.scratch/maintainer-v1/spec-corrections.md`
+    settled it as wrong. Two reasons. First, the spec states that every
+    availability fact in the Feed is observed with the Feed owner's
+    credentials, so it never shows that this operator can call the
+    Offering. Second, the field does not discriminate: all 1164
+    Offerings in `tests/fixtures/feed-audited.json` and all 1163 in
+    `tests/fixtures/feed-current.json` carry a non-null value. The
+    fallback therefore reduced to "the Feed says the Offering leaves",
+    and it let a `hidden` Offering bypass the visibility filter on the
+    Feed's word alone.
 
     This function does not read `record.excluded`. The ordinary
     Excluded check runs separately in `plan`, after Selection, and
@@ -186,24 +211,17 @@ def _is_sunsetting(offering: Offering, record: OfferingHealth | None) -> bool:
     worked), and the ordinary check, not this one, is what removes it
     once `record.excluded` is `True`.
 
-    Health State starts empty on the first run, so no Offering yet has
-    a record on that run. Falling back to "never Sunsetting" until the
-    first Probe would silently drop the four OpenCode Go Offerings this
-    operator runs today, which the ticket requires to appear on that
-    very run. So, with no Health State record, fall back to the Feed's
-    own `availability.last_success_at`: a genuine observation the Feed
-    owner made (not an attempt count), and the exact field that stays
-    populated for those four Offerings once their status flips to
-    `retired` (see `.scratch/maintainer-v1/spec-corrections.md` and
-    `tests/fixtures/feed-current.json`). `last_checked_at` is never
-    read here either, for the Feed's own record, for the same reason:
-    it advances on every collector run, including a failed one.
+    Health State starts empty on the first run, so no Offering is
+    Sunsetting on that run. That is the correct result. A Sunsetting
+    Offering that is also `hidden` therefore appears only after our own
+    Prober records a success for it. Seed Health State to test the rule
+    (see `tests/test_quality_and_sunsetting.py`).
     """
     if offering.availability_status not in _LEAVING_AVAILABILITY_STATUSES:
         return False
-    if record is not None:
-        return record.last_success_at is not None
-    return offering.availability.get("last_success_at") is not None
+    if record is None:
+        return False
+    return record.last_success_at is not None
 
 
 def plan(
@@ -255,6 +273,24 @@ def plan(
     # Declared/Discovered Alias collision below, and to name the
     # Declared side of the report when one is found.
     declared_by_alias = {d.alias: d for d in policy.declared}
+
+    # Two Declared Offerings that claim one Alias collide too. litellm
+    # reads the two entries as one load-balancing group and splits
+    # traffic between two different models (docs/gotchas.md, "Duplicate
+    # model_name values do not raise an error"). `supersedes` cannot
+    # resolve this pair, because it names a Discovered Offering, so the
+    # refusal tells the operator to rename one side.
+    if len(declared_by_alias) != len(policy.declared):
+        seen: set[str] = set()
+        for declared in policy.declared:
+            if declared.alias in seen:
+                refusal = (
+                    f"Alias collision on {declared.alias!r}: two Declared "
+                    "Offerings in Policy both claim it. Give one of the two "
+                    "a different Alias."
+                )
+                return PlanResult(config={}, report=PlanReport(), refusal=refusal)
+            seen.add(declared.alias)
 
     # Declared Offerings pass through verbatim. The Feed does not
     # publish them, so no selection, translation or naming rule applies.

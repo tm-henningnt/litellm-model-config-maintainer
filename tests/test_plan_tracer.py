@@ -10,16 +10,23 @@ either.
 
 from __future__ import annotations
 
+import builtins
+import copy
+import json
+import os
+import socket
+import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 import yaml
 
-from litellm_maintainer.feed import load_feed
+from litellm_maintainer.feed import load_feed, parse_feed
 from litellm_maintainer.generate import HEADER, render_config, write_config
 from litellm_maintainer.plan import plan
-from litellm_maintainer.policy import load_policy
+from litellm_maintainer.policy import load_policy, parse_policy
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FEED_PATH = FIXTURES / "feed-audited.json"
@@ -89,38 +96,153 @@ def _offering(feed, offering_id: str):
 
 
 # --- The baseline filter --------------------------------------------
+#
+# Warning: do not write these against a real Offering in
+# `feed-audited.json`. Every Offering there that fails the baseline
+# also fails the pricing filter or the quality gate, so such a test
+# passes with the baseline filter deleted. Mutation testing on
+# 2026-07-25 proved it: removing `_passes_baseline` from `plan` broke
+# no test. Each test below uses a synthetic Offering whose only fault
+# is its capability list.
 
 
-def test_an_offering_without_tool_use_does_not_appear(feed, policy):
-    offering_id = "openrouter:google/gemini-3.1-flash-lite-image"
-    offering = _offering(feed, offering_id)
-    assert "tool_use" not in offering.capabilities
+def _baseline_feed(*, capabilities: tuple[str, ...]):
+    """A one-Offering Feed. The Offering passes every filter but the
+    baseline: it is listed, available, scores 90, and sits on a
+    provider the Policy below takes whole with no pricing filter.
+    """
+    raw = {
+        "schema_version": "test",
+        "providers": [
+            {
+                "id": "opencode-go",
+                "name": "OpenCode Go",
+                "default_base_url": "https://opencode-go.example/v1",
+                "authentication": {},
+            }
+        ],
+        "models": [
+            {
+                "id": "opencode-go:baseline-subject",
+                "provider": {"id": "opencode-go"},
+                "provider_model_id": "baseline-subject",
+                "capabilities": list(capabilities),
+                "endpoint": {
+                    "base_url": "https://opencode-go.example/v1",
+                    "model": "baseline-subject",
+                },
+                "pricing": {"kind": "subscription_included"},
+                "availability": {
+                    "status": "available",
+                    "last_checked_at": "2026-07-25T00:00:00Z",
+                    "last_success_at": "2026-07-25T00:00:00Z",
+                    "stale_after_seconds": 86400,
+                },
+                "quality": {"coding_score": 90},
+                "policy": {"visibility": "listed", "tags": []},
+            }
+        ],
+    }
+    return parse_feed(raw)
 
+
+def _baseline_policy():
+    return parse_policy(
+        {
+            "providers": {"opencode-go": {"mode": "all"}},
+            "quality": {"minimum_coding_score": 18},
+            "approved_candidates": [],
+            "naming": {
+                "alias_prefix": "claude-",
+                "provider_labels": {"opencode-go": "opencode-go"},
+                "alias_overrides": {},
+            },
+            "withheld": {},
+            "declared": [],
+            "pacing": {"default": {"concurrency": 1, "minimum_interval_seconds": 1}},
+            "schedule": {
+                "enabled": True,
+                "interval_minutes": 60,
+                "require_proxy": True,
+                "maximum_staleness_hours": 24,
+            },
+            "safety": {"maximum_removal_share": 0.25, "snapshot_count": 10},
+        }
+    )
+
+
+def test_an_offering_that_clears_the_baseline_does_appear():
+    """The control. Without this, a test that asserts absence proves
+    only that the builder above is broken."""
     now = datetime(2026, 7, 25, tzinfo=timezone.utc)
-    result = plan(feed=feed, policy=policy, health={}, now=now)
-    admitted_ids = set(result.report.admitted)
-    assert offering_id not in admitted_ids
+    result = plan(
+        feed=_baseline_feed(capabilities=("chat", "tool_use")),
+        policy=_baseline_policy(),
+        health={},
+        now=now,
+    )
+    assert result.report.admitted == ("opencode-go:baseline-subject",)
+
+
+def test_an_offering_without_tool_use_does_not_appear():
+    now = datetime(2026, 7, 25, tzinfo=timezone.utc)
+    result = plan(
+        feed=_baseline_feed(capabilities=("chat", "reasoning")),
+        policy=_baseline_policy(),
+        health={},
+        now=now,
+    )
+    assert result.report.admitted == ()
+    assert result.report.candidates == ()
 
 
 @pytest.mark.parametrize(
-    "offering_id, excluded_capability",
+    "excluded_capability",
     [
-        ("gemini:gemini-2.5-flash-image", "image_generation"),
-        ("qwencloud:qwen3-tts-vd-2026-01-26", "text_to_speech"),
-        ("qwencloud:fun-asr-mtl", "speech_to_text"),
-        ("gemini:gemini-embedding-001", "embeddings"),
+        "image_generation",
+        "text_to_speech",
+        "speech_to_text",
+        "video_generation",
+        "embeddings",
+        "moderation",
+        "safety",
     ],
 )
-def test_an_offering_with_an_excluded_capability_does_not_appear(
-    feed, policy, offering_id, excluded_capability
-):
-    offering = _offering(feed, offering_id)
-    assert excluded_capability in offering.capabilities
-
+def test_an_offering_with_an_excluded_capability_does_not_appear(excluded_capability):
     now = datetime(2026, 7, 25, tzinfo=timezone.utc)
-    result = plan(feed=feed, policy=policy, health={}, now=now)
-    admitted_ids = set(result.report.admitted)
-    assert offering_id not in admitted_ids
+    result = plan(
+        feed=_baseline_feed(capabilities=("chat", "tool_use", excluded_capability)),
+        policy=_baseline_policy(),
+        health={},
+        now=now,
+    )
+    assert result.report.admitted == ()
+
+
+def test_vision_is_not_an_excluded_capability():
+    """`vision` accepts an image; `image_generation` produces one. The
+    two are different, and several admitted Offerings carry `vision`."""
+    now = datetime(2026, 7, 25, tzinfo=timezone.utc)
+    result = plan(
+        feed=_baseline_feed(capabilities=("chat", "tool_use", "vision")),
+        policy=_baseline_policy(),
+        health={},
+        now=now,
+    )
+    assert result.report.admitted == ("opencode-go:baseline-subject",)
+
+
+def test_the_named_offerings_in_the_audited_snapshot_lack_tool_use(feed):
+    """The rule matters against the real Feed too: these Offerings do
+    lack `tool_use`. They are kept out of the config above by other
+    filters as well, which is why the rule itself needs the synthetic
+    tests above."""
+    for offering_id in (
+        "openrouter:google/gemini-3.1-flash-lite-image",
+        "qwencloud:qwen3-tts-vd-2026-01-26",
+        "qwencloud:fun-asr-mtl",
+    ):
+        assert "tool_use" not in _offering(feed, offering_id).capabilities
 
 
 # --- The generic OpenCode Go translation rule ------------------------
@@ -200,9 +322,31 @@ def test_generated_opencode_go_entries_match_the_frozen_config_with_one_differen
         assert generated_params["api_key"] == frozen_params["api_key"], model_name
 
 
-def test_the_two_502ing_offerings_stay_withheld(generated_entries):
+def test_the_two_502ing_offerings_stay_withheld(feed, policy, generated_entries):
+    """Both are Withheld in the operator's Policy after consistent 502
+    gateway errors.
+
+    Warning: absence alone proves nothing here. Both Offerings also
+    carry no coding score, so the Candidate path would keep them out
+    even with the Withheld filter deleted — mutation testing on
+    2026-07-25 showed this test passing with that filter removed. So
+    approve both as Candidates first. Then Withheld is the only rule
+    left that can keep them out.
+    """
+    withheld_ids = ("opencode-go:mimo-v2-omni", "opencode-go:mimo-v2-pro")
+    for offering_id in withheld_ids:
+        assert offering_id in policy.withheld
+
     assert "claude-opencode-go-mimo-v2-omni" not in generated_entries
     assert "claude-opencode-go-mimo-v2-pro" not in generated_entries
+
+    approved = replace(
+        policy, approved_candidates=tuple(policy.approved_candidates) + withheld_ids
+    )
+    now = datetime(2026, 7, 25, tzinfo=timezone.utc)
+    result = plan(feed=feed, policy=approved, health={}, now=now)
+    for offering_id in withheld_ids:
+        assert offering_id not in result.report.admitted, offering_id
 
 
 # --- Purity -----------------------------------------------------------
@@ -222,3 +366,65 @@ def test_plan_writes_nothing(feed, policy, tmp_path, monkeypatch):
     now = datetime(2026, 7, 25, tzinfo=timezone.utc)
     plan(feed=feed, policy=policy, health={}, now=now)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_plan_opens_no_file_reads_no_clock_and_reads_no_environment(feed, policy, monkeypatch):
+    """`plan` is pure (the brief, "Package layout"). Replace every
+    input-output entry point with a call that fails, then run it.
+    """
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(f"plan performed input or output: {args!r}")
+
+    monkeypatch.setattr(builtins, "open", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(time, "time", forbidden)
+    monkeypatch.setattr(os, "getenv", forbidden)
+    monkeypatch.setattr(os, "environ", _FailingEnviron())
+
+    now = datetime(2026, 7, 25, tzinfo=timezone.utc)
+    result = plan(feed=feed, policy=policy, health={}, now=now)
+    assert result.config["model_list"]
+
+
+class _FailingEnviron(dict):
+    def __getitem__(self, key):
+        raise AssertionError(f"plan read the environment: {key!r}")
+
+    def get(self, key, default=None):
+        raise AssertionError(f"plan read the environment: {key!r}")
+
+
+def test_plan_does_not_mutate_the_feed_document_or_the_policy(policy):
+    """A shared mutable input is a real hazard: the Generator runs
+    `plan` more than once per process. Compare a deep copy of both
+    inputs before and after.
+    """
+    with open(FEED_PATH) as f:
+        raw = json.load(f)
+    raw_before = copy.deepcopy(raw)
+    policy_before = copy.deepcopy(policy)
+
+    now = datetime(2026, 7, 25, tzinfo=timezone.utc)
+    plan(feed=parse_feed(raw), policy=policy, health={}, now=now)
+
+    assert raw == raw_before
+    assert policy == policy_before
+
+
+def test_editing_one_result_does_not_change_the_next_run(feed, policy):
+    """No entry shares a mutable object with Policy or with a later
+    run."""
+    now = datetime(2026, 7, 25, tzinfo=timezone.utc)
+    first = plan(feed=feed, policy=policy, health={}, now=now)
+    first.config["model_list"][0]["litellm_params"]["model"] = "poisoned/model"
+
+    second = plan(feed=feed, policy=policy, health={}, now=now)
+
+    assert all(
+        entry["litellm_params"].get("model") != "poisoned/model"
+        for entry in second.config["model_list"]
+    )
+    assert all(
+        declared.litellm_params.get("model") != "poisoned/model" for declared in policy.declared
+    )

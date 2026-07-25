@@ -36,9 +36,9 @@ NOW = datetime(2026, 7, 25, tzinfo=timezone.utc)
 
 # The four OpenCode Go Offerings the operator runs today, marked
 # `retired` and `hidden` in `feed-current.json`. Verified directly
-# against the fixture (see the ticket report): none of the four
-# carries the `coding` capability flag, and each carries a
-# Feed-recorded `availability.last_success_at`.
+# against the fixture: none of the four carries the `coding`
+# capability flag. Each is Sunsetting only when OUR Health State
+# records it as working (spec-corrections.md, correction 6).
 SUNSETTING_OFFERING_IDS = {
     "opencode-go:glm-5",
     "opencode-go:kimi-k2.5",
@@ -220,10 +220,30 @@ def test_an_unscored_offering_carrying_the_coding_flag_is_still_a_candidate_not_
     assert "opencode-go:unscored-with-flag" not in result.report.admitted
 
 
+def _health_recorded_working(offering_ids) -> dict[str, OfferingHealth]:
+    """Health State that records each Offering as working.
+
+    The audit called all four OpenCode Go Offerings directly on
+    2026-07-25 and each returned a completion (spec, "Availability is a
+    warning, not a verdict"). This states that measurement as our own
+    Health State, which is the only evidence the Sunsetting rule
+    accepts (spec-corrections.md, correction 6).
+    """
+    return {
+        offering_id: OfferingHealth(
+            excluded=False,
+            last_success_at=datetime(2026, 7, 25, 4, tzinfo=timezone.utc),
+            last_attempt_at=datetime(2026, 7, 25, 4, tzinfo=timezone.utc),
+        )
+        for offering_id in offering_ids
+    }
+
+
 def test_the_four_sunsetting_offerings_the_operator_runs_lack_the_coding_flag_and_still_appear(
     feed_current, operator_policy
 ):
-    result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
+    health = _health_recorded_working(SUNSETTING_OFFERING_IDS)
+    result = plan(feed=feed_current, policy=operator_policy, health=health, now=NOW)
 
     for offering_id in SUNSETTING_OFFERING_IDS:
         offering = feed_current.offering(offering_id)
@@ -290,9 +310,9 @@ def test_an_offering_recorded_as_working_which_the_feed_now_reports_leaving_is_k
 
 
 def test_an_offering_that_has_never_worked_does_not_become_sunsetting():
-    """`status=retired` alone is not enough. No Health State record and
-    no Feed-recorded `last_success_at` means no evidence it ever
-    worked, so it stays an ordinary (non-Sunsetting) Offering. It is
+    """`status=retired` alone is not enough. No Health State record
+    means no evidence WE ever called it, so it stays an ordinary
+    (non-Sunsetting) Offering. It is
     `listed` here, so it is still admitted through the ordinary path —
     Sunsetting is not why it appears."""
     feed = _feed_with(
@@ -336,6 +356,171 @@ def test_a_sunsetting_offering_that_stops_answering_is_excluded_by_the_ordinary_
     assert "opencode-go:sunsetting-then-fails" not in result.report.admitted
     assert "opencode-go:sunsetting-then-fails" in result.report.excluded
     assert "opencode-go:sunsetting-then-fails" not in result.report.sunsetting
+
+
+def test_the_feeds_own_success_record_does_not_make_an_offering_sunsetting(feed_current):
+    """Correction 6. The Feed observes availability with its owner's
+    credentials, so its `last_success_at` never shows that WE can call
+    the Offering. With empty Health State no Offering is Sunsetting,
+    and a `hidden` one does not bypass the visibility filter.
+
+    The field also discriminates nothing: every Offering in both pinned
+    fixtures carries a non-null value. A rule that read it would reduce
+    to "the Feed says the Offering leaves".
+    """
+    for offering_id in SUNSETTING_OFFERING_IDS:
+        offering = feed_current.offering(offering_id)
+        assert offering.availability["last_success_at"] is not None, offering_id
+        assert offering.visibility == "hidden", offering_id
+
+    result = plan(feed=feed_current, policy=_operator_like_policy(), health={}, now=NOW)
+
+    assert result.report.sunsetting == ()
+    for offering_id in SUNSETTING_OFFERING_IDS:
+        assert offering_id not in result.report.admitted, offering_id
+
+
+def test_every_offering_in_both_pinned_feeds_carries_a_feed_success_timestamp(feed_current):
+    """Pin the fact correction 6 rests on. If a future Feed revision
+    starts publishing a null `availability.last_success_at`, this test
+    fails and the reasoning in correction 6 must be re-read.
+    """
+    null_count = sum(
+        1 for o in feed_current.offerings if o.availability.get("last_success_at") is None
+    )
+    assert null_count == 0
+
+
+def _operator_like_policy():
+    """A Policy that takes every OpenCode Go Offering the operator runs.
+
+    Built here rather than read from the operator's file, so this test
+    states its own selection and cannot drift with a Policy edit.
+    """
+    return parse_policy(
+        _policy_raw(
+            providers={"opencode-go": {"mode": "named", "models": sorted(SUNSETTING_OFFERING_IDS)}},
+            approved_candidates=sorted(SUNSETTING_OFFERING_IDS),
+        )
+    )
+
+
+def test_a_sunsetting_offering_still_passes_every_other_filter(feed_current):
+    """The bypass skips the visibility check and nothing else.
+
+    Withhold each of the four, seed Health State as working, and none
+    appears. A bypass that skipped more than visibility would show up
+    here.
+    """
+    policy = parse_policy(
+        _policy_raw(
+            providers={"opencode-go": {"mode": "named", "models": sorted(SUNSETTING_OFFERING_IDS)}},
+            approved_candidates=sorted(SUNSETTING_OFFERING_IDS),
+            withheld={offering_id: "under review" for offering_id in SUNSETTING_OFFERING_IDS},
+        )
+    )
+    health = _health_recorded_working(SUNSETTING_OFFERING_IDS)
+    result = plan(feed=feed_current, policy=policy, health=health, now=NOW)
+
+    assert result.report.admitted == ()
+    assert result.report.sunsetting == ()
+
+
+def test_a_sunsetting_offering_below_the_quality_threshold_does_not_appear():
+    """The quality gate still applies to a Sunsetting Offering."""
+    feed = _feed_with(
+        _offering_raw(
+            id="opencode-go:leaving-and-weak",
+            provider_model_id="leaving-and-weak",
+            coding_score=2,
+            status="retired",
+            visibility="hidden",
+        )
+    )
+    health = _health_recorded_working(["opencode-go:leaving-and-weak"])
+    result = plan(feed=feed, policy=_policy(), health=health, now=NOW)
+
+    assert result.report.admitted == ()
+    assert result.report.sunsetting == ()
+
+
+def test_a_sunsetting_offering_without_tool_use_does_not_appear():
+    """The baseline capability filter still applies to a Sunsetting
+    Offering."""
+    feed = _feed_with(
+        _offering_raw(
+            id="opencode-go:leaving-no-tool-use",
+            provider_model_id="leaving-no-tool-use",
+            coding_score=90,
+            status="retired",
+            visibility="hidden",
+            capabilities=("chat",),
+        )
+    )
+    health = _health_recorded_working(["opencode-go:leaving-no-tool-use"])
+    result = plan(feed=feed, policy=_policy(), health=health, now=NOW)
+
+    assert result.report.admitted == ()
+
+
+# --- What the report says about a Candidate -------------------------------
+
+
+def test_an_approved_candidate_is_not_reported_as_awaiting_approval():
+    """`report.candidates` is the "awaiting approval" list. An approved
+    Candidate waits for nothing, so it must not appear there. The CLI
+    prints this list under that heading."""
+    feed = _feed_with(
+        _offering_raw(id="opencode-go:approved", provider_model_id="approved", coding_score=None),
+        _offering_raw(id="opencode-go:waiting", provider_model_id="waiting", coding_score=None),
+    )
+    policy = _policy(approved_candidates=["opencode-go:approved"])
+    result = plan(feed=feed, policy=policy, health={}, now=NOW)
+
+    assert result.report.candidates == ("opencode-go:waiting",)
+    assert "opencode-go:approved" in result.report.admitted
+
+
+def test_a_withheld_unscored_offering_is_not_reported_as_awaiting_approval():
+    """Withheld and Candidate are two different states. The operator
+    already declined a Withheld Offering, so asking them to approve it
+    would be wrong. Withheld is therefore checked before the quality
+    gate."""
+    feed = _feed_with(
+        _offering_raw(
+            id="opencode-go:withheld-unscored",
+            provider_model_id="withheld-unscored",
+            coding_score=None,
+        )
+    )
+    policy = _policy(withheld={"opencode-go:withheld-unscored": "billing unclear"})
+    result = plan(feed=feed, policy=policy, health={}, now=NOW)
+
+    assert result.report.candidates == ()
+    assert result.report.admitted == ()
+
+
+def test_an_excluded_unscored_offering_is_reported_as_excluded_not_as_a_candidate():
+    feed = _feed_with(
+        _offering_raw(
+            id="opencode-go:excluded-unscored",
+            provider_model_id="excluded-unscored",
+            coding_score=None,
+        )
+    )
+    health = {
+        "opencode-go:excluded-unscored": OfferingHealth(
+            excluded=True,
+            reason="gone",
+            bucket="gone",
+            last_attempt_at=datetime(2026, 7, 24, tzinfo=timezone.utc),
+            failure_count=1,
+        )
+    }
+    result = plan(feed=feed, policy=_policy(), health=health, now=NOW)
+
+    assert result.report.excluded == ("opencode-go:excluded-unscored",)
+    assert result.report.candidates == ()
 
 
 def test_staleness_is_judged_on_last_success_at_never_on_last_attempt_at():

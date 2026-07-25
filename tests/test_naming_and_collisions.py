@@ -295,6 +295,29 @@ def test_a_declared_offering_wins_but_still_stops_the_run_without_supersedes():
     assert result.config == {}
 
 
+def test_two_declared_offerings_sharing_an_alias_stop_the_run():
+    """litellm reads two entries with one `model_name` as a load-
+    balancing group and splits traffic between two different models
+    (docs/gotchas.md, "Duplicate model_name values do not raise an
+    error"). Two Declared Offerings can produce that shape as easily as
+    a Declared/Discovered pair, so the run stops here too. `supersedes`
+    cannot resolve it: it names a Discovered Offering.
+    """
+    policy = _policy(
+        declared=[
+            {"alias": "claude-two-declared", "litellm_params": {"model": "anthropic/first"}},
+            {"alias": "claude-two-declared", "litellm_params": {"model": "anthropic/second"}},
+        ]
+    )
+    feed = _feed_with()
+
+    result = plan(feed=feed, policy=policy, health={}, now=NOW)
+
+    assert result.refusal is not None
+    assert "claude-two-declared" in result.refusal
+    assert result.config == {}
+
+
 def test_two_discovered_offerings_deriving_the_same_alias_stop_the_run():
     # Two different provider_model_ids that the mechanical rule
     # happens to derive to the same Alias. All 68 of the operator's
