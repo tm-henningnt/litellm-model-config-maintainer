@@ -11,6 +11,10 @@ snapshots/
 notes.md
 feedback.md
 
+# Issues and specs. See docs/agents/issue-tracker.md.
+# Issue text names private hosts, quotas and subscription state.
+.scratch/
+
 # Caches
 .cache/
 
