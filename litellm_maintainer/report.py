@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TextIO
 
+from litellm_maintainer.classify import GONE
 from litellm_maintainer.feed import Feed
 from litellm_maintainer.plan import PlanReport
 from litellm_maintainer.policy import Policy
@@ -211,6 +212,14 @@ def status_lines(
         record = health.get(offering_id)
         lines.append(f"  {offering_id}: {_excluded_reason_line(record)}")
 
+    lines.append(
+        f"Passthrough Auth failures (recorded, not Excluded): "
+        f"{len(report.passthrough_auth_failures)}"
+    )
+    for alias in sorted(report.passthrough_auth_failures):
+        record = health.get(alias)
+        lines.append(f"  {alias}: {_excluded_reason_line(record)}")
+
     lines.append(f"Withheld: {len(report.withheld)}")
     for offering_id in sorted(report.withheld):
         reason = policy.withheld.get(offering_id, "(no reason recorded)")
@@ -255,10 +264,22 @@ def _excluded_reason_line(record: OfferingHealth | None) -> str:
     Say plainly when there is no reset time, rather than printing an
     empty field: "no expected return" reads as a fact, a blank does
     not.
+
+    A `gone` bucket (a deprecated or removed identifier) never clears by
+    itself, so this appends a plain instruction to remove the Offering
+    from Policy instead of a return estimate (spec, "Failure
+    classification": "The report advises removal from Policy";
+    classify.py's own comment names this as the intended, and until now
+    unbuilt, behaviour). Every caller of this function already prefixes
+    its return value with the exact id or Alias Policy uses to admit
+    this Offering (`status_lines`'s "Excluded" section), so "remove it"
+    always reads next to the exact Policy key to remove.
     """
     if record is None:
         return "reason unknown (no Health State record)"
     reason = record.reason or "unknown"
+    if record.bucket == GONE:
+        return f"{reason}, gone -- remove it from Policy"
     if record.reset_at is None:
         return f"{reason}, no expected return"
     return f"{reason}, expected to return at {record.reset_at.isoformat()}"

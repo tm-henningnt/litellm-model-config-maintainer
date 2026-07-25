@@ -115,6 +115,17 @@ class PlanReport:
     `maximum_removal_share`, so the removal-share safety check does not
     catch the loss on its own.
 
+    `passthrough_auth_failures` lists a Passthrough Auth Declared
+    Offering's Alias whose quota or authentication failure Health State
+    has recorded, but which is NOT Excluded, because such a failure
+    belongs to one caller, not the Offering (CONTEXT.md, "Passthrough
+    Auth"). Story 33 found this state reached no report section at all:
+    `reduce` correctly leaves `excluded=False`, so the Alias appears in
+    no `status` section, and `notify.detect_events` fires only on
+    `needs_operator` and `gone`. A quota error stating a non-zero limit
+    classifies `self_healing`, so it was completely silent. Read `bucket`
+    and `reason` on the same `health[alias]` record for the detail.
+
     `withheld` lists a Discovered Offering id Policy's `withheld` map
     names, reached in the Feed this run. Ticket 08's integration review
     found this gap: `PlanReport` carried no field for it, so a Withheld
@@ -136,6 +147,7 @@ class PlanReport:
     candidates: tuple[str, ...] = ()
     sunsetting: tuple[str, ...] = ()
     excluded: tuple[str, ...] = ()
+    passthrough_auth_failures: tuple[str, ...] = ()
     withheld: tuple[str, ...] = ()
     withheld_stale: tuple["WithheldStaleEntry", ...] = ()
     aliases: dict[str, str] = field(default_factory=dict)
@@ -418,6 +430,24 @@ def plan(
         # itself, the only id a Declared Offering has.
         admitted.append(declared.alias)
 
+    # Story 33: a Passthrough Auth Declared Offering's quota or
+    # authentication failure is recorded (`reason`, `bucket` set) but
+    # never Excludes it (`reduce._PASSTHROUGH_EXEMPT_REASONS`). That
+    # combination -- a record with `reason` set and `excluded` still
+    # `False` -- exists only for exactly this case, so it is read
+    # straight from Health State rather than re-deriving which reasons
+    # are exempt (`reduce.py` already owns that rule).
+    passthrough_auth_failures = tuple(
+        sorted(
+            declared.alias
+            for declared in policy.declared
+            if declared.passthrough_auth
+            and (record := health.get(declared.alias)) is not None
+            and record.reason is not None
+            and not record.excluded
+        )
+    )
+
     for provider_id, rule in sorted(policy.providers.items()):
         if provider_id not in _translatable_providers():
             # No translation rule registered for this provider yet.
@@ -572,6 +602,7 @@ def plan(
         candidates=tuple(sorted(set(candidates))),
         sunsetting=tuple(sunsetting),
         excluded=tuple(excluded),
+        passthrough_auth_failures=passthrough_auth_failures,
         withheld=withheld,
         withheld_stale=withheld_stale,
         aliases=dict(aliases_by_id),

@@ -129,8 +129,9 @@ def test_health_older_than_maximum_staleness_forces_a_run_despite_a_down_proxy()
         schedule=_schedule(
             require_proxy=True, interval_minutes=60, maximum_staleness_hours=24.0
         ),
-        # The interval has not even elapsed: staleness must still win.
-        last_run_at=NOW - timedelta(minutes=5),
+        # The interval HAS elapsed here: staleness overrides the proxy
+        # requirement, never the interval (defect 1).
+        last_run_at=NOW - timedelta(minutes=60),
         proxy_up=False,
         health_age=timedelta(hours=25),
         now=NOW,
@@ -139,10 +140,55 @@ def test_health_older_than_maximum_staleness_forces_a_run_despite_a_down_proxy()
     assert "stale" in decision.reason.lower()
 
 
+def test_stale_health_does_not_run_before_the_interval_has_elapsed():
+    """Defect 1: staleness overrides the PROXY requirement, not the
+    interval. Without this rule, Health State that has never been
+    recorded (the default state on a fresh install) counts as stale on
+    every tick, so a launchd tick firing every 60 seconds would run the
+    full probe sweep on every single tick while the proxy stays down --
+    the tick storm that made a provider report
+    `Worker local total request limit reached` (docs/gotchas.md)."""
+    decision = due(
+        schedule=_schedule(
+            require_proxy=True, interval_minutes=60, maximum_staleness_hours=24.0
+        ),
+        # The interval has NOT elapsed: one minute since the last run.
+        last_run_at=NOW - timedelta(minutes=1),
+        proxy_up=False,
+        health_age=timedelta(hours=99),
+        now=NOW,
+    )
+    assert decision.run is False
+    assert "interval" in decision.reason.lower()
+
+
+def test_two_ticks_a_minute_apart_produce_at_most_one_run():
+    """A launchd tick fires far more often than the interval. Even with
+    Health State maximally stale and the proxy down throughout, two
+    ticks one minute apart must not both run."""
+    schedule = _schedule(require_proxy=True, interval_minutes=60, maximum_staleness_hours=24.0)
+
+    first = due(
+        schedule=schedule,
+        last_run_at=NOW - timedelta(minutes=1),
+        proxy_up=False,
+        health_age=timedelta(hours=99),
+        now=NOW,
+    )
+    second = due(
+        schedule=schedule,
+        last_run_at=NOW - timedelta(minutes=1),
+        proxy_up=False,
+        health_age=timedelta(hours=99),
+        now=NOW + timedelta(minutes=1),
+    )
+    assert sum(1 for decision in (first, second) if decision.run) <= 1
+
+
 def test_health_never_recorded_counts_as_stale_and_forces_a_run_despite_a_down_proxy():
     decision = due(
         schedule=_schedule(require_proxy=True, interval_minutes=60),
-        last_run_at=NOW - timedelta(minutes=5),
+        last_run_at=NOW - timedelta(minutes=60),
         proxy_up=False,
         health_age=None,
         now=NOW,
@@ -476,6 +522,142 @@ def test_run_chains_probe_then_reduce_then_plan_never_plans_alone(tmp_path: Path
     assert call_order == ["probe_offerings", "reduce", "plan"]
     written = yaml.safe_load((tmp_path / "config.yaml").read_text())
     assert [e["model_name"] for e in written["model_list"]] == ["claude-test"]
+
+
+def test_run_folds_the_observation_journal_into_health_state(tmp_path: Path, monkeypatch):
+    """Defect 2: `cmd_probe` and `cmd_run` used to pass `observations=[]`
+    to `reduce`, so a failure the proxy recorded in the Observation
+    Journal never reached Health State -- ticket 15's whole purpose,
+    stories 36, 37 and 39. A real Journal entry for an Offering Policy
+    currently declares must change the Health State this run writes."""
+    from litellm_maintainer.classify import Outcome
+    from litellm_maintainer.health import read_health
+    from litellm_maintainer.journal import append_observation
+    from litellm_maintainer.paths import health_path, journal_path
+    from litellm_maintainer.reduce import Observation
+
+    raw = _run_policy_raw(require_proxy=False)
+    raw["declared"] = [
+        {"alias": "claude-declared-test", "litellm_params": {"model": "anthropic/claude-test"}}
+    ]
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(yaml.safe_dump(raw))
+    feed_path = tmp_path / "feed.json"
+    feed_path.write_text(json.dumps({"schema_version": "test", "providers": [], "models": []}))
+    args = _run_args(policy_path, feed_path, tmp_path)
+
+    append_observation(
+        journal_path(tmp_path),
+        Observation(
+            offering_id="claude-declared-test",
+            observed_at=NOW - timedelta(minutes=1),
+            outcome=Outcome(bucket="self_healing", reset_at=None, reason="gateway_error"),
+        ),
+    )
+
+    from litellm_maintainer.prober import TransportResponse
+
+    def fake_probe_offerings(targets, *, pacing, transport, now):
+        return {}
+
+    monkeypatch.setattr(cli_module, "probe_offerings", fake_probe_offerings)
+
+    exit_code = cli_module.cmd_run(
+        args,
+        proxy_checker=lambda: True,
+        probe_transport=lambda target: None,
+        notifier=lambda message: None,
+        # Never let the post-write smoke check reach a real proxy: the
+        # test's only interest is Health State, not the smoke check.
+        smoke_transport=lambda entry: TransportResponse(
+            http_status=None, body=None, transport="not-called-in-this-test"
+        ),
+    )
+
+    assert exit_code == 0
+    written = read_health(health_path(tmp_path))
+    record = written.offerings["claude-declared-test"]
+    assert record.excluded is True
+    assert record.reason == "gateway_error"
+
+
+def test_run_refuses_an_implausibly_short_feed_the_same_way_generate_does(tmp_path: Path):
+    """Defect 5: `cmd_run` -- the SCHEDULED path, the one that runs
+    unattended -- used to load the Feed and go straight to probe and
+    plan, skipping the implausible-Feed refusal `cmd_generate` applies
+    (story 45, spec line 433). A Feed this short must refuse the run,
+    exactly as `generate` would, and must probe nothing first."""
+    # A Declared Offering passes through unconditionally, whatever the
+    # Feed says (CONTEXT.md, "Declared Offering"), so it would make
+    # `plan` admit one Alias regardless of the implausible-Feed check --
+    # this isolates the refusal itself from the separate "zero offered"
+    # safety rail, which would otherwise also return exit code 1 here
+    # and mask whether the implausible-Feed check ran at all.
+    raw = _run_policy_raw(require_proxy=False)
+    raw["providers"] = {"acme": {"mode": "all"}}
+    raw["declared"] = [
+        {"alias": "claude-declared-test", "litellm_params": {"model": "anthropic/claude-test"}}
+    ]
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(yaml.safe_dump(raw))
+    feed_path = tmp_path / "feed.json"
+    feed_path.write_text(json.dumps({"schema_version": "test", "providers": [], "models": []}))
+    args = _run_args(policy_path, feed_path, tmp_path)
+
+    def _boom(*a, **k):
+        raise AssertionError("a refused run must probe nothing")
+
+    exit_code = cli_module.cmd_run(
+        args, proxy_checker=lambda: True, probe_transport=_boom, notifier=_boom
+    )
+
+    assert exit_code == 1
+    assert not (tmp_path / "config.yaml").exists()
+
+
+def test_run_performs_the_smoke_check_after_a_successful_write_and_does_not_block_it(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """Defect 5's second half: `cmd_run` never called `run_smoke_check`
+    (stories 48 and 49, spec line 377: "one call per distinct
+    translation rule goes through the running proxy"), so a stale proxy
+    environment after a deploy was caught by nobody on the scheduled
+    path. The smoke check must run after a successful write, report a
+    failure loudly, and never block or revert the write."""
+    from litellm_maintainer.prober import TransportResponse
+
+    raw = _run_policy_raw(require_proxy=False)
+    raw["declared"] = [
+        {"alias": "claude-declared-smoke", "litellm_params": {"model": "anthropic/claude-test"}}
+    ]
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(yaml.safe_dump(raw))
+    feed_path = tmp_path / "feed.json"
+    feed_path.write_text(json.dumps({"schema_version": "test", "providers": [], "models": []}))
+    args = _run_args(policy_path, feed_path, tmp_path)
+
+    def fake_probe_offerings(targets, *, pacing, transport, now):
+        return {}
+
+    monkeypatch.setattr(cli_module, "probe_offerings", fake_probe_offerings)
+
+    def failing_smoke_transport(entry):
+        return TransportResponse(http_status=500, body={"error": "boom"}, transport=None)
+
+    exit_code = cli_module.cmd_run(
+        args,
+        proxy_checker=lambda: True,
+        probe_transport=lambda target: None,
+        notifier=lambda message: None,
+        smoke_transport=failing_smoke_transport,
+    )
+
+    assert exit_code == 0, "a smoke failure must never block the write"
+    written = yaml.safe_load((tmp_path / "config.yaml").read_text())
+    assert [e["model_name"] for e in written["model_list"]] == ["claude-declared-smoke"]
+
+    captured = capsys.readouterr()
+    assert "FAILED" in captured.out or "FAILED" in captured.err
 
 
 def test_run_skips_and_logs_why_when_the_schedule_is_disabled(tmp_path: Path):

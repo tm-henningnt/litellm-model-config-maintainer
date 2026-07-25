@@ -103,17 +103,25 @@ def due(
     Rules, in the order applied:
 
     1. A disabled schedule never runs. Nothing overrides this.
-    2. Health State older than `schedule.maximum_staleness_hours` (or
+    2. An interval that has not elapsed since `last_run_at` does not
+       run (`last_run_at` of `None` counts as elapsed: the first run
+       ever has nothing to wait on). This check ALWAYS applies, first,
+       whatever Health State's age is: a launchd tick fires far more
+       often than `schedule.interval_minutes`, and staleness is a
+       reason to run despite a down proxy, never a reason to run
+       before the interval itself has elapsed. Skipping this check
+       would let a stale Health State (which starts stale on every
+       fresh install, since "never recorded" counts as stale) turn
+       every single tick into a full probe sweep — the exact tick
+       storm `docs/gotchas.md` records a provider punishing with
+       `Worker local total request limit reached`.
+    3. Health State older than `schedule.maximum_staleness_hours` (or
        never recorded at all) forces a run when Policy requires a
        running proxy and the proxy is down — the one case the spec
        names as the staleness rule overriding the proxy requirement
        (spec-corrections.md, correction 9's neighbour in the "Gate:
-       due" list). This check runs before the interval check, so a
-       badly stale Health State is not held back by a tick that
-       arrived early.
-    3. An interval that has not elapsed since `last_run_at` does not
-       run (`last_run_at` of `None` counts as elapsed: the first run
-       ever has nothing to wait on).
+       due" list). Staleness overrides the PROXY requirement only; it
+       never overrides the interval check above.
     4. A down proxy does not run, when `schedule.require_proxy` is
        `True`. It has no effect on the decision when `require_proxy` is
        `False`.
@@ -140,6 +148,10 @@ def due(
     is_stale = health_age is None or health_age >= maximum_staleness
     proxy_blocks = schedule.require_proxy and not proxy_up
 
+    interval_elapsed = last_run_at is None or (now - last_run_at) >= interval
+    if not interval_elapsed:
+        return Decision(run=False, reason="the interval has not elapsed")
+
     if is_stale and proxy_blocks:
         return Decision(
             run=True,
@@ -149,10 +161,6 @@ def due(
                 "proxy being down"
             ),
         )
-
-    interval_elapsed = last_run_at is None or (now - last_run_at) >= interval
-    if not interval_elapsed:
-        return Decision(run=False, reason="the interval has not elapsed")
 
     if proxy_blocks:
         return Decision(

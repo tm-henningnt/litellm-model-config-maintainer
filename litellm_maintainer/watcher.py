@@ -226,37 +226,46 @@ def cmd_watch(args: object) -> int:
     """Run the `watch` subcommand: watch the Journal in the foreground.
 
     Build the `confirm` and `run_maintainer` callables and hand them to
-    `run_watch_command`. Both integrations are best-effort placeholders
-    until ticket 12 (`prober.py`) and the full run pipeline land:
+    `run_watch_command`. Defect 4 wired both in for real:
 
-    - `confirm` logs the Offering key and takes no other action. A real
-      confirming Probe needs `prober.py`, not yet written; wiring it in
-      is a one-line change once it exists (see the module docstring's
-      "seam to the Prober").
-    - `run_maintainer` calls `litellm_maintainer.cli.cmd_generate` with
-      the paths this command was given, which is the closest full
-      pipeline entry point that exists today. It does not yet fold
-      Journal observations into Health State itself; that wiring
-      belongs to whichever ticket adds a Journal-aware `run` command.
+    - `confirm` runs one real, confirming Probe for the single Offering
+      key and folds it into Health State, via
+      `litellm_maintainer.cli.build_confirm_probe` (ticket 12's
+      `prober.py` now exists; this is the seam it wires into --
+      `JournalWatcher` still never imports the Prober itself).
+    - `run_maintainer` calls `litellm_maintainer.cli.cmd_run`, never
+      `cmd_generate`. `cmd_generate` plans from Health State the
+      observation this poll just saw never reached (`cmd_generate`
+      passes an empty or stale Health State on its own); `cmd_run`
+      chains probe, reduce, then plan, so the observation is folded in
+      before planning (spec-corrections.md, correction 9).
     """
     import argparse
     import sys
 
+    from litellm_maintainer.feed import load_feed
     from litellm_maintainer.paths import journal_path
+    from litellm_maintainer.policy import load_policy
 
     assert isinstance(args, argparse.Namespace)
 
-    def confirm(offering_id: str) -> None:
-        print(f"watch: confirming Probe needed for {offering_id} (Prober not yet wired in)")
+    from litellm_maintainer import cli as cli_module
+
+    env_path = Path(args.env) if getattr(args, "env", None) else cli_module._default_env_path()
+    mapping = cli_module.build_redaction_map(env_path)
+    home = Path(args.home) if getattr(args, "home", None) else None
+
+    policy = load_policy(Path(args.policy))
+    feed = load_feed(Path(args.feed))
+
+    confirm = cli_module.build_confirm_probe(policy=policy, feed=feed, home=home, mapping=mapping)
 
     def run_maintainer() -> None:
-        from litellm_maintainer import cli as cli_module
-
-        cli_module.cmd_generate(args)
+        cli_module.cmd_run(args)
 
     try:
         run_watch_command(
-            path=journal_path(),
+            path=journal_path(home),
             confirm=confirm,
             run_maintainer=run_maintainer,
             interval_seconds=getattr(args, "interval", DEFAULT_INTERVAL_SECONDS),

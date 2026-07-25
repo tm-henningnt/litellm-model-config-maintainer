@@ -620,3 +620,82 @@ def test_withheld_report_is_computed_independent_of_the_selection_pipeline():
 
     assert result.report.withheld == ("acme:no-tool-use",)
     assert result.report.admitted == ()
+
+
+# --- Defect 6: a Passthrough Auth quota failure is reported, never silent -----
+
+
+def test_a_passthrough_auth_quota_failure_is_reported_though_it_never_excludes():
+    """Story 33: `reduce` correctly leaves a Passthrough Auth Offering's
+    quota failure `excluded=False` (CONTEXT.md, "Passthrough Auth" --
+    the failure belongs to one caller, not the Offering). Before this
+    fix that meant the failure reached no report section at all: not
+    `excluded` (never Excluded), not `withheld` (not a Policy decision),
+    not even a notification (`detect_events` fires only on
+    `needs_operator` and `gone`). The spec requires it "recorded and
+    reported but never Exclude it" -- this proves the "reported" half.
+    """
+    from litellm_maintainer.policy import DeclaredOffering
+
+    declared = DeclaredOffering(
+        alias="claude-chatgpt-team",
+        litellm_params={"model": "chatgpt/gpt-5.6-luna"},
+        passthrough_auth=True,
+    )
+    policy = _empty_policy(declared=(declared,))
+    feed = _empty_feed()
+    health = {
+        "claude-chatgpt-team": OfferingHealth(
+            excluded=False, reason="quota_exhausted", bucket="self_healing"
+        )
+    }
+
+    result = plan(feed=feed, policy=policy, health=health, now=NOW)
+
+    assert result.report.passthrough_auth_failures == ("claude-chatgpt-team",)
+    assert "claude-chatgpt-team" not in result.report.excluded
+
+    lines = status_lines(policy=policy, health=health, report=result.report, now=NOW)
+    section = _section(lines, "Passthrough Auth failures", "Withheld:")
+    assert "claude-chatgpt-team" in section
+    assert "quota_exhausted" in section
+
+
+def test_a_passthrough_auth_offering_with_no_failure_is_not_reported():
+    """The negative case: a Passthrough Auth Offering that has never
+    failed must not appear in `passthrough_auth_failures` -- an empty
+    Health State record must not be misread as a recorded failure."""
+    from litellm_maintainer.policy import DeclaredOffering
+
+    declared = DeclaredOffering(
+        alias="claude-chatgpt-team",
+        litellm_params={"model": "chatgpt/gpt-5.6-luna"},
+        passthrough_auth=True,
+    )
+    policy = _empty_policy(declared=(declared,))
+    feed = _empty_feed()
+
+    result = plan(feed=feed, policy=policy, health={}, now=NOW)
+
+    assert result.report.passthrough_auth_failures == ()
+
+
+def test_a_gone_offering_is_reported_with_advice_to_remove_it_from_policy():
+    """Story 24: a `gone` Offering (a deprecated or removed identifier)
+    never clears by itself, so the report must advise removal from
+    Policy, naming the exact Policy key -- spec, "Failure
+    classification": "The report advises removal from Policy"."""
+    policy = _empty_policy()
+    report = PlanReport(excluded=("acme:retired-model",))
+    health = {
+        "acme:retired-model": OfferingHealth(
+            excluded=True, reason="identifier_gone", bucket="gone"
+        )
+    }
+
+    lines = status_lines(policy=policy, health=health, report=report, now=NOW)
+
+    gone_line = next(l for l in lines if l.strip().startswith("acme:retired-model"))
+    assert "acme:retired-model" in gone_line
+    assert "remove" in gone_line.lower()
+    assert "policy" in gone_line.lower()

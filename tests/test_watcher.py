@@ -187,3 +187,168 @@ def test_a_journal_rotation_does_not_replay_already_processed_entries(tmp_path: 
 
     assert result.new_observations == 1
     assert recorder.run_count == 2
+
+
+# --- Defect 3: the `watch` subcommand is registered -------------------------
+
+
+def test_the_watch_subcommand_is_registered_and_reachable():
+    """Defect 3: `build_parser()` had no `watch` entry, so
+    `watcher.cmd_watch` was unreachable from the CLI."""
+    from litellm_maintainer.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(
+        ["watch", "--policy", "/instance/policy.yaml", "--feed", "/instance/feed.json"]
+    )
+
+    assert args.command == "watch"
+    from litellm_maintainer.watcher import cmd_watch
+
+    assert args.func is cmd_watch
+
+
+# --- Defect 4: the confirming Probe is wired in for real --------------------
+
+
+def test_build_confirm_probe_runs_a_real_probe_and_folds_it_into_health_state(
+    tmp_path: Path, monkeypatch
+):
+    """Defect 4: `cmd_watch`'s `confirm` used to be a stub that only
+    printed a message. Story 27 / ticket 15's checkbox requires an
+    ambiguous failure to get a confirming Probe before anything
+    changes. `cli.build_confirm_probe` is the real wiring: it must run
+    one Probe and fold the result into Health State."""
+    import litellm_maintainer.cli as cli_module
+    from litellm_maintainer.feed import Feed, Offering
+    from litellm_maintainer.health import read_health
+    from litellm_maintainer.paths import health_path
+    from litellm_maintainer.policy import Naming, Policy, Quality, Safety, Schedule
+    from litellm_maintainer.prober import TransportResponse
+
+    offering = Offering(
+        id="acme:some-model",
+        provider_id="acme",
+        provider_model_id="some-model",
+        capabilities=("tool_use",),
+        endpoint={"model": "acme/some-model"},
+        pricing={"kind": "free"},
+        availability={"status": "available"},
+        quality={"coding_score": 30},
+        policy={"visibility": "listed"},
+        raw={},
+    )
+    feed = Feed(schema_version="1", offerings=(offering,), providers={}, profiles=(), notices=(), raw={})
+    policy = Policy(
+        providers={},
+        quality=Quality(minimum_coding_score=18),
+        approved_candidates=(),
+        naming=Naming(provider_labels={}, alias_overrides={}, alias_prefix="claude-"),
+        withheld={},
+        declared=(),
+        pacing={},
+        schedule=Schedule(
+            enabled=False, interval_minutes=60, require_proxy=True, maximum_staleness_hours=24
+        ),
+        safety=Safety(maximum_removal_share=0.25, snapshot_count=5),
+    )
+
+    def fake_live_transport(target, *, credential=None):
+        return TransportResponse(
+            http_status=200, body={"choices": [{"message": {"content": "ok"}}]}, transport=None
+        )
+
+    # `build_confirm_probe` reads the module-global `live_transport` at
+    # call time, so patching the name in `cli` (not `prober`) is what a
+    # real caller's import binding sees too.
+    monkeypatch.setattr(cli_module, "live_transport", fake_live_transport)
+
+    from litellm_maintainer.paths import ensure_instance_dirs
+
+    ensure_instance_dirs(tmp_path)
+    confirm = cli_module.build_confirm_probe(policy=policy, feed=feed, home=tmp_path, mapping={})
+    confirm("acme:some-model")
+
+    written = read_health(health_path(tmp_path))
+    record = written.offerings["acme:some-model"]
+    assert record.last_success_at is not None
+    assert record.excluded is False
+
+
+def test_cmd_watchs_run_maintainer_uses_the_run_pipeline_not_generate(monkeypatch):
+    """Defect 4's second half: `run_maintainer` called `cmd_generate`,
+    which plans from Health State the observation never entered.
+    `cmd_watch` must point it at `cmd_run` instead, so the chain is
+    probe, reduce, plan (correction 9)."""
+    import argparse
+
+    import litellm_maintainer.cli as cli_module
+    import litellm_maintainer.watcher as watcher_module
+
+    calls: list[str] = []
+    monkeypatch.setattr(cli_module, "cmd_run", lambda args: calls.append("run") or 0)
+
+    def _boom_generate(args):
+        calls.append("generate")
+        return 0
+
+    monkeypatch.setattr(cli_module, "cmd_generate", _boom_generate)
+    monkeypatch.setattr(
+        cli_module,
+        "build_confirm_probe",
+        lambda **kwargs: (lambda offering_id: None),
+    )
+    monkeypatch.setattr(
+        watcher_module,
+        "run_watch_command",
+        lambda *, path, confirm, run_maintainer, interval_seconds: run_maintainer(),
+    )
+
+    args = argparse.Namespace(
+        policy=None,
+        feed=None,
+        home=None,
+        env=None,
+        interval=5.0,
+    )
+    # A minimal real Feed/Policy on disk keeps `load_feed`/`load_policy`
+    # honest without pulling in the operator's real files.
+    import json
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        policy_path = Path(tmp) / "policy.yaml"
+        feed_path = Path(tmp) / "feed.json"
+        import yaml
+
+        policy_path.write_text(
+            yaml.safe_dump(
+                {
+                    "providers": {},
+                    "quality": {"minimum_coding_score": 18},
+                    "approved_candidates": [],
+                    "naming": {
+                        "alias_prefix": "claude-",
+                        "provider_labels": {},
+                        "alias_overrides": {},
+                    },
+                    "withheld": {},
+                    "declared": [],
+                    "pacing": {"default": {"concurrency": 1, "minimum_interval_seconds": 1}},
+                    "schedule": {
+                        "enabled": True,
+                        "interval_minutes": 60,
+                        "require_proxy": False,
+                        "maximum_staleness_hours": 24,
+                    },
+                    "safety": {"maximum_removal_share": 0.25, "snapshot_count": 10},
+                }
+            )
+        )
+        feed_path.write_text(json.dumps({"schema_version": "test", "providers": [], "models": []}))
+        args.policy = str(policy_path)
+        args.feed = str(feed_path)
+
+        watcher_module.cmd_watch(args)
+
+    assert calls == ["run"]

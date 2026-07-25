@@ -13,10 +13,12 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import litellm_maintainer.watcher
 from litellm_maintainer.deploy import deploy_provider_modules
 from litellm_maintainer.feed import load_feed
 from litellm_maintainer.generate import read_previous_config, write_config
 from litellm_maintainer.health import read_health, write_health
+from litellm_maintainer.journal import read_observations, truncate_processed
 from litellm_maintainer.notify import (
     default_notifier,
     detect_events,
@@ -28,9 +30,12 @@ from litellm_maintainer.notify import (
 from litellm_maintainer.plan import plan
 from litellm_maintainer.policy import PolicyError, describe_policy, load_policy
 from litellm_maintainer.prober import (
+    ProbeTarget,
+    _declared_provider_id,
     build_worklist,
     format_summary_line,
     live_transport,
+    probe_offering,
     probe_offerings,
 )
 from litellm_maintainer.redact import build_redaction_map, redact
@@ -128,6 +133,105 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _implausible_feed_refusal(*, feed, policy, force: bool) -> str | None:
+    """Return the implausible-Feed refusal message, or `None` to proceed.
+
+    Shared by `cmd_generate` and `cmd_run` (defect 5): before this fix,
+    only `cmd_generate` called `refusal_for_implausible_feed`. `cmd_run`
+    is the SCHEDULED path -- the one that runs unattended -- so it must
+    apply every safety refusal `cmd_generate` applies, never fewer.
+    Honours `--force` the same way both callers already did.
+    """
+    refusal = refusal_for_implausible_feed(
+        len(feed.offerings), providers_configured=bool(policy.providers)
+    )
+    if refusal is not None and not force:
+        return refusal
+    return None
+
+
+def _apply_safety_rail_and_write(
+    *,
+    result,
+    out_path: Path,
+    home: Path | None,
+    env_path: Path | None,
+    mapping: dict[str, str],
+    now: datetime,
+    policy,
+    force: bool,
+) -> tuple[int, int, frozenset[str]]:
+    """Validate a `PlanResult`, apply the safety rail, and write it.
+
+    Shared by `cmd_generate` and `cmd_run` (defect 5). Before this fix
+    the two commands each carried their own copy of this sequence, and
+    `cmd_run` -- the scheduled, unattended path -- had already drifted:
+    it never applied the safety refusals `cmd_generate` did. Factoring
+    it once here is what stops that drift from happening again.
+
+    Returns `(exit_code, new_count, dropped_aliases)`. `exit_code` is
+    `0` when the write happened, including a forced write past a
+    threshold refusal; any other value is what the caller must return
+    at once, having already printed why.
+    """
+    from litellm_maintainer.paths import snapshots_dir
+
+    if result.refusal is not None:
+        print(redact(f"Refused to write: {result.refusal}", mapping), file=sys.stderr)
+        return 1, 0, frozenset()
+
+    previous_config = read_previous_config(out_path)
+    previous_count = (
+        len(previous_config.get("model_list", [])) if previous_config is not None else None
+    )
+    new_count = len(result.config.get("model_list", []))
+    dropped_aliases = removed_aliases(previous_config, result.config)
+
+    validation_problems = validate_config_before_write(
+        result.config, credential_resolver=_credential_resolver(env_path)
+    )
+    if validation_problems:
+        print(redact("Refused to write: the config failed validation.", mapping), file=sys.stderr)
+        for problem in validation_problems:
+            print(redact(f"  {problem}", mapping), file=sys.stderr)
+        return 1, new_count, dropped_aliases
+
+    zero_refusal = refusal_for_zero_offered(new_count)
+    removal_refusal = refusal_for_removal_share(
+        previous_count=previous_count,
+        new_count=new_count,
+        maximum_removal_share=policy.safety.maximum_removal_share,
+        removed_aliases=dropped_aliases,
+    )
+    threshold_refusal_message = zero_refusal or (
+        removal_refusal.message if removal_refusal is not None else None
+    )
+    if threshold_refusal_message is not None:
+        if not force:
+            print(redact(threshold_refusal_message, mapping), file=sys.stderr)
+            return 1, new_count, dropped_aliases
+        print(redact(f"Forced past refusal: {threshold_refusal_message}", mapping))
+
+    envelope_downgrades = detect_envelope_downgrades(previous_config, result.config)
+    if envelope_downgrades:
+        print(
+            redact(
+                "WARNING: the following Aliases lose the envelope-unwrapping "
+                "handler this run — every SUCCESS on them may fail with "
+                "\"provider returned a response with no 'choices'\" (see "
+                "docs/gotchas.md, 'Some providers wrap successful responses'; "
+                "spec-corrections.md, correction 5): "
+                f"{', '.join(sorted(envelope_downgrades))}.",
+                mapping,
+            )
+        )
+
+    snapshot_config(out_path, snapshots_dir(home), keep=policy.safety.snapshot_count, now=now)
+    write_config(result.config, out_path)
+
+    return 0, new_count, dropped_aliases
+
+
 def cmd_generate(args: argparse.Namespace) -> int:
     """Read the Feed, Policy and Health State, and write a Generated Config.
 
@@ -148,7 +252,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     would restore. The real pipeline is probe, then reduce, then plan
     (ticket 16); a scheduled run must never plan alone.
     """
-    from litellm_maintainer.paths import health_path, snapshots_dir
+    from litellm_maintainer.paths import health_path
 
     env_path = Path(args.env) if args.env else _default_env_path()
     mapping = build_redaction_map(env_path)
@@ -167,10 +271,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
         print(redact(f"Refused to write: the Feed could not be read ({exc}).", mapping), file=sys.stderr)
         return 1
 
-    implausible_feed_refusal = refusal_for_implausible_feed(
-        len(feed.offerings), providers_configured=bool(policy.providers)
-    )
-    if implausible_feed_refusal is not None and not args.force:
+    implausible_feed_refusal = _implausible_feed_refusal(feed=feed, policy=policy, force=args.force)
+    if implausible_feed_refusal is not None:
         print(redact(implausible_feed_refusal, mapping), file=sys.stderr)
         return 1
 
@@ -190,13 +292,6 @@ def cmd_generate(args: argparse.Namespace) -> int:
     now = datetime.now(timezone.utc)
     result = plan(feed=feed, policy=policy, health=health_state.offerings, now=now)
 
-    # Warning: never write a refused result. `plan` returns an empty
-    # config with the refusal, so an unconditional write replaced the
-    # Generated Config with an empty model list.
-    if result.refusal is not None:
-        print(redact(f"Refused to write: {result.refusal}", mapping), file=sys.stderr)
-        return 1
-
     if not health_state.offerings and result.report.restorable_by_probe:
         print(
             redact(
@@ -209,54 +304,18 @@ def cmd_generate(args: argparse.Namespace) -> int:
         )
 
     out_path = Path(args.out)
-    previous_config = read_previous_config(out_path)
-    previous_count = (
-        len(previous_config.get("model_list", [])) if previous_config is not None else None
+    exit_code, new_count, _dropped_aliases = _apply_safety_rail_and_write(
+        result=result,
+        out_path=out_path,
+        home=home,
+        env_path=env_path,
+        mapping=mapping,
+        now=now,
+        policy=policy,
+        force=args.force,
     )
-    new_count = len(result.config.get("model_list", []))
-    dropped_aliases = removed_aliases(previous_config, result.config)
-
-    validation_problems = validate_config_before_write(
-        result.config, credential_resolver=_credential_resolver(env_path)
-    )
-    if validation_problems:
-        print(redact("Refused to write: the config failed validation.", mapping), file=sys.stderr)
-        for problem in validation_problems:
-            print(redact(f"  {problem}", mapping), file=sys.stderr)
-        return 1
-
-    zero_refusal = refusal_for_zero_offered(new_count)
-    removal_refusal = refusal_for_removal_share(
-        previous_count=previous_count,
-        new_count=new_count,
-        maximum_removal_share=policy.safety.maximum_removal_share,
-        removed_aliases=dropped_aliases,
-    )
-    threshold_refusal_message = zero_refusal or (
-        removal_refusal.message if removal_refusal is not None else None
-    )
-    if threshold_refusal_message is not None:
-        if not args.force:
-            print(redact(threshold_refusal_message, mapping), file=sys.stderr)
-            return 1
-        print(redact(f"Forced past refusal: {threshold_refusal_message}", mapping))
-
-    envelope_downgrades = detect_envelope_downgrades(previous_config, result.config)
-    if envelope_downgrades:
-        print(
-            redact(
-                "WARNING: the following Aliases lose the envelope-unwrapping "
-                "handler this run — every SUCCESS on them may fail with "
-                "\"provider returned a response with no 'choices'\" (see "
-                "docs/gotchas.md, 'Some providers wrap successful responses'; "
-                "spec-corrections.md, correction 5): "
-                f"{', '.join(sorted(envelope_downgrades))}.",
-                mapping,
-            )
-        )
-
-    snapshot_config(out_path, snapshots_dir(home), keep=policy.safety.snapshot_count, now=now)
-    write_config(result.config, out_path)
+    if exit_code != 0:
+        return exit_code
 
     print(redact(f"Wrote {new_count} Aliases to {out_path}", mapping))
     if result.report.candidates:
@@ -311,11 +370,12 @@ def cmd_probe(args: argparse.Namespace) -> int:
     feed = load_feed(Path(args.feed))
     now = datetime.now(timezone.utc)
 
-    from litellm_maintainer.paths import health_path
+    from litellm_maintainer.paths import health_path, journal_path
 
     home = Path(args.home) if args.home else None
     h_path = health_path(home)
     prior_health = read_health(h_path)
+    j_path = journal_path(home)
 
     worklist = build_worklist(feed=feed, policy=policy, health=prior_health, now=now)
 
@@ -348,20 +408,98 @@ def cmd_probe(args: argparse.Namespace) -> int:
         transport=live_transport,
         now=lambda: datetime.now(timezone.utc),
     )
+    # The Observation Journal never reaches Health State unless `reduce`
+    # sees it (ticket 15's whole purpose; ADR 0001: the proxy appends,
+    # the maintainer reads and rotates). Read it fresh every run, fold
+    # it in here, and only then rotate the file -- rotating before
+    # `write_health` succeeds would lose an entry no Health State ever
+    # recorded.
+    journal_read = read_observations(j_path)
     next_health = reduce(
         prior=prior_health,
         outcomes=outcomes,
-        observations=[],
+        observations=journal_read.observations,
         admitted=worklist.admitted,
         passthrough_auth=frozenset(worklist.skipped_passthrough),
         now=now,
     )
     write_health(h_path, next_health)
+    if journal_read.observations:
+        truncate_processed(j_path, now)
 
     print("Results:")
     for target in worklist.targets:
         print(redact(format_summary_line(target.key, outcomes[target.key]), mapping))
     return 0
+
+
+def build_confirm_probe(*, policy, feed, home: Path | None, mapping: dict[str, str]):
+    """Build the `confirm` callable `watcher.JournalWatcher` needs.
+
+    Ticket 15's "seam to the Prober": the watcher takes an injected
+    `Callable[[str], None]` and never imports the Prober itself. This is
+    that wiring (defect 4) -- one real, confirming Probe for a single
+    Offering key, folded into Health State before returning, so an
+    ambiguous (Inconclusive) Journal entry never changes Health State on
+    a Journal entry alone.
+
+    Looks `offering_id` up as a Discovered Offering in `feed` first,
+    then as a Declared Offering's Alias in `policy.declared`. Prints a
+    warning and does nothing when neither matches -- the Offering left
+    Policy or the Feed between the failure and the confirming call, which
+    is worth a log line, never a crash.
+    """
+    from litellm_maintainer.paths import health_path
+
+    def confirm(offering_id: str) -> None:
+        h_path = health_path(home)
+        prior_health = read_health(h_path)
+        now = datetime.now(timezone.utc)
+
+        offering = feed.offering(offering_id)
+        declared = next((d for d in policy.declared if d.alias == offering_id), None)
+
+        if offering is not None:
+            target = ProbeTarget(
+                key=offering_id, provider_id=offering.provider_id, offering=offering
+            )
+            is_passthrough = False
+        elif declared is not None:
+            target = ProbeTarget(
+                key=offering_id,
+                provider_id=_declared_provider_id(declared),
+                declared=declared,
+            )
+            is_passthrough = declared.passthrough_auth
+        else:
+            print(
+                redact(
+                    f"watch: cannot confirm {offering_id}: it names no Offering "
+                    "in the Feed or Policy",
+                    mapping,
+                )
+            )
+            return
+
+        outcome = probe_offering(
+            target,
+            transport=functools.partial(
+                live_transport, credential=os.environ.get("LITELLM_MASTER_KEY")
+            ),
+            now=lambda: datetime.now(timezone.utc),
+        )
+        next_health = reduce(
+            prior=prior_health,
+            outcomes={offering_id: outcome},
+            observations=[],
+            admitted=frozenset(prior_health.offerings) | {offering_id},
+            passthrough_auth=frozenset({offering_id}) if is_passthrough else frozenset(),
+            now=now,
+        )
+        write_health(h_path, next_health)
+        print(redact(f"watch: confirming Probe for {offering_id}: {outcome.bucket}", mapping))
+
+    return confirm
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -559,6 +697,7 @@ def cmd_run(
     probe_transport=None,
     notifier=None,
     clock=None,
+    smoke_transport=None,
 ) -> int:
     """Run one scheduled tick: the due gate, then the real pipeline.
 
@@ -566,28 +705,46 @@ def cmd_run(
     runs. When it does not, this command appends one run-log line
     naming why and exits 0: a quiet tick is not a failure.
 
-    When it does run, the pipeline chains, in order: probe what is
-    stale, reduce the outcomes into Health State and write it, plan
-    with that real Health State (never an empty one — correction 9),
-    the safety rail, snapshot and write, deploy the provider modules
-    (content-compare only), append the run log, and notify only when
-    `notify.detect_events` finds news.
+    When it does run, the pipeline chains, in order: refuse an
+    implausible Feed, probe what is stale, reduce the outcomes (and the
+    Observation Journal) into Health State and write it, plan with that
+    real Health State (never an empty one — correction 9), the safety
+    rail, snapshot and write, the proxy smoke check, deploy the
+    provider modules (content-compare only), append the run log, and
+    notify only when `notify.detect_events` finds news.
+
+    Defect 5: this command used to skip two safety steps `cmd_generate`
+    applied -- the implausible-Feed refusal and the post-write smoke
+    check -- because it is the SCHEDULED path, the one that runs
+    unattended, drift here is the most dangerous kind. Both now run the
+    same shared sequence (`_implausible_feed_refusal`,
+    `_apply_safety_rail_and_write`), so `generate` and `run` cannot
+    drift apart again. The smoke check reports loudly and never blocks
+    the write and never changes Health State (ticket 14); a smoke
+    failure still surfaces as a notification, through the same
+    `proxy_ok` gate `detect_events` already fires on for a failed proxy
+    check.
 
     `--dry-run` reports the schedule's own inputs (last run time,
     Health State's age) and returns 0. It calls `proxy_checker`,
-    `probe_transport` and every network or write step below not at
-    all: dry-run reads Policy, the Feed and Health State from disk and
-    prints what it read, nothing else.
+    `probe_transport`, `smoke_transport` and every network or write step
+    below not at all: dry-run reads Policy, the Feed and Health State
+    from disk and prints what it read, nothing else.
 
-    `proxy_checker`, `probe_transport`, `notifier` and `clock` are
-    dependency-injection seams for tests, matching the shape
-    `litellm_maintainer.prober` already uses (a transport and a
+    `proxy_checker`, `probe_transport`, `smoke_transport`, `notifier`
+    and `clock` are dependency-injection seams for tests, matching the
+    shape `litellm_maintainer.prober` already uses (a transport and a
     clock). Each defaults to the real thing — an HTTP check, the real
-    provider transport, `notify.default_notifier`, and the real clock
-    — used only when the operator runs `run` for real, never in a
-    test.
+    provider transport, the real smoke transport,
+    `notify.default_notifier`, and the real clock — used only when the
+    operator runs `run` for real, never in a test.
     """
-    from litellm_maintainer.paths import ensure_instance_dirs, health_path, run_log_path, snapshots_dir
+    from litellm_maintainer.paths import (
+        ensure_instance_dirs,
+        health_path,
+        journal_path,
+        run_log_path,
+    )
 
     env_path = Path(args.env) if args.env else _default_env_path()
     mapping = build_redaction_map(env_path)
@@ -663,6 +820,14 @@ def cmd_run(
         print(redact(f"Refused to run: the Feed could not be read ({exc}).", mapping), file=sys.stderr)
         return 1
 
+    implausible_feed_refusal = _implausible_feed_refusal(feed=feed, policy=policy, force=args.force)
+    if implausible_feed_refusal is not None:
+        print(redact(implausible_feed_refusal, mapping), file=sys.stderr)
+        _append_tick_skip_line(
+            log_path, now=now, reason=f"refused: {implausible_feed_refusal}", mapping=mapping
+        )
+        return 1
+
     # 1. Probe what is stale.
     worklist = build_worklist(feed=feed, policy=policy, health=prior_health, now=now)
     transport = probe_transport or functools.partial(
@@ -670,82 +835,91 @@ def cmd_run(
     )
     outcomes = probe_offerings(worklist.targets, pacing=policy.pacing, transport=transport, now=now_fn)
 
-    # 2. Reduce the outcomes into Health State, and write it.
+    # 2. Reduce the outcomes into Health State, and write it. Fold in
+    # the Observation Journal too (defect 2 / ticket 15's whole
+    # purpose): a failure the proxy recorded must reach Health State,
+    # not just what this tick itself probed. Rotate the Journal only
+    # after `reduce`'s result is safely written, per ADR 0001.
+    j_path = journal_path(home)
+    journal_read = read_observations(j_path)
     next_health = reduce(
         prior=prior_health,
         outcomes=outcomes,
-        observations=[],
+        observations=journal_read.observations,
         admitted=worklist.admitted,
         passthrough_auth=frozenset(worklist.skipped_passthrough),
         now=now,
     )
     write_health(h_path, next_health)
+    if journal_read.observations:
+        truncate_processed(j_path, now)
 
     # 3. Plan with the REAL Health State this run just wrote. Never plan
     # against the empty dict `generate` uses on its own (correction 9).
     result = plan(feed=feed, policy=policy, health=next_health.offerings, now=now)
-    if result.refusal is not None:
-        print(redact(f"Refused to write: {result.refusal}", mapping), file=sys.stderr)
-        _append_tick_skip_line(
-            log_path, now=now, reason=f"refused: {result.refusal}", mapping=mapping
-        )
-        return 1
 
-    # 4. The safety rail, then write, snapshot and prune.
+    # 4. The safety rail, then write, snapshot and prune -- the exact
+    # sequence `cmd_generate` applies, factored once so the two commands
+    # cannot drift apart again (defect 5).
     out_path = Path(args.out)
-    previous_config = read_previous_config(out_path)
-    previous_count = (
-        len(previous_config.get("model_list", [])) if previous_config is not None else None
+    exit_code, new_count, _dropped_aliases = _apply_safety_rail_and_write(
+        result=result,
+        out_path=out_path,
+        home=home,
+        env_path=env_path,
+        mapping=mapping,
+        now=now,
+        policy=policy,
+        force=args.force,
     )
-    new_count = len(result.config.get("model_list", []))
-    dropped_aliases = removed_aliases(previous_config, result.config)
+    if exit_code != 0:
+        reason = result.refusal if result.refusal is not None else "refused: safety rail"
+        _append_tick_skip_line(log_path, now=now, reason=f"refused: {reason}", mapping=mapping)
+        return exit_code
 
-    validation_problems = validate_config_before_write(
-        result.config, credential_resolver=_credential_resolver(env_path)
+    # 5. The proxy smoke check: one call per distinct translation rule,
+    # through the running proxy, using the Health State this run just
+    # wrote to pick the healthiest Offering per rule. Reports loudly,
+    # changes nothing, blocks nothing (ticket 14; defect 5 -- this was
+    # the second safety step `cmd_run` skipped that `cmd_smoke` alone
+    # applied).
+    smoke_entries = build_smoke_entries(feed=feed, policy=policy)
+    smoke_transport_fn = smoke_transport or functools.partial(
+        live_smoke_transport,
+        base_url=f"{args.proxy_base.rstrip('/')}/v1/chat/completions",
+        credential=os.environ.get("LITELLM_MASTER_KEY"),
     )
-    if validation_problems:
-        print(redact("Refused to write: the config failed validation.", mapping), file=sys.stderr)
-        for problem in validation_problems:
-            print(redact(f"  {problem}", mapping), file=sys.stderr)
-        return 1
-
-    zero_refusal = refusal_for_zero_offered(new_count)
-    removal_refusal = refusal_for_removal_share(
-        previous_count=previous_count,
-        new_count=new_count,
-        maximum_removal_share=policy.safety.maximum_removal_share,
-        removed_aliases=dropped_aliases,
+    smoke_result = run_smoke_check(
+        smoke_entries,
+        health=next_health.offerings,
+        transport=smoke_transport_fn,
+        now=now_fn,
     )
-    threshold_refusal_message = zero_refusal or (
-        removal_refusal.message if removal_refusal is not None else None
-    )
-    if threshold_refusal_message is not None:
-        if not args.force:
-            print(redact(threshold_refusal_message, mapping), file=sys.stderr)
-            return 1
-        print(redact(f"Forced past refusal: {threshold_refusal_message}", mapping))
-
-    envelope_downgrades = detect_envelope_downgrades(previous_config, result.config)
-    if envelope_downgrades:
+    for check in smoke_result.checks:
+        print(redact(format_smoke_line(check), mapping))
+    if smoke_result.failed:
         print(
             redact(
-                "WARNING: the following Aliases lose the envelope-unwrapping "
-                "handler this run: "
-                f"{', '.join(sorted(envelope_downgrades))}.",
+                f"WARNING: {len(smoke_result.failed)} translation rule(s) FAILED "
+                "the smoke check.",
                 mapping,
-            )
+            ),
+            file=sys.stderr,
         )
 
-    snapshot_config(out_path, snapshots_dir(home), keep=policy.safety.snapshot_count, now=now)
-    write_config(result.config, out_path)
-
-    # 5. Deploy the provider modules, content-compare only.
+    # 6. Deploy the provider modules, content-compare only.
     written_modules: list[Path] = []
     if args.provider_modules_source:
         target_dir = Path(args.provider_modules_target)
         written_modules = deploy_provider_modules(Path(args.provider_modules_source), target_dir)
 
-    # 6. Append the run log, and notify only when there is news.
+    # 7. Append the run log, and notify only when there is news. A
+    # smoke-check failure surfaces through the same `proxy_ok` gate
+    # `detect_events` already fires "Proxy check failed" on: the smoke
+    # check exists to catch exactly the fault a live proxy check cannot
+    # (a stale proxy environment, an unregistered handler), so it is the
+    # same news to the operator, through the one gate that already
+    # exists rather than a second one invented here.
     from litellm_maintainer.paths import instance_home
 
     state_path = previous_run_state_path(instance_home(home))
@@ -758,7 +932,7 @@ def cmd_run(
         candidates=candidates,
         previous_health=prior_health.offerings,
         health=next_health.offerings,
-        proxy_ok=proxy_up,
+        proxy_ok=proxy_up and not smoke_result.failed,
         now=now,
     )
     notify_all(events, mapping=mapping, notifier=notifier or default_notifier)
@@ -970,6 +1144,49 @@ def build_parser() -> argparse.ArgumentParser:
         help="Report the schedule's own inputs and call nothing: no network, no write",
     )
     run_parser.set_defaults(func=cmd_run)
+
+    # Defect 3: `watch` had no subcommand at all, so `watcher.cmd_watch`
+    # was unreachable. Wired per `watcher.py`'s own footer: it needs the
+    # same paths `run` does, since `watch`'s `run_maintainer` calls
+    # `cmd_run` (defect 4), plus its own `--interval`.
+    watch_parser = subparsers.add_parser(
+        "watch", help="Watch the Observation Journal and run the maintainer promptly"
+    )
+    watch_parser.add_argument("--feed", required=True, help="Path to the Feed document")
+    watch_parser.add_argument("--policy", required=True, help="Path to the Policy file")
+    watch_parser.add_argument(
+        "--out",
+        default=str(_default_out_path()),
+        help="Path to write the Generated Config to (default: %(default)s)",
+    )
+    watch_parser.add_argument(
+        "--home", default=None, help="Instance directory (default: $LITELLM_MAINTAINER_HOME)"
+    )
+    watch_parser.add_argument(
+        "--env", default=None, help="Path to a .env-style file to redact from output"
+    )
+    watch_parser.add_argument(
+        "--proxy-base",
+        default="http://localhost:4000",
+        help="The running proxy's base URL, checked for liveliness (default: %(default)s)",
+    )
+    watch_parser.add_argument(
+        "--provider-modules-source",
+        default=None,
+        help="Directory of provider handler modules to deploy (default: none deployed)",
+    )
+    watch_parser.add_argument(
+        "--provider-modules-target",
+        default=None,
+        help="Directory to deploy provider handler modules into, content-compare only",
+    )
+    watch_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Write anyway when only a safety-rail threshold refused (never a validation failure)",
+    )
+    litellm_maintainer.watcher.add_watch_arguments(watch_parser)
+    watch_parser.set_defaults(func=litellm_maintainer.watcher.cmd_watch, dry_run=False)
 
     install_parser = subparsers.add_parser(
         "install", help="Write the launchd plist that ticks 'run'. Never calls launchctl."
