@@ -1,0 +1,172 @@
+# Provider and litellm gotchas
+
+These traps come from building and testing a large multi-provider litellm
+config. Read this file before you add a provider. Each item cost real
+debugging time.
+
+## Warning: a wrong provider prefix sends your traffic to the wrong vendor
+
+litellm routes on the prefix of `litellm_params.model`. It accepts only
+provider names it knows. Two different failures follow from this.
+
+An unknown prefix fails loudly. `model: poolside/laguna-m.1:free` gives
+`LLM Provider NOT provided`, because `poolside` is not a litellm
+provider.
+
+A *known* prefix fails silently, which is worse. An OpenRouter model id
+such as `cohere/north-mini-code:free` starts with `cohere`, so litellm
+sends the request to Cohere's real API with your OpenRouter key. You get
+an authentication error from a vendor you did not intend to call.
+
+Always prefix with the routing provider, not the model vendor. Write
+`openrouter/cohere/north-mini-code:free`.
+
+## Some providers wrap successful responses
+
+One provider returns successful chat completions inside an envelope:
+
+```json
+{ "data": { "choices": [ ... ] }, "success": true }
+```
+
+Its error responses are *not* wrapped. They arrive as plain
+`{"error": {...}}` at the top level.
+
+This combination is deceptive. A standard OpenAI-compatible client parses
+the errors correctly and fails only on success, with a message such as
+`provider returned a response with no 'choices'`. The integration looks
+half-working when it is actually zero-working.
+
+To fix it, write a `CustomLLM` subclass that unwraps the envelope. Then
+register it in `config.yaml`:
+
+```yaml
+litellm_settings:
+  custom_provider_map:
+    - provider: myprovider
+      custom_handler: my_provider.handler
+```
+
+Check the provider's *model listing* endpoint for the same pattern. A
+provider that nests its model list under `data` often nests completions
+too.
+
+## The proxy environment can differ from your .env file
+
+`load_dotenv()` does not overwrite a variable that already exists in the
+environment. A stale export in your shell profile therefore wins over
+the correct value in `.env`.
+
+The symptom is confusing. Every model fails with an authentication error
+through the proxy, but the same credentials work when you call the
+provider directly.
+
+Do not debug `config.yaml` first. Inspect the proxy process instead. On
+macOS, run `ps -E -p <pid>` and compare each variable against `.env`.
+Watch for two cases: a placeholder value, and a variable with a similar
+but different name.
+
+Beware: that command prints live secrets. Do not save its output.
+
+## Probe concurrency creates false failures
+
+Free tiers limit requests per minute. Concurrent health checks trip those
+limits, and the provider returns 429. A naive checker records this as
+"the model is broken".
+
+We measured this. Nine verdicts changed between two runs of an identical
+config. One model gave FAIL, then PASS, then FAIL across three runs. One
+provider reported `Worker local total request limit reached (180/32)` —
+our own checker caused that.
+
+Treat a rate-limit failure as a third outcome, not as a failure. Record
+"measured nothing" and leave the previous state alone. Set a concurrency
+limit and a minimum interval for each provider separately. Subscription
+providers tolerate parallel calls. Free tiers need one call at a time.
+
+## A catalogue can report a model as available when it is not
+
+Verify every model with a real call. A discovery feed or catalogue states
+what is *worth* testing. It does not prove what works.
+
+We found three kinds of disagreement, all on entries the catalogue marked
+`available` with a fresh timestamp:
+
+- A model returned 400. The provider's own plan tier did not include it.
+- A model returned 502 on every attempt.
+- A model returned 404. The vendor had deprecated it for new accounts.
+
+A benchmark score also proves nothing about reachability. A model can
+score well and still be a dead identifier.
+
+## Model identifiers need normalisation per provider
+
+Providers state ids in their own form. Gemini reports
+`models/gemini-3.5-flash`. litellm needs `gemini/gemini-3.5-flash`, so
+you must remove the `models/` prefix.
+
+A provider can also expose one model over more than one protocol. Do not
+assume a documented SDK route is the only route. Test the alternative
+before you build a special case for it — we removed one special case this
+way.
+
+## litellm cannot price a generic openai/ model
+
+litellm reads its own price map by provider and model name. A native
+prefix such as `groq/` or `openrouter/` resolves and cost tracking works.
+
+A generic `openai/<model>` with an explicit `api_base` does not resolve.
+`get_model_info()` raises, and litellm reports the spend as zero.
+
+To fix it, supply the rates yourself in `model_info`:
+
+```yaml
+model_info:
+  input_cost_per_token: 0.0000014
+  output_cost_per_token: 0.0000044
+```
+
+Be careful with subscription plans. Their published rates are list
+prices, not amounts you pay. Mark such entries so a reader cannot mistake
+the figures for an invoice.
+
+## Duplicate model_name values do not raise an error
+
+litellm treats two entries with the same `model_name` as one
+load-balancing group. It splits traffic between them.
+
+This hides a mistake. Two entries can point at different models, and the
+proxy starts normally. Validate that every `model_name` is unique before
+you write the file.
+
+## Claude 5 models reject temperature=0
+
+The Claude 5 family accepts `temperature=1` only. A health check that
+sends `temperature=0` fails on every Claude 5 model.
+
+Send no `temperature` unless you need one. Alternatively, set
+`litellm_settings.drop_params: true`.
+
+## The Responses API needs a list
+
+Models that use the Responses API need `input` as a list of message
+objects. A bare string returns `{"detail": "Input must be a list"}`.
+
+```python
+litellm.responses(
+    input=[{"role": "user", "content": "..."}],
+    model="...",
+)
+```
+
+## Quota errors carry a reset time, in prose
+
+Providers tell you when a quota resets. No provider we tested puts the
+value in a machine-readable field. Two routes to the same plan returned
+different JSON shapes, and both buried the same timestamp in the message
+text.
+
+Parse the message to get the reset time. Store it. Then skip the model
+until that time passes, and restore it afterwards without a call. A
+recovery on the clock costs nothing, so it also works for a model you
+cannot check directly.

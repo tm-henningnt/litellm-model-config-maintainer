@@ -1,0 +1,22 @@
+# Secrets and instance credentials
+.env
+.env.local
+
+# Instance data. It must never reach this repository.
+# The real files live in $LITELLM_MAINTAINER_HOME
+# (default ~/.config/litellm-maintainer).
+policy.yaml
+state/
+snapshots/
+notes.md
+feedback.md
+
+# Caches
+.cache/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
