@@ -1,9 +1,11 @@
 """The Generator's write adapter.
 
 Writes a config document, produced by `plan`, to the Generated Config
-path as YAML. This module is an adapter: it performs the one write and
-holds no decision. Snapshots, safety refusals and rollback belong to a
-later ticket; this module does not build them.
+path as YAML, and reads the config already there before a new write
+replaces it. This module is an adapter: it performs the one read and
+the one write, and holds no decision. The safety checks that decide
+whether to write at all — snapshot, removal-share refusal, rollback,
+the envelope-downgrade report — live in `litellm_maintainer.safety`.
 """
 
 from __future__ import annotations
@@ -34,3 +36,30 @@ def write_config(config: dict[str, Any], path: Path) -> None:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render_config(config))
+
+
+def read_previous_config(path: Path) -> dict[str, Any] | None:
+    """Read the Generated Config already at `path`, before a new write.
+
+    Returns `None` when `path` does not exist yet (the first run ever)
+    or does not parse as YAML. Never raises: a previous config this
+    reader cannot make sense of gives the safety rail nothing to
+    compare against, which is the same as a first run, not a reason to
+    stop the new run.
+
+    `litellm_maintainer.safety.detect_envelope_downgrades` and
+    `removed_aliases` read this value. Nothing here strips the
+    `HEADER` comment first; `yaml.safe_load` ignores YAML comments on
+    its own.
+    """
+    try:
+        raw_text = path.read_text()
+    except FileNotFoundError:
+        return None
+    try:
+        document = yaml.safe_load(raw_text)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(document, dict):
+        return None
+    return document

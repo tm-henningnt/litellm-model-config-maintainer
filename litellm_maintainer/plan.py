@@ -101,6 +101,19 @@ class PlanReport:
     notice the Feed's own collector published, tolerant of a notice
     shape this tool does not recognise (see
     `litellm_maintainer.pricing.summarize_feed_notices`).
+
+    `restorable_by_probe` lists a Discovered Offering id that is
+    `hidden`, leaving its catalogue (spec-corrections.md, correction
+    9), and would clear every other Selection filter, but is absent
+    from `health` (or holds no success record there). It stays out of
+    `admitted` on this run for one reason only: no Probe has recorded a
+    success for it yet. Once one does, the ordinary Sunsetting rule
+    admits it with no Policy change. `cli.cmd_generate` reads the
+    length of this tuple to warn the operator when it runs with empty
+    Health State: 4 of the operator's 78 Aliases take exactly this
+    path (correction 9), and 4 of 78 is under the default
+    `maximum_removal_share`, so the removal-share safety check does not
+    catch the loss on its own.
     """
 
     admitted: tuple[str, ...] = ()
@@ -111,6 +124,7 @@ class PlanReport:
     pricing_contradictions: tuple[PricingContradiction, ...] = ()
     duplicate_provider_model_ids: tuple[DuplicateProviderModelId, ...] = ()
     feed_notices: tuple[str, ...] = ()
+    restorable_by_probe: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -168,6 +182,34 @@ def _admit_offering(offering, policy: Policy, candidates: list[str]) -> bool:
         candidates.append(offering.id)
         return False
     return score >= policy.quality.minimum_coding_score
+
+
+def _would_pass_selection_ignoring_visibility(
+    offering: Offering,
+    *,
+    allowed_ids: set[str] | None,
+    allowed_pricing: set[str] | None,
+    policy: Policy,
+) -> bool:
+    """Whether `offering` would clear every Selection filter but visibility.
+
+    Used only to compute `PlanReport.restorable_by_probe`: it repeats
+    the baseline, named-model, pricing, Withheld and quality checks the
+    main loop in `plan` already applies, skipping only the visibility
+    check (the whole point here) and the Excluded check (health has no
+    record yet by construction — see the caller). A scratch list
+    absorbs any Candidate `_admit_offering` would otherwise record, so
+    counting a restorable Offering never pollutes `PlanReport.candidates`.
+    """
+    if not _passes_baseline(offering):
+        return False
+    if allowed_ids is not None and offering.id not in allowed_ids:
+        return False
+    if allowed_pricing is not None and offering.pricing_kind not in allowed_pricing:
+        return False
+    if offering.id in policy.withheld:
+        return False
+    return _admit_offering(offering, policy, [])
 
 
 def _is_sunsetting(offering: Offering, record: OfferingHealth | None) -> bool:
@@ -248,6 +290,7 @@ def plan(
     sunsetting: list[str] = []
     excluded: list[str] = []
     pricing_contradictions: list[PricingContradiction] = []
+    restorable_by_probe: list[str] = []
 
     # Both checks read the whole Feed document, not the admitted set:
     # the hazard is in the Feed's own shape, regardless of Selection.
@@ -333,6 +376,24 @@ def plan(
             # `record.excluded`. Every other filter below still applies
             # unchanged.
             if offering.visibility != "listed" and not sunsetting_offering:
+                # This Offering would be Sunsetting, not merely hidden,
+                # the moment our own Prober records one success for it
+                # (see `_is_sunsetting`). Count it as restorable when it
+                # is leaving its catalogue, holds no such record yet,
+                # is not superseded by a Declared Offering, and clears
+                # every other Selection filter.
+                if (
+                    offering.availability_status in _LEAVING_AVAILABILITY_STATUSES
+                    and (record is None or record.last_success_at is None)
+                    and offering.id not in superseded_ids
+                    and _would_pass_selection_ignoring_visibility(
+                        offering,
+                        allowed_ids=allowed_ids,
+                        allowed_pricing=allowed_pricing,
+                        policy=policy,
+                    )
+                ):
+                    restorable_by_probe.append(offering.id)
                 continue
             if not _passes_baseline(offering):
                 continue
@@ -437,6 +498,7 @@ def plan(
         pricing_contradictions=tuple(pricing_contradictions),
         duplicate_provider_model_ids=duplicate_provider_model_ids,
         feed_notices=feed_notices,
+        restorable_by_probe=tuple(restorable_by_probe),
     )
     return PlanResult(config=config, report=report, refusal=None)
 
