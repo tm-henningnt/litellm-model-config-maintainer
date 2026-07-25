@@ -6,8 +6,18 @@ Cline wraps successful chat completions in a non-standard envelope
 completion object at the top level. litellm's openai-compatible client
 does not know to unwrap this, so every call fails with
 "provider returned a response with no 'choices'" even though the
-underlying request succeeded. Error responses are NOT wrapped
-({"error": {...}} at the top level), so those already parse correctly.
+underlying request succeeded.
+
+Failure responses are also non-standard, and in a different way. The
+provider returns a top-level `error` holding a plain **string**, beside
+`"success": false`:
+
+    {"error": "model not found", "success": false}
+
+That is not the OpenAI shape, which puts an object under `error`. So a
+plain OpenAI-compatible client breaks on failure as well as on success.
+Treat a body carrying an `error`, or a false `success`, as a failure
+whatever the HTTP status reports.
 
 This handler makes the request directly and unwraps the envelope
 before handing the response back to litellm.
