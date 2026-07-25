@@ -39,6 +39,7 @@ reports.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -73,6 +74,9 @@ SMOKE_MESSAGES: tuple[dict[str, str], ...] = ({"role": "user", "content": "ping"
 SMOKE_MAX_TOKENS = 8
 
 _DECLARED_RULE_PREFIX = "declared"
+
+_SSE_DATA_PREFIX = "data:"
+_SSE_DONE_SENTINEL = "[DONE]"
 
 # A record with no recorded success sorts as though it succeeded at the
 # start of time: worse than any real success, better than nothing when
@@ -200,12 +204,20 @@ def build_smoke_entries(*, feed: Feed, policy: Policy) -> tuple[SmokeEntry, ...]
     Mirrors `litellm_maintainer.prober`'s own admission logic
     (`_discovered_admitted`, `_declared_admitted`) rather than
     re-deriving it, so the smoke check's worklist cannot silently drift
-    from the Prober's. A Passthrough Auth Declared Offering is never
-    included: the smoke check authenticates with the proxy's own
-    `LITELLM_MASTER_KEY`, and a Passthrough Auth Offering's credentials
-    come from the calling client, not the proxy (CONTEXT.md,
+    from the Prober's. A Passthrough Auth Declared Offering is excluded
+    by default: the smoke check authenticates with the proxy's own
+    `LITELLM_MASTER_KEY`, and an ordinary Passthrough Auth Offering's
+    credentials come from the calling client, not the proxy (CONTEXT.md,
     "Passthrough Auth"), so a call under the proxy's own credential
     would measure the wrong thing, exactly as it would for the Prober.
+
+    A Passthrough Auth Declared Offering that also sets
+    `proxy_authenticated: true` is the one exception: the proxy holds
+    that Offering's credential itself, so a call under the proxy's own
+    credential measures the real thing. This flag governs the smoke
+    check only. It changes nothing about the Prober, which still skips
+    every Passthrough Auth Offering, and nothing about `reduce`, whose
+    Passthrough Auth exemption stands unchanged.
     """
     entries: list[SmokeEntry] = []
 
@@ -231,6 +243,15 @@ def build_smoke_entries(*, feed: Feed, policy: Policy) -> tuple[SmokeEntry, ...]
 
     declared_probeable, _passthrough = _declared_admitted(policy)
     for alias, declared in sorted(declared_probeable.items()):
+        rule = f"{_DECLARED_RULE_PREFIX}:{_declared_provider_id(declared)}"
+        entries.append(SmokeEntry(key=alias, alias=alias, rule=rule))
+
+    proxy_authenticated = {
+        declared.alias: declared
+        for declared in policy.declared
+        if declared.passthrough_auth and declared.proxy_authenticated
+    }
+    for alias, declared in sorted(proxy_authenticated.items()):
         rule = f"{_DECLARED_RULE_PREFIX}:{_declared_provider_id(declared)}"
         entries.append(SmokeEntry(key=alias, alias=alias, rule=rule))
 
@@ -372,21 +393,122 @@ def format_smoke_line(check: RuleCheck) -> str:
     return f"{check.rule}: FAILED ({check.alias}) -- {check.detail}"
 
 
+def build_smoke_payload(entry: SmokeEntry) -> dict[str, Any]:
+    """Build the request body the smoke check sends for one entry.
+
+    Requests a streamed response: `stream` is always `True`. A measured
+    fact on 2026-07-26 forces this. The ChatGPT Passthrough Auth route
+    answers a streamed request and fails a non-streamed one with
+    "Unknown items in responses API response: []" -- a fault in
+    litellm's own responses transformation, at every token budget, with
+    a valid credential. So a non-streaming check reports a false
+    failure on six working Aliases. A health check must not invent
+    failures, so streaming is the only mode this check uses, for every
+    rule, not only for the Offerings that need it.
+
+    Sends no `temperature` key. The Claude 5 family accepts
+    `temperature=1` only (docs/gotchas.md, "Claude 5 models reject
+    temperature=0"); omitting the key avoids the trap for every model.
+    """
+    return {
+        "model": entry.alias,
+        "messages": list(SMOKE_MESSAGES),
+        "max_tokens": SMOKE_MAX_TOKENS,
+        "stream": True,
+    }
+
+
+@dataclass(frozen=True)
+class StreamedRead:
+    """What one streamed smoke response carried.
+
+    `chunks_seen` counts well-formed chat completion chunks. It decides
+    whether the call Answered, because the smoke check tests WIRING, not
+    an answer. `content` is the assistant text, for the report only.
+    """
+
+    content: str
+    chunks_seen: int
+
+
+def extract_streamed_content(raw_text: str) -> StreamedRead:
+    """Read a streamed SSE response body.
+
+    Read each Server-Sent Event line. Ignore a blank line, a keep-alive
+    comment line (starts with `:`), a line that carries no `data:`
+    field, and the `[DONE]` sentinel. Ignore a chunk this function
+    cannot parse as JSON -- a parse failure is not a provider failure,
+    the same class of mistake the streaming change itself fixes.
+
+    Count every well-formed chunk, and separately concatenate any
+    assistant content it carries. The two differ, and the difference
+    matters: a reasoning model on a small token budget spends it on
+    `reasoning_content` and emits `content: ""`. That is a working
+    route, not a malformed response. Never raise.
+    """
+    chunks: list[str] = []
+    seen = 0
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith(_SSE_DATA_PREFIX):
+            continue
+        data = line[len(_SSE_DATA_PREFIX) :].strip()
+        if not data or data == _SSE_DONE_SENTINEL:
+            continue
+        try:
+            parsed = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        choices = parsed.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        first_choice = choices[0]
+        if not isinstance(first_choice, dict):
+            continue
+        delta = first_choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        seen += 1
+        content = delta.get("content")
+        if content:
+            chunks.append(str(content))
+    return StreamedRead(content="".join(chunks), chunks_seen=seen)
+
+
 def live_smoke_transport(
     entry: SmokeEntry, *, base_url: str, credential: str | None, timeout: float = 15.0
 ) -> TransportResponse:
-    """Call the running proxy for one smoke entry.
+    """Call the running proxy for one smoke entry, as a streamed request.
 
     Never invoked by a test and never invoked by `--dry-run`. Posts to
     `base_url` (the proxy's own `/v1/chat/completions` endpoint) with
     `Authorization: Bearer <credential>` -- the proxy's own
     `LITELLM_MASTER_KEY`. `litellm_maintainer.cli` resolves `credential`
     from the environment and passes it in. This function never reads
-    the environment and never hardcodes a credential. The proxy itself
-    resolves the Offering's own provider credential, internally, from
-    its own process environment. This function, and this whole check,
-    never see it (docs/gotchas.md, "The proxy environment can differ
-    from your .env file" -- that gap is exactly what this call is for).
+    the environment and never hardcodes a credential.
+
+    The request always streams (see `build_smoke_payload` for why). The
+    proxy resolves each Offering's own provider credential itself, from
+    its own process environment -- for an ordinary Offering that
+    credential is the caller's, forwarded through; for a
+    `proxy_authenticated` Passthrough Auth Offering, the proxy holds and
+    uses the credential itself, so a call under the proxy's own
+    `LITELLM_MASTER_KEY` measures the real thing. This function never
+    sees the Offering's own credential either way (docs/gotchas.md,
+    "The proxy environment can differ from your .env file" -- that gap
+    is exactly what this call is for).
+
+    Reads a success body with `extract_streamed_content`, which ignores
+    any chunk it cannot parse rather than reading a parse failure as a
+    provider failure. `classify` sees a `choices` key when the stream
+    carried at least one well-formed chunk, so a stream of only `[DONE]`
+    and keep-alives reads as a malformed response, never as Answered. An
+    error status is read from the plain JSON body, as before: the proxy
+    does not stream an error.
     """
     import httpx
 
@@ -394,19 +516,28 @@ def live_smoke_transport(
     if credential:
         headers["Authorization"] = f"Bearer {credential}"
 
-    payload = {
-        "model": entry.alias,
-        "messages": list(SMOKE_MESSAGES),
-        "max_tokens": SMOKE_MAX_TOKENS,
-    }
+    payload = build_smoke_payload(entry)
 
     try:
         response = httpx.post(base_url, json=payload, headers=headers, timeout=timeout)
     except httpx.HTTPError:
         return TransportResponse(http_status=None, body=None, transport="timeout")
 
-    try:
-        body = response.json()
-    except ValueError:
-        body = None
+    if response.status_code >= 400:
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        return TransportResponse(http_status=response.status_code, body=body, transport=None)
+
+    read = extract_streamed_content(response.text)
+    # Answered when the stream carried at least one well-formed chunk,
+    # not when it carried text. This check tests wiring: a chunk proves
+    # the route resolved, the handler is registered, the base URL is
+    # right and the credential worked. A reasoning model on a small
+    # token budget spends it all on reasoning and emits empty content,
+    # and that is a working route.
+    body: dict[str, Any] = (
+        {"choices": [{"message": {"content": read.content}}]} if read.chunks_seen else {}
+    )
     return TransportResponse(http_status=response.status_code, body=body, transport=None)

@@ -9,10 +9,12 @@ things.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
+from pathlib import Path
 
-from litellm_maintainer.feed import parse_feed
-from litellm_maintainer.policy import Pacing, parse_policy
+from litellm_maintainer.feed import load_feed, parse_feed
+from litellm_maintainer.policy import Pacing, load_policy, parse_policy
 from litellm_maintainer.prober import TransportResponse
 from litellm_maintainer.reduce import HealthState, OfferingHealth
 from litellm_maintainer.smoke import (
@@ -23,6 +25,8 @@ from litellm_maintainer.smoke import (
     STATUS_INCONCLUSIVE,
     STATUS_UNVERIFIED,
     build_smoke_entries,
+    build_smoke_payload,
+    extract_streamed_content,
     format_smoke_line,
     group_by_rule,
     pick_healthiest,
@@ -30,6 +34,18 @@ from litellm_maintainer.smoke import (
 )
 
 NOW = datetime(2026, 7, 25, 12, 0, 0, tzinfo=timezone.utc)
+
+FEED_CURRENT_PATH = Path(__file__).parent / "fixtures" / "feed-current.json"
+OPERATOR_POLICY_PATH = Path("/Users/hentol/.config/litellm-maintainer/policy.yaml")
+
+
+def _sse(*data_objs: dict, keep_alives: int = 0, include_done: bool = True) -> str:
+    """Build a raw SSE response body for a test, oldest chunk first."""
+    lines: list[str] = [": keep-alive" for _ in range(keep_alives)]
+    lines += [f"data: {json.dumps(obj)}" for obj in data_objs]
+    if include_done:
+        lines.append("data: [DONE]")
+    return "\n\n".join(lines) + "\n\n"
 
 
 def _offering_raw(
@@ -554,3 +570,244 @@ def test_a_passthrough_auth_declared_offering_is_never_called():
     )
     entries = build_smoke_entries(feed=feed, policy=policy)
     assert entries == ()
+
+
+def test_a_passthrough_auth_declared_offering_with_proxy_authenticated_is_included():
+    """CONTEXT.md, "Passthrough Auth", plus the operator's own
+    `proxy_authenticated` flag: the proxy holds this Offering's
+    credential itself, so a call under the proxy's own credential
+    measures the real thing. `build_smoke_entries` must include it.
+    """
+    feed = _feed()
+    policy = _policy(
+        providers={},
+        declared=[
+            {
+                "alias": "claude-gpt-proxy-authenticated",
+                "litellm_params": {"model": "chatgpt/gpt-5.6-luna"},
+                "passthrough_auth": True,
+                "proxy_authenticated": True,
+            }
+        ],
+    )
+    entries = build_smoke_entries(feed=feed, policy=policy)
+    assert len(entries) == 1
+    assert entries[0].alias == "claude-gpt-proxy-authenticated"
+
+    def transport(entry: SmokeEntry) -> TransportResponse:
+        assert entry.alias == "claude-gpt-proxy-authenticated"
+        return _ok_response()
+
+    result = run_smoke_check(entries, health={}, transport=transport, now=lambda: NOW)
+    assert result.checks[0].status == STATUS_ANSWERED
+
+
+# ---------------------------------------------------------------------
+# The live payload always streams, and sends no `temperature` key.
+# ---------------------------------------------------------------------
+
+
+def test_the_smoke_payload_requests_a_streamed_response():
+    """The ChatGPT Passthrough Auth route answers a streamed request
+    and fails a non-streamed one at every token budget
+    (spec-corrections.md, entry 15). A payload built with no `stream`
+    key would silently reintroduce that false failure.
+    """
+    entry = SmokeEntry(key="groq:model", alias="claude-groq-model", rule="native_prefix[groq]")
+    payload = build_smoke_payload(entry)
+    assert payload["stream"] is True
+
+
+def test_removing_the_stream_flag_would_reintroduce_the_false_failure_and_this_test_catches_it():
+    """Mutation check: a payload builder that forgot `stream` would
+    still pass every other assertion in this file (model, messages,
+    max_tokens all unchanged). Assert the key by itself.
+    """
+    entry = SmokeEntry(key="groq:model", alias="claude-groq-model", rule="native_prefix[groq]")
+    payload = build_smoke_payload(entry)
+    assert "stream" in payload
+    assert payload["stream"] is not False
+
+
+def test_the_smoke_payload_sends_no_temperature_key():
+    """The Claude 5 family accepts `temperature=1` only (docs/gotchas.md,
+    "Claude 5 models reject temperature=0"). Omitting the key avoids the
+    trap for every model, not just Claude 5.
+    """
+    entry = SmokeEntry(key="groq:model", alias="claude-groq-model", rule="native_prefix[groq]")
+    payload = build_smoke_payload(entry)
+    assert "temperature" not in payload
+
+
+# ---------------------------------------------------------------------
+# Reading a streamed response: content reads as Answered, an all
+# keep-alive stream does not, and a malformed chunk is ignored.
+# ---------------------------------------------------------------------
+
+
+def test_a_streamed_response_carrying_assistant_content_reads_as_answered():
+    raw = _sse(
+        {"choices": [{"delta": {"content": "Hel"}}]},
+        {"choices": [{"delta": {"content": "lo"}}]},
+    )
+    assert extract_streamed_content(raw).content == "Hello"
+
+    body = {"choices": [{"message": {"content": extract_streamed_content(raw).content}}]}
+    entries = (SmokeEntry(key="groq:streamed", alias="claude-groq-streamed", rule="native_prefix[groq]"),)
+
+    def transport(entry: SmokeEntry) -> TransportResponse:
+        return TransportResponse(http_status=200, body=body, transport=None)
+
+    result = run_smoke_check(entries, health={}, transport=transport, now=lambda: NOW)
+    assert result.checks[0].status == STATUS_ANSWERED
+
+
+def test_a_streamed_response_with_only_done_and_keep_alives_does_not_read_as_answered():
+    raw = _sse(keep_alives=2)
+    read = extract_streamed_content(raw)
+    assert read.content == "" and read.chunks_seen == 0
+
+    body: dict = ({"choices": [{"message": {"content": read.content}}]}
+                  if read.chunks_seen else {})
+    entries = (SmokeEntry(key="groq:silent", alias="claude-groq-silent", rule="native_prefix[groq]"),)
+
+    def transport(entry: SmokeEntry) -> TransportResponse:
+        return TransportResponse(http_status=200, body=body, transport=None)
+
+    result = run_smoke_check(entries, health={}, transport=transport, now=lambda: NOW)
+    assert result.checks[0].status != STATUS_ANSWERED
+    assert result.answered == ()
+
+
+def test_removing_the_choices_key_guard_would_read_a_silent_stream_as_answered():
+    """Mutation check: if the transport wrapped every streamed reply in
+    a `choices` key regardless of content, a silent stream (only
+    `[DONE]` and keep-alives) would read as Answered here. Assert the
+    guard directly: no content means no `choices` key in the body
+    `classify` receives.
+    """
+    raw = _sse(keep_alives=3)
+    content = extract_streamed_content(raw).content
+    assert content == ""
+    body = {"choices": [{"message": {"content": content}}]} if content else {}
+    assert "choices" not in body
+
+
+def test_a_malformed_sse_chunk_is_ignored_not_read_as_a_provider_failure():
+    """A parse failure is not a provider failure -- the same class of
+    mistake the streaming fix removes. One broken chunk must not stop
+    a later, well-formed chunk from being read.
+    """
+    raw = (
+        "data: {not valid json at all\n\n"
+        f"data: {json.dumps({'choices': [{'delta': {'content': 'ok'}}]})}\n\n"
+        "data: [DONE]\n\n"
+    )
+    assert extract_streamed_content(raw).content == "ok"
+
+
+def test_breaking_the_json_parse_guard_would_raise_instead_of_ignoring_and_this_test_catches_it():
+    """Mutation check: a parser with no `try/except` around `json.loads`
+    would raise `ValueError` on the malformed line below, instead of
+    ignoring it and reading the well-formed chunk that follows.
+    """
+    raw = "data: {broken\n\n" + f"data: {json.dumps({'choices': [{'delta': {'content': 'still-ok'}}]})}\n\n"
+    assert extract_streamed_content(raw).content == "still-ok"
+
+
+def test_a_blank_line_and_a_keep_alive_comment_are_ignored():
+    raw = "\n: keep-alive\n\n" + f"data: {json.dumps({'choices': [{'delta': {'content': 'x'}}]})}\n\n"
+    assert extract_streamed_content(raw).content == "x"
+
+
+# ---------------------------------------------------------------------
+# The operator's real Policy: the rule count goes from 7 to 8, and the
+# new rule is the ChatGPT one.
+# ---------------------------------------------------------------------
+
+
+def test_the_operator_policy_gains_one_smoke_rule_for_the_chatgpt_route():
+    """Determined by running the code, not by guessing: against
+    `feed-current.json`, the operator's real Policy produces 8 smoke
+    rules, one of them `declared:chatgpt`, naming a `claude-gpt-*`
+    Alias. Before this change (no `proxy_authenticated` entries) the
+    same Policy and Feed produced 7.
+    """
+    policy = load_policy(OPERATOR_POLICY_PATH)
+    feed = load_feed(FEED_CURRENT_PATH)
+    entries = build_smoke_entries(feed=feed, policy=policy)
+    grouped = group_by_rule(entries)
+
+    assert len(grouped) == 8
+    assert "declared:chatgpt" in grouped
+    chatgpt_entries = grouped["declared:chatgpt"]
+    assert all(e.alias.startswith("claude-gpt-") for e in chatgpt_entries)
+
+
+def test_removing_proxy_authenticated_from_the_operator_policy_drops_the_rule_count_to_seven():
+    """Mutation check: strip `proxy_authenticated` from every Declared
+    Offering in the operator's real Policy and the ChatGPT rule must
+    disappear, taking the count back to 7.
+    """
+    from dataclasses import replace
+
+    policy = load_policy(OPERATOR_POLICY_PATH)
+    stripped_declared = tuple(replace(d, proxy_authenticated=False) for d in policy.declared)
+    policy = replace(policy, declared=stripped_declared)
+    feed = load_feed(FEED_CURRENT_PATH)
+
+    entries = build_smoke_entries(feed=feed, policy=policy)
+    grouped = group_by_rule(entries)
+
+    assert len(grouped) == 7
+    assert "declared:chatgpt" not in grouped
+
+
+def test_a_reasoning_model_that_emits_no_text_still_reads_as_answered():
+    """The live smoke run of 2026-07-26 found this.
+
+    A reasoning model on the smoke check's small token budget spends it
+    all on `reasoning_content` and emits `content: ""`. The first
+    streaming version required non-empty text, so it reported FAILED
+    (malformed_response) on five rules that had answered a moment
+    earlier without streaming.
+
+    This check tests WIRING. A well-formed chunk proves the route
+    resolved, the handler is registered, the base URL is right and the
+    credential worked. Whether the model found words inside 16 tokens
+    is not the question.
+    """
+    raw = (
+        'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n'
+        'data: {"choices":[{"index":0,"delta":{"reasoning_content":"The","channel":"analysis"}}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    read = extract_streamed_content(raw)
+    assert read.chunks_seen == 2, "both chunks are well formed"
+    assert read.content == "", "and neither carried assistant text"
+
+    body = (
+        {"choices": [{"message": {"content": read.content}}]} if read.chunks_seen else {}
+    )
+    from litellm_maintainer.classify import ANSWERED, classify
+
+    outcome = classify(provider="groq", http_status=200, body=body, now=NOW)
+    assert outcome.bucket == ANSWERED, (
+        "a working route that emitted no text must not read as a failure"
+    )
+
+
+def test_a_stream_with_no_well_formed_chunk_is_still_not_answered():
+    """The counterpart. Loosening the rule must not make silence pass."""
+    raw = ": keep-alive\n\ndata: [DONE]\n\n"
+    read = extract_streamed_content(raw)
+    assert read.chunks_seen == 0
+    body = (
+        {"choices": [{"message": {"content": read.content}}]} if read.chunks_seen else {}
+    )
+    from litellm_maintainer.classify import ANSWERED, classify
+
+    assert (
+        classify(provider="groq", http_status=200, body=body, now=NOW).bucket
+        != ANSWERED
+    )

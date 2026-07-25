@@ -154,6 +154,19 @@ withheld:
 # reported but never Excludes it, because such a failure belongs to one
 # caller and not to the Offering.
 #
+# Set `proxy_authenticated: true` on a `passthrough_auth` entry only
+# when the proxy in fact holds and resolves this Offering's credential
+# itself, from its own process environment -- not from the calling
+# client, despite `passthrough_auth` being set. Evidence for this: a
+# call carrying only the proxy's own master key, no client credential
+# at all, still returns a completion. This flag governs the smoke check
+# only. It lets the smoke check include the Offering, calling it under
+# the proxy's own credential, because that call now measures the real
+# thing. It changes nothing about the Prober or about `reduce`: both
+# still treat the entry as ordinary Passthrough Auth. Leave it unset
+# (default `false`) for a Passthrough Auth entry where the caller truly
+# supplies the credential.
+#
 # Set `supersedes` to the Feed Offering id this declaration replaces,
 # when a Declared Offering and a Discovered one would otherwise share
 # an Alias. A Declared Offering always wins the collision; `supersedes`

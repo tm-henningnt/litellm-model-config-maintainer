@@ -54,7 +54,14 @@ REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {"translation_overrides"}
 
 PROVIDER_RULE_KEYS = {"mode", "pricing", "models", "translation"}
 NAMING_KEYS = {"provider_labels", "alias_overrides", "alias_prefix"}
-DECLARED_KEYS = {"alias", "litellm_params", "passthrough_auth", "supersedes", "model_info"}
+DECLARED_KEYS = {
+    "alias",
+    "litellm_params",
+    "passthrough_auth",
+    "proxy_authenticated",
+    "supersedes",
+    "model_info",
+}
 PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
 SCHEDULE_KEYS = {"enabled", "interval_minutes", "require_proxy", "maximum_staleness_hours"}
 SAFETY_KEYS = {"maximum_removal_share", "snapshot_count"}
@@ -159,11 +166,25 @@ class DeclaredOffering:
     the Prober never probes it, and a quota or authentication failure on
     it is reported but never Excludes it. `supersedes` names the Feed
     Offering id this declaration replaces, resolving a name collision.
+
+    `proxy_authenticated` marks a Passthrough Auth Offering whose
+    credential the proxy in fact holds and resolves itself, from its
+    own process environment, rather than from the calling client. This
+    is unusual: a call carrying only the proxy's own master key still
+    returns a completion. It governs the smoke check only
+    (`litellm_maintainer.smoke.build_smoke_entries`). It changes
+    nothing about the Prober and nothing about `reduce`: the Prober
+    still skips every Passthrough Auth Offering, because there is still
+    no direct route to construct for a litellm-internal OAuth provider,
+    and the Passthrough Auth exemption in `reduce` still stands.
+    Defaults to `False`, so a Policy that never sets it behaves exactly
+    as before.
     """
 
     alias: str
     litellm_params: dict[str, Any]
     passthrough_auth: bool = False
+    proxy_authenticated: bool = False
     supersedes: str | None = None
     model_info: dict[str, Any] | None = None
 
@@ -317,6 +338,8 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
         raise PolicyError(f"'{prefix}.litellm_params.model' is required")
     passthrough_auth = raw.get("passthrough_auth", False)
     passthrough_auth = _require_bool(passthrough_auth, f"{prefix}.passthrough_auth")
+    proxy_authenticated = raw.get("proxy_authenticated", False)
+    proxy_authenticated = _require_bool(proxy_authenticated, f"{prefix}.proxy_authenticated")
     supersedes = raw.get("supersedes")
     if supersedes is not None:
         supersedes = _require_str(supersedes, f"{prefix}.supersedes")
@@ -327,6 +350,7 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
         alias=alias,
         litellm_params=dict(litellm_params),
         passthrough_auth=passthrough_auth,
+        proxy_authenticated=proxy_authenticated,
         supersedes=supersedes,
         model_info=model_info,
     )
@@ -490,6 +514,8 @@ def describe_policy(policy: Policy) -> str:
         detail = f"model={declared.litellm_params.get('model')}"
         if declared.passthrough_auth:
             detail += " passthrough_auth=true"
+        if declared.proxy_authenticated:
+            detail += " proxy_authenticated=true"
         if declared.supersedes:
             detail += f" supersedes={declared.supersedes}"
         lines.append(f"  {declared.alias}: {detail}")
