@@ -14,12 +14,20 @@ function; they must not change the shape of `PlanResult`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from litellm_maintainer.feed import Feed, Offering
-from litellm_maintainer.policy import Policy, alias_for
+from litellm_maintainer.naming import alias_for
+from litellm_maintainer.policy import Policy
+from litellm_maintainer.pricing import (
+    DuplicateProviderModelId,
+    PricingContradiction,
+    cost_model_info,
+    find_duplicate_provider_model_ids,
+    summarize_feed_notices,
+)
 from litellm_maintainer.reduce import OfferingHealth
 from litellm_maintainer.translate import (
     ENVELOPE_HANDLER_PREFIX,
@@ -75,12 +83,34 @@ class PlanReport:
     missed once. `excluded` lists Offering ids Health State marks
     excluded, left out by the ordinary path — a Sunsetting Offering
     that stops answering ends up here, with no special case.
+
+    `aliases` maps each admitted Discovered Offering id to the Alias
+    `naming.alias_for` chose for it. A Declared Offering is not in this
+    map — the operator wrote its Alias by hand, so it needs no
+    derivation to report. This is what makes the Alias of a newly
+    admitted Offering visible in the report, so the operator can pin it
+    with an `alias_overrides` entry if they care (ticket 08).
+
+    `pricing_contradictions` lists an Offering the Feed prices `free`
+    while stating a non-zero token rate (ticket 09). Each is treated as
+    paid in the Generated Config; the entry here is the report of the
+    contradiction, not a refusal. `duplicate_provider_model_ids` lists
+    a provider id and model identifier that two or more Offerings in
+    the Feed both claim — a Feed-shape hazard, checked over the whole
+    Feed regardless of Selection. `feed_notices` carries one line per
+    notice the Feed's own collector published, tolerant of a notice
+    shape this tool does not recognise (see
+    `litellm_maintainer.pricing.summarize_feed_notices`).
     """
 
     admitted: tuple[str, ...] = ()
     candidates: tuple[str, ...] = ()
     sunsetting: tuple[str, ...] = ()
     excluded: tuple[str, ...] = ()
+    aliases: dict[str, str] = field(default_factory=dict)
+    pricing_contradictions: tuple[PricingContradiction, ...] = ()
+    duplicate_provider_model_ids: tuple[DuplicateProviderModelId, ...] = ()
+    feed_notices: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -199,12 +229,35 @@ def plan(
     candidates: list[str] = []
     sunsetting: list[str] = []
     excluded: list[str] = []
+    pricing_contradictions: list[PricingContradiction] = []
+
+    # Both checks read the whole Feed document, not the admitted set:
+    # the hazard is in the Feed's own shape, regardless of Selection.
+    duplicate_provider_model_ids = find_duplicate_provider_model_ids(feed)
+    feed_notices = summarize_feed_notices(feed.notices)
+    # Alias -> the Discovered Offering id that already claimed it.
+    # Checked before an Alias is granted, so two Discovered Offerings
+    # deriving the same Alias are caught in the order the Feed lists
+    # them.
+    alias_owner: dict[str, str] = {}
+    # Offering id -> the Alias `naming.alias_for` chose for it. Reported
+    # so a newly admitted Offering's Alias is visible to the operator.
+    aliases_by_id: dict[str, str] = {}
+
+    # A Declared Offering may name the Discovered Offering it supersedes
+    # (CONTEXT.md, "Declared Offering"; spec, "Declared Offerings"). That
+    # Discovered Offering is suppressed below: it never reaches
+    # Selection, so it cannot collide with the Declared entry that
+    # replaces it and never appears as admitted, Candidate or Excluded.
+    superseded_ids = {d.supersedes for d in policy.declared if d.supersedes}
+
+    # Alias -> the Declared Offering claiming it. Used to detect a
+    # Declared/Discovered Alias collision below, and to name the
+    # Declared side of the report when one is found.
+    declared_by_alias = {d.alias: d for d in policy.declared}
 
     # Declared Offerings pass through verbatim. The Feed does not
     # publish them, so no selection, translation or naming rule applies.
-    # Ticket 08 owns collision detection between a Declared Offering and
-    # a Discovered one sharing an Alias; this slice does not check for
-    # one.
     for declared in policy.declared:
         entry: dict[str, Any] = {
             "model_name": declared.alias,
@@ -253,6 +306,12 @@ def plan(
                 continue
             if offering.id in policy.withheld:
                 continue
+            if offering.id in superseded_ids:
+                # A Declared Offering names this one as the Discovered
+                # Offering it supersedes. Suppressed: it does not reach
+                # admission, so it cannot collide with the Declared
+                # entry, and it is neither reported nor excluded.
+                continue
 
             # The ordinary Excluded path. It applies uniformly, whether
             # or not the Offering is Sunsetting: a Sunsetting Offering
@@ -267,6 +326,38 @@ def plan(
                 continue
 
             alias = alias_for(policy, offering.id)
+
+            # A collision stops the run rather than corrupting routing.
+            # litellm treats two entries sharing a `model_name` as one
+            # load-balancing group, not an error, so an undetected
+            # collision would silently split traffic between two
+            # different models (docs/gotchas.md, "Duplicate model_name
+            # values do not raise an error"). A Declared Offering always
+            # wins conceptually, but "wins silently" is exactly the
+            # hidden mistake this check exists to prevent, so it still
+            # stops the run unless Policy names the resolution with
+            # `supersedes`.
+            declared_clash = declared_by_alias.get(alias)
+            if declared_clash is not None:
+                refusal = (
+                    f"Alias collision on {alias!r}: a Declared Offering "
+                    f"(model={declared_clash.litellm_params.get('model')!r}) "
+                    f"and the Discovered Offering {offering.id!r} both "
+                    f"claim it. Add 'supersedes: {offering.id!r}' to the "
+                    "Declared Offering in Policy to resolve it, or give "
+                    "one of the two a different Alias."
+                )
+                return PlanResult(config={}, report=PlanReport(), refusal=refusal)
+            other_owner = alias_owner.get(alias)
+            if other_owner is not None:
+                refusal = (
+                    f"Alias collision on {alias!r}: the Discovered "
+                    f"Offerings {other_owner!r} and {offering.id!r} both "
+                    "derive it. Add a 'naming.alias_overrides' entry in "
+                    "Policy for one of them to resolve it."
+                )
+                return PlanResult(config={}, report=PlanReport(), refusal=refusal)
+
             override = dict(rule.translation or {})
             override.update(policy.translation_overrides.get(offering.id, {}))
             try:
@@ -276,8 +367,17 @@ def plan(
             except UnknownProviderError:
                 continue
 
-            entries.append({"model_name": alias, "litellm_params": litellm_params})
+            model_info, contradiction = cost_model_info(offering, litellm_params)
+            if contradiction is not None:
+                pricing_contradictions.append(contradiction)
+
+            entry: dict[str, Any] = {"model_name": alias, "litellm_params": litellm_params}
+            if model_info:
+                entry["model_info"] = model_info
+            entries.append(entry)
             admitted.append(offering.id)
+            alias_owner[alias] = offering.id
+            aliases_by_id[offering.id] = alias
             if sunsetting_offering:
                 sunsetting.append(offering.id)
 
@@ -297,6 +397,10 @@ def plan(
         candidates=tuple(sorted(set(candidates))),
         sunsetting=tuple(sunsetting),
         excluded=tuple(excluded),
+        aliases=dict(aliases_by_id),
+        pricing_contradictions=tuple(pricing_contradictions),
+        duplicate_provider_model_ids=duplicate_provider_model_ids,
+        feed_notices=feed_notices,
     )
     return PlanResult(config=config, report=report, refusal=None)
 

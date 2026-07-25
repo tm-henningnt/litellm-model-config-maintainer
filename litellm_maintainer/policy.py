@@ -22,6 +22,13 @@ from typing import Any
 
 import yaml
 
+from litellm_maintainer.naming import alias_for, derive_alias  # noqa: F401
+
+# Ticket 08 moved `derive_alias` and `alias_for` to
+# `litellm_maintainer.naming`. Re-exported here so an existing
+# `from litellm_maintainer.policy import derive_alias` (or `alias_for`)
+# keeps working. Prefer importing from `naming` in new code.
+
 VALID_MODES = {"all", "named"}
 # The Feed publishes five pricing kinds. `subscription_included` is one
 # of them: 56 Offerings carry it in the audited snapshot. Reject a kind
@@ -440,63 +447,6 @@ def load_policy(path: Path) -> Policy:
     if raw is None:
         raise PolicyError("the Policy file is empty")
     return parse_policy(raw)
-
-
-def derive_alias(provider_label: str, provider_model_id: str, alias_prefix: str) -> str:
-    """Derive an Alias from a provider label and a model identifier.
-
-    Ticket 08 owns `litellm_maintainer/naming.py`. Import this function
-    from there, or move it there. Keep one authority for the rule.
-
-    The rule, in four steps. Warning: apply the steps in this order.
-
-    1. Lowercase the model identifier.
-    2. Keep only the part after the last `/`. This drops a vendor path
-       segment such as `google/` or `nvidia/`.
-    3. Replace each `:` with `-`. A variant marker such as `:free`
-       becomes an ordinary token.
-    4. Split on `-`. Drop a leading or a trailing token that the
-       provider label already contains. Do not drop a token in the
-       middle.
-
-    Join the surviving tokens with `-`. The Alias is
-    `alias_prefix + provider_label + "-" + the joined tokens`.
-
-    Step 4 stops a repeat. The label `gemini` plus the model
-    `gemini-3.5-flash` gives `claude-gemini-3.5-flash`, not
-    `claude-gemini-gemini-3.5-flash`. The label `cline-free` plus the
-    model `google/gemma-4-31b-it:free` gives
-    `claude-cline-free-gemma-4-31b-it`.
-
-    The rule reproduces 76 of the operator's 83 recorded Aliases. Seven
-    need an `alias_overrides` entry. See `tests/test_policy.py`.
-    """
-    tokens = [
-        token
-        for token in provider_model_id.lower().split("/")[-1].replace(":", "-").split("-")
-        if token
-    ]
-    label_tokens = set(provider_label.lower().split("-"))
-    while tokens and tokens[0] in label_tokens:
-        tokens.pop(0)
-    while tokens and tokens[-1] in label_tokens:
-        tokens.pop()
-    return f"{alias_prefix}{provider_label}-" + "-".join(tokens)
-
-
-def alias_for(policy: Policy, offering_id: str) -> str:
-    """Return the Alias for a Discovered Offering.
-
-    Use the `alias_overrides` entry when Policy holds one. Otherwise
-    derive the Alias with `derive_alias`. `offering_id` has the form
-    `<provider>:<provider_model_id>`.
-    """
-    override = policy.naming.alias_overrides.get(offering_id)
-    if override is not None:
-        return override
-    provider_id, _, provider_model_id = offering_id.partition(":")
-    label = policy.naming.provider_labels.get(provider_id, provider_id)
-    return derive_alias(label, provider_model_id, policy.naming.alias_prefix)
 
 
 def describe_policy(policy: Policy) -> str:
