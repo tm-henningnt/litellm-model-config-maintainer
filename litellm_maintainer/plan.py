@@ -1,0 +1,321 @@
+"""`plan`: the pure transform from Feed, Policy and Health State to a
+Generated Config.
+
+`plan` is PURE. It performs no network call, no filesystem read, no
+clock read and no environment read. `now` is a parameter, not a call to
+the clock. See the spec's "Three pure transforms and thin adapters".
+
+This ticket (05) implemented one slice: the baseline filter, Selection
+per the per-provider rule, the quality gate and Candidates, Alias
+naming, and the generic translation rule. Ticket 07 adds the ordinary
+Excluded check and Sunsetting. Later tickets extend this same
+function; they must not change the shape of `PlanResult`.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from litellm_maintainer.feed import Feed, Offering
+from litellm_maintainer.policy import Policy, alias_for
+from litellm_maintainer.reduce import OfferingHealth
+from litellm_maintainer.translate import (
+    ENVELOPE_HANDLER_PREFIX,
+    UnknownProviderError,
+    translate_offering,
+)
+
+# The Feed's own words for "leaving its provider's catalogue" (spec,
+# "Availability is a warning, not a verdict"). Verified against
+# `tests/fixtures/feed-current.json`: it carries three availability
+# values (`available`, `deprecated`, `retired`); `feed-audited.json`
+# carries only `available`. `available` is never a leaving status.
+_LEAVING_AVAILABILITY_STATUSES = frozenset({"deprecated", "retired"})
+
+# A baseline capability filter, applied regardless of provider mode.
+# An Offering must carry `tool_use`. An Offering carrying any of these
+# excluded capabilities does not appear, whatever else it carries. This
+# removes transcription, speech and moderation models without naming
+# them. Do not add `coding` to either list — see the spec's "Selection".
+#
+# The spec names the categories image, audio, video, embedding and
+# safety. The Feed's own capability vocabulary spells these
+# `image_generation`, `text_to_speech` / `speech_to_text`,
+# `video_generation`, `embeddings`, and `moderation` / `safety`. Note
+# `vision` (a chat model that accepts image input) is NOT excluded: it
+# is a different capability from `image_generation` (a model that
+# produces images), and several admitted OpenCode Go Offerings carry it.
+_REQUIRED_CAPABILITY = "tool_use"
+_EXCLUDED_CAPABILITIES = frozenset(
+    {
+        "image_generation",
+        "text_to_speech",
+        "speech_to_text",
+        "video_generation",
+        "embeddings",
+        "moderation",
+        "safety",
+    }
+)
+
+
+@dataclass(frozen=True)
+class PlanReport:
+    """What `plan` found, for the operator to read.
+
+    `admitted` lists the Offering ids written into the Generated
+    Config. `candidates` lists Offering ids that clear every structural
+    filter but carry no quality score and are not in
+    `approved_candidates` — reported, never added. `sunsetting` lists
+    admitted Offering ids the Feed reports as leaving their provider's
+    catalogue, kept because they still answer (CONTEXT.md,
+    "Sunsetting"); report these on every run so the warning cannot be
+    missed once. `excluded` lists Offering ids Health State marks
+    excluded, left out by the ordinary path — a Sunsetting Offering
+    that stops answering ends up here, with no special case.
+    """
+
+    admitted: tuple[str, ...] = ()
+    candidates: tuple[str, ...] = ()
+    sunsetting: tuple[str, ...] = ()
+    excluded: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PlanResult:
+    """The result of `plan`: a config document, a report, and a refusal.
+
+    `refusal`, when not `None`, states why `plan` declined to produce a
+    config at all. Ticket 10 fills this in with the safety-gate check;
+    this ticket always returns `None`.
+    """
+
+    config: dict[str, Any]
+    report: PlanReport
+    refusal: str | None = None
+
+
+def _passes_baseline(offering: Offering) -> bool:
+    capabilities = set(offering.capabilities)
+    if _REQUIRED_CAPABILITY not in capabilities:
+        return False
+    if capabilities & _EXCLUDED_CAPABILITIES:
+        return False
+    return True
+
+
+def _admit_offering(offering, policy: Policy, candidates: list[str]) -> bool:
+    """Apply the quality gate. Return whether the Offering is admitted.
+
+    An Offering with no score is a Candidate: recorded in `candidates`,
+    admitted only when Policy's `approved_candidates` names it.
+
+    This reads `offering.coding_score` only, never `capabilities`. The
+    spec's "Selection" section explains why the `coding` capability
+    flag must not gate or grant admission, at length, on purpose: the
+    flag needs a high-confidence Canonical Model join that five
+    single-provider Offerings can never complete, it propagates at
+    medium confidence so gating on it would make a silent drop the
+    failure mode Candidates exist to prevent, and requiring it would
+    drop the four Sunsetting Offerings the Sunsetting rule exists to
+    keep. Do not reverse this on intuition; read that section first.
+    """
+    score = offering.coding_score
+    if score is None:
+        candidates.append(offering.id)
+        return offering.id in policy.approved_candidates
+    return score >= policy.quality.minimum_coding_score
+
+
+def _is_sunsetting(offering: Offering, record: OfferingHealth | None) -> bool:
+    """Whether `offering` is Sunsetting: leaving its catalogue, still working.
+
+    CONTEXT.md, "Sunsetting": a Discovered Offering the Feed reports as
+    leaving its provider's catalogue, which still answers a Probe. The
+    Feed gives the warning (`availability.status`); the Probe decides
+    whether the Offering still works.
+
+    "Still works" is read from Health State when Health State holds a
+    record for this Offering: `record.last_success_at is not None`
+    means it has answered at least once. Staleness is judged on
+    `record.last_success_at`, never `record.last_attempt_at`: the
+    latter advances on a failing attempt too, so reading it instead
+    could mistake a live-but-failing Offering for a working one. An
+    Offering with a record that has never answered is not Sunsetting —
+    the rule keeps working capacity, it is not a route in for a model
+    that has never worked.
+
+    This function does not read `record.excluded`. The ordinary
+    Excluded check runs separately in `plan`, after Selection, and
+    applies to every Offering alike — Sunsetting or not. That is what
+    keeps "a Sunsetting Offering that stops answering is Excluded by
+    the ordinary path" free of a special case: this function still
+    says "Sunsetting" (the Feed still reports it leaving, and it once
+    worked), and the ordinary check, not this one, is what removes it
+    once `record.excluded` is `True`.
+
+    Health State starts empty on the first run, so no Offering yet has
+    a record on that run. Falling back to "never Sunsetting" until the
+    first Probe would silently drop the four OpenCode Go Offerings this
+    operator runs today, which the ticket requires to appear on that
+    very run. So, with no Health State record, fall back to the Feed's
+    own `availability.last_success_at`: a genuine observation the Feed
+    owner made (not an attempt count), and the exact field that stays
+    populated for those four Offerings once their status flips to
+    `retired` (see `.scratch/maintainer-v1/spec-corrections.md` and
+    `tests/fixtures/feed-current.json`). `last_checked_at` is never
+    read here either, for the Feed's own record, for the same reason:
+    it advances on every collector run, including a failed one.
+    """
+    if offering.availability_status not in _LEAVING_AVAILABILITY_STATUSES:
+        return False
+    if record is not None:
+        return record.last_success_at is not None
+    return offering.availability.get("last_success_at") is not None
+
+
+def plan(
+    *, feed: Feed, policy: Policy, health: dict[str, OfferingHealth], now: datetime
+) -> PlanResult:
+    """Produce a Generated Config from a Feed, a Policy and Health State.
+
+    `health` maps a Discovered Offering id to its `OfferingHealth`
+    record (`litellm_maintainer.reduce.HealthState.offerings`). An
+    Offering absent from `health` has never been probed or observed.
+
+    `now` is accepted so the signature stays stable for later tickets;
+    this slice does not read it. Every timestamp comparison this ticket
+    needs — Excluded, and Sunsetting's staleness rule — reads and
+    compares recorded fields (`last_success_at` against
+    `last_attempt_at`, or the Feed's own recorded fields), never the
+    clock.
+    """
+    del now  # not read by this slice; kept for a stable signature
+
+    entries: list[dict[str, Any]] = []
+    admitted: list[str] = []
+    candidates: list[str] = []
+    sunsetting: list[str] = []
+    excluded: list[str] = []
+
+    # Declared Offerings pass through verbatim. The Feed does not
+    # publish them, so no selection, translation or naming rule applies.
+    # Ticket 08 owns collision detection between a Declared Offering and
+    # a Discovered one sharing an Alias; this slice does not check for
+    # one.
+    for declared in policy.declared:
+        entry: dict[str, Any] = {
+            "model_name": declared.alias,
+            "litellm_params": dict(declared.litellm_params),
+        }
+        if declared.model_info is not None:
+            entry["model_info"] = dict(declared.model_info)
+        entries.append(entry)
+
+    for provider_id, rule in sorted(policy.providers.items()):
+        if provider_id not in _translatable_providers():
+            # No translation rule registered for this provider yet.
+            # Ticket 06 adds the remaining rules; until then this
+            # provider contributes nothing rather than raising.
+            continue
+
+        provider = feed.providers.get(provider_id)
+        allowed_ids = set(rule.models or ()) if rule.mode == "named" else None
+        allowed_pricing = set(rule.pricing) if rule.pricing else None
+
+        for offering in feed.offerings_for(provider_id):
+            record = health.get(offering.id)
+            sunsetting_offering = _is_sunsetting(offering, record)
+
+            # Selection reads listed Offerings (spec, "Availability is a
+            # warning, not a verdict"). A Sunsetting Offering is the one
+            # deliberate exception: the four OpenCode Go Offerings this
+            # rule exists to keep are `hidden`, not `listed`, because
+            # the Feed's own visibility follows its availability
+            # status. Excluding them here would make the "listed"
+            # check, not the quality gate, Policy or Health State, the
+            # reason a kept Offering disappears — the opposite of what
+            # Sunsetting is for. This also lets a Sunsetting Offering
+            # that later stops answering reach the ordinary Excluded
+            # check below, rather than vanishing here unreported: see
+            # `_is_sunsetting`'s docstring on why it never reads
+            # `record.excluded`. Every other filter below still applies
+            # unchanged.
+            if offering.visibility != "listed" and not sunsetting_offering:
+                continue
+            if not _passes_baseline(offering):
+                continue
+            if allowed_ids is not None and offering.id not in allowed_ids:
+                continue
+            if allowed_pricing is not None and offering.pricing_kind not in allowed_pricing:
+                continue
+            if offering.id in policy.withheld:
+                continue
+
+            # The ordinary Excluded path. It applies uniformly, whether
+            # or not the Offering is Sunsetting: a Sunsetting Offering
+            # that stops answering is Excluded here, with no special
+            # case written for its death (spec, "Availability is a
+            # warning, not a verdict").
+            if record is not None and record.excluded:
+                excluded.append(offering.id)
+                continue
+
+            if not _admit_offering(offering, policy, candidates):
+                continue
+
+            alias = alias_for(policy, offering.id)
+            override = dict(rule.translation or {})
+            override.update(policy.translation_overrides.get(offering.id, {}))
+            try:
+                litellm_params = translate_offering(
+                    offering, provider, override=override or None
+                )
+            except UnknownProviderError:
+                continue
+
+            entries.append({"model_name": alias, "litellm_params": litellm_params})
+            admitted.append(offering.id)
+            if sunsetting_offering:
+                sunsetting.append(offering.id)
+
+    config: dict[str, Any] = {"model_list": entries}
+    if _any_entry_uses_envelope_handler(entries):
+        config["litellm_settings"] = {
+            "custom_provider_map": [
+                {
+                    "provider": ENVELOPE_HANDLER_PREFIX,
+                    "custom_handler": "cline_provider.cline_llm",
+                }
+            ]
+        }
+
+    report = PlanReport(
+        admitted=tuple(admitted),
+        candidates=tuple(sorted(set(candidates))),
+        sunsetting=tuple(sunsetting),
+        excluded=tuple(excluded),
+    )
+    return PlanResult(config=config, report=report, refusal=None)
+
+
+def _any_entry_uses_envelope_handler(entries: list[dict[str, Any]]) -> bool:
+    """Whether any entry's `model` was routed through the envelope handler.
+
+    Read from the generated `litellm_params`, not from any provider id,
+    matching the same data-driven basis `translate_offering` uses.
+    """
+    handler_prefix = f"{ENVELOPE_HANDLER_PREFIX}/"
+    for entry in entries:
+        model = entry.get("litellm_params", {}).get("model", "")
+        if model.startswith(handler_prefix):
+            return True
+    return False
+
+
+def _translatable_providers() -> frozenset[str]:
+    from litellm_maintainer.translate import TRANSLATION_RULES
+
+    return frozenset(TRANSLATION_RULES)

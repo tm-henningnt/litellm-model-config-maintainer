@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 Bucket = str  # see BUCKETS
+Reason = str  # see REASONS
 
 ANSWERED = "answered"
 SELF_HEALING = "self_healing"
@@ -25,18 +26,53 @@ INCONCLUSIVE = "inconclusive"
 
 BUCKETS = (ANSWERED, SELF_HEALING, NEEDS_OPERATOR, GONE, INCONCLUSIVE)
 
+# `reason` names the CONDITION classify read. `bucket` names the
+# CONSEQUENCE (what the Prober or reduce must do about it). One
+# condition can produce more than one bucket: a quota exhaustion is
+# `self_healing` when the message states a non-zero limit and
+# `needs_operator` when the limit is zero, but both are the same
+# condition, so both carry `QUOTA_EXHAUSTED`. A rate limit is
+# `self_healing` when the message states a reset time and
+# `inconclusive` when it does not, for the same reason.
+REASON_ANSWERED = "answered"
+REASON_QUOTA_EXHAUSTED = "quota_exhausted"
+REASON_PLAN_ENTITLEMENT_REFUSED = "plan_entitlement_refused"
+REASON_AUTHENTICATION_FAILED = "authentication_failed"
+REASON_RATE_LIMITED = "rate_limited"
+REASON_GATEWAY_ERROR = "gateway_error"
+REASON_TIMEOUT = "timeout"
+REASON_IDENTIFIER_GONE = "identifier_gone"
+REASON_MALFORMED_RESPONSE = "malformed_response"
+REASON_UNKNOWN = "unknown"
+
+REASONS = (
+    REASON_ANSWERED,
+    REASON_QUOTA_EXHAUSTED,
+    REASON_PLAN_ENTITLEMENT_REFUSED,
+    REASON_AUTHENTICATION_FAILED,
+    REASON_RATE_LIMITED,
+    REASON_GATEWAY_ERROR,
+    REASON_TIMEOUT,
+    REASON_IDENTIFIER_GONE,
+    REASON_MALFORMED_RESPONSE,
+    REASON_UNKNOWN,
+)
+
 
 @dataclass(frozen=True)
 class Outcome:
     """The meaning of one provider response.
 
-    `bucket` is one of the values in `BUCKETS`. `reset_at` is a
+    `bucket` is one of the values in `BUCKETS`; it names the
+    consequence. `reason` is one of the values in `REASONS`; it names
+    the condition that produced the bucket. `reset_at` is a
     timezone-aware `datetime`, or `None` when the response states no
     reset time or classify could not parse one.
     """
 
     bucket: Bucket
     reset_at: datetime | None
+    reason: Reason = REASON_UNKNOWN
 
 
 # A relative delay: "Please retry in 32.368329668s."
@@ -108,7 +144,7 @@ def classify(
     if transport:
         # A transport-level condition produces no body. A timeout, a
         # reset connection and a DNS failure all heal themselves.
-        return Outcome(bucket=SELF_HEALING, reset_at=None)
+        return Outcome(bucket=SELF_HEALING, reset_at=None, reason=REASON_TIMEOUT)
 
     is_http_failure = http_status is not None and not (200 <= http_status < 300)
     is_body_failure = _is_body_failure(body)
@@ -117,10 +153,12 @@ def classify(
         if http_status is None:
             # No status, no body failure, no transport condition. The
             # attempt states nothing.
-            return Outcome(bucket=INCONCLUSIVE, reset_at=None)
+            return Outcome(bucket=INCONCLUSIVE, reset_at=None, reason=REASON_UNKNOWN)
         if _is_malformed_success(http_status, body):
-            return Outcome(bucket=NEEDS_OPERATOR, reset_at=None)
-        return Outcome(bucket=ANSWERED, reset_at=None)
+            return Outcome(
+                bucket=NEEDS_OPERATOR, reset_at=None, reason=REASON_MALFORMED_RESPONSE
+            )
+        return Outcome(bucket=ANSWERED, reset_at=None, reason=REASON_ANSWERED)
 
     message = _extract_message(body)
     lower = message.lower()
@@ -128,38 +166,51 @@ def classify(
     if any(word in lower for word in _DEPRECATION_WORDS) or any(
         word in lower for word in _REMOVAL_WORDS
     ):
-        return Outcome(bucket=GONE, reset_at=None)
+        return Outcome(bucket=GONE, reset_at=None, reason=REASON_IDENTIFIER_GONE)
 
     if any(word in lower for word in _ENTITLEMENT_WORDS):
-        return Outcome(bucket=NEEDS_OPERATOR, reset_at=None)
+        return Outcome(
+            bucket=NEEDS_OPERATOR,
+            reset_at=None,
+            reason=REASON_PLAN_ENTITLEMENT_REFUSED,
+        )
 
     if _QUOTA_WORD in lower:
         # A limit of zero means the plan does not include the model,
         # so no wait clears it. A transient quota states a non-zero
-        # limit and is self-healing.
+        # limit and is self-healing. Both are the same condition, a
+        # quota exhaustion, so both carry the same reason.
         quota_limit = _lowest_quota_limit(message)
         if quota_limit == 0:
-            return Outcome(bucket=NEEDS_OPERATOR, reset_at=None)
+            return Outcome(
+                bucket=NEEDS_OPERATOR, reset_at=None, reason=REASON_QUOTA_EXHAUSTED
+            )
         reset_at = _parse_reset_time(message, now=now)
-        return Outcome(bucket=SELF_HEALING, reset_at=reset_at)
+        return Outcome(
+            bucket=SELF_HEALING, reset_at=reset_at, reason=REASON_QUOTA_EXHAUSTED
+        )
 
     if any(word in lower for word in _GATEWAY_WORDS):
-        return Outcome(bucket=SELF_HEALING, reset_at=None)
+        return Outcome(bucket=SELF_HEALING, reset_at=None, reason=REASON_GATEWAY_ERROR)
 
     if any(word in lower for word in _RATE_LIMIT_WORDS):
         reset_at = _parse_reset_time(message, now=now)
         if reset_at is None:
             # Attributable to our own request rate. The attempt
             # measured nothing.
-            return Outcome(bucket=INCONCLUSIVE, reset_at=None)
-        return Outcome(bucket=SELF_HEALING, reset_at=reset_at)
+            return Outcome(
+                bucket=INCONCLUSIVE, reset_at=None, reason=REASON_RATE_LIMITED
+            )
+        return Outcome(
+            bucket=SELF_HEALING, reset_at=reset_at, reason=REASON_RATE_LIMITED
+        )
 
     by_status = _classify_by_status(http_status, message, now=now)
     if by_status is not None:
         return by_status
 
     # A failure we do not recognise. The operator must look.
-    return Outcome(bucket=NEEDS_OPERATOR, reset_at=None)
+    return Outcome(bucket=NEEDS_OPERATOR, reset_at=None, reason=REASON_UNKNOWN)
 
 
 def _classify_by_status(
@@ -179,12 +230,18 @@ def _classify_by_status(
         if reset_at is None:
             # Attributable to our own request rate. The attempt
             # measured nothing.
-            return Outcome(bucket=INCONCLUSIVE, reset_at=None)
-        return Outcome(bucket=SELF_HEALING, reset_at=reset_at)
+            return Outcome(
+                bucket=INCONCLUSIVE, reset_at=None, reason=REASON_RATE_LIMITED
+            )
+        return Outcome(
+            bucket=SELF_HEALING, reset_at=reset_at, reason=REASON_RATE_LIMITED
+        )
     if 500 <= http_status < 600:
-        return Outcome(bucket=SELF_HEALING, reset_at=None)
+        return Outcome(bucket=SELF_HEALING, reset_at=None, reason=REASON_GATEWAY_ERROR)
     if http_status in _OPERATOR_STATUSES:
-        return Outcome(bucket=NEEDS_OPERATOR, reset_at=None)
+        return Outcome(
+            bucket=NEEDS_OPERATOR, reset_at=None, reason=REASON_AUTHENTICATION_FAILED
+        )
     return None
 
 

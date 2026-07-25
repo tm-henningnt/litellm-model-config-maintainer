@@ -1,0 +1,466 @@
+"""The Prober: calls Offerings directly and writes Health State.
+
+See CONTEXT.md, "Prober", "Probe", "Inconclusive", "Withheld", "Excluded"
+and "Passthrough Auth". See `.scratch/maintainer-v1/spec.md`, sections
+"Probing", "Failure classification" and "Recovery does not need a
+probe". See `docs/gotchas.md`, "Probe concurrency creates false
+failures" and "Claude 5 models reject temperature=0".
+
+The worklist comes from Policy, never from the Generated Config. An
+Excluded Offering is absent from the Generated Config, so nothing that
+read that file could ever probe it again. Reading Policy instead is
+what lets an Excluded Offering recover.
+
+This module performs no network call and no clock read on its own. A
+call site supplies `transport` (how to reach a provider) and `now` /
+`sleep` (the clock), so every rule here is testable with an injected
+fake and no real waiting. `litellm_maintainer.cli` is the only caller
+that supplies a transport that reaches a real provider, and only when
+the operator runs the `probe` command with no `--dry-run`.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Callable
+
+from litellm_maintainer.classify import (
+    ANSWERED,
+    INCONCLUSIVE,
+    REASON_RATE_LIMITED,
+    Outcome,
+    classify,
+)
+from litellm_maintainer.feed import Feed, Offering
+from litellm_maintainer.policy import DeclaredOffering, Pacing, Policy
+from litellm_maintainer.reduce import HealthState, OfferingHealth
+
+OfferingKey = str
+
+# The probe request is deliberately tiny: one short user message and a
+# small `max_tokens`. It carries no `temperature` key at all. The
+# Claude 5 family accepts `temperature=1` only, so a health check that
+# sends `temperature=0` fails on every Claude 5 model (docs/gotchas.md,
+# "Claude 5 models reject temperature=0"). Omitting the key avoids the
+# trap outright, for every provider, rather than special-casing one
+# family.
+PROBE_MESSAGES: tuple[dict[str, str], ...] = (
+    {"role": "user", "content": "ping"},
+)
+PROBE_MAX_TOKENS = 8
+
+# A rate-limit-shaped failure that measured nothing (classify returns
+# `inconclusive` with `reason="rate_limited"`) is retried once, after
+# this backoff, before it counts. See docs/gotchas.md, "Probe
+# concurrency creates false failures".
+RATE_LIMIT_RETRY_BACKOFF_SECONDS = 5.0
+
+
+@dataclass(frozen=True)
+class TransportResponse:
+    """What one call to a provider produced.
+
+    `http_status` is `None` when the call never reached the provider.
+    `transport` carries a transport-level condition such as `"timeout"`
+    in that case; `classify` reads it the same way it reads a real
+    provider response. `body` is the parsed JSON body, or `None`.
+    """
+
+    http_status: int | None
+    body: Any
+    transport: str | None = None
+
+
+Transport = Callable[["ProbeTarget"], TransportResponse]
+Clock = Callable[[], datetime]
+Sleep = Callable[[float], None]
+
+
+@dataclass(frozen=True)
+class ProbeTarget:
+    """One Offering the Prober may call.
+
+    `key` is the Health State key: the Discovered Offering id
+    (`<provider>:<provider_model_id>`), or a Declared Offering's Alias
+    (see `litellm_maintainer.reduce`, `OfferingKey`). `provider_id`
+    selects the Policy `pacing` entry. Exactly one of `offering` and
+    `declared` is set.
+    """
+
+    key: OfferingKey
+    provider_id: str
+    offering: Offering | None = None
+    declared: DeclaredOffering | None = None
+
+    def request_model(self) -> str:
+        """Return the model identifier a transport would call."""
+        if self.offering is not None:
+            return self.offering.endpoint.get("model", self.offering.provider_model_id)
+        assert self.declared is not None
+        return str(self.declared.litellm_params.get("model", ""))
+
+    def base_url(self) -> str | None:
+        """Return the endpoint base URL, when the Offering states one."""
+        if self.offering is not None:
+            return self.offering.endpoint.get("base_url")
+        return None
+
+
+@dataclass(frozen=True)
+class Worklist:
+    """What `build_worklist` found.
+
+    `targets` are the Offerings to probe this run. The other fields are
+    reporting only, read by `--dry-run` and the run summary; they name
+    what the Prober chose not to call and why.
+
+    `admitted` is every Offering key Policy currently tracks: every
+    `targets` key, every key skipped for freshness, and every
+    Passthrough Auth Declared Offering. Pass it to `reduce` as-is, so a
+    fresh or Passthrough Auth Offering's Health State record survives
+    the run instead of being discarded as no-longer-admitted.
+    """
+
+    targets: tuple[ProbeTarget, ...]
+    admitted: frozenset[OfferingKey]
+    skipped_fresh: tuple[OfferingKey, ...]
+    skipped_withheld: tuple[OfferingKey, ...]
+    skipped_passthrough: tuple[OfferingKey, ...]
+
+
+def _discovered_admitted(feed: Feed, policy: Policy) -> dict[OfferingKey, Offering]:
+    """Return the Discovered Offerings Policy currently admits.
+
+    Mirrors the selection rule in `litellm_maintainer.plan`
+    (per-provider mode and pricing, the quality gate, `withheld`). Kept
+    independent of `plan.py` on purpose: ticket 12 is blocked by
+    tickets 04 and 11 only, not by `plan`.
+    """
+    admitted: dict[OfferingKey, Offering] = {}
+    for provider_id, rule in policy.providers.items():
+        offerings = list(feed.offerings_for(provider_id))
+        if rule.mode == "named":
+            allowed_ids = set(rule.models or ())
+            offerings = [o for o in offerings if o.id in allowed_ids]
+        if rule.pricing:
+            allowed_pricing = set(rule.pricing)
+            offerings = [o for o in offerings if o.pricing_kind in allowed_pricing]
+        for offering in offerings:
+            if offering.id in policy.withheld:
+                continue
+            score = offering.coding_score
+            if score is None:
+                if offering.id not in policy.approved_candidates:
+                    continue
+            elif score < policy.quality.minimum_coding_score:
+                continue
+            admitted[offering.id] = offering
+    return admitted
+
+
+def _declared_admitted(
+    policy: Policy,
+) -> tuple[dict[OfferingKey, DeclaredOffering], frozenset[OfferingKey]]:
+    """Split Declared Offerings into probeable and Passthrough Auth.
+
+    Return `(probeable, passthrough_aliases)`. A Passthrough Auth
+    Offering's credentials come from the calling client, so a Probe
+    would carry the wrong credentials and measure the proxy's
+    credential, not the Offering's. It is never probed. See
+    CONTEXT.md, "Passthrough Auth".
+    """
+    probeable: dict[OfferingKey, DeclaredOffering] = {}
+    passthrough: set[OfferingKey] = set()
+    for declared in policy.declared:
+        if declared.passthrough_auth:
+            passthrough.add(declared.alias)
+        else:
+            probeable[declared.alias] = declared
+    return probeable, frozenset(passthrough)
+
+
+def _declared_provider_id(declared: DeclaredOffering) -> str:
+    """Return a pacing-table key for a Declared Offering.
+
+    Declared Offerings are not Feed Offerings, so they carry no
+    `provider_id` of their own. Use the vendor prefix of
+    `litellm_params.model` (`anthropic/claude-sonnet-5` ->
+    `anthropic`). A provider absent from Policy's `pacing` table falls
+    back to `pacing.default`, so an unrecognised prefix still paces.
+    """
+    model = str(declared.litellm_params.get("model", ""))
+    prefix, _, _ = model.partition("/")
+    return prefix or "default"
+
+
+def _is_fresh(record: OfferingHealth | None, *, now: datetime, maximum_staleness_hours: float) -> bool:
+    """State whether an Offering's health is fresh enough to skip.
+
+    Judge freshness on `last_success_at`, never `last_attempt_at`: an
+    Inconclusive Probe never advances either field, so an Offering that
+    was worth probing before an Inconclusive attempt is still worth
+    probing after one, with no special case needed here.
+
+    A currently Excluded Offering is never fresh: the whole point of
+    reading the worklist from Policy is that an Excluded Offering can
+    still be reached and can recover, whether by a later Probe or by its
+    reset time passing. Skipping it here for "freshness" would defeat
+    that.
+    """
+    if record is None:
+        return False
+    if record.excluded:
+        return False
+    if record.last_success_at is None:
+        return False
+    age = now - record.last_success_at
+    return age < timedelta(hours=maximum_staleness_hours)
+
+
+def build_worklist(
+    *, feed: Feed, policy: Policy, health: HealthState, now: datetime
+) -> Worklist:
+    """Build this run's Prober worklist from Policy, Feed and Health State.
+
+    Read `.scratch/maintainer-v1/spec.md`, "Probing", before changing
+    this function. The worklist source is Policy, not the Generated
+    Config, so an Offering the Generator currently leaves out (Excluded)
+    can still be reached here and recover.
+    """
+    discovered = _discovered_admitted(feed, policy)
+    declared_probeable, passthrough_aliases = _declared_admitted(policy)
+
+    admitted = frozenset(set(discovered) | set(declared_probeable) | passthrough_aliases)
+    staleness_hours = policy.schedule.maximum_staleness_hours
+
+    targets: list[ProbeTarget] = []
+    skipped_fresh: list[OfferingKey] = []
+
+    for offering_id, offering in sorted(discovered.items()):
+        record = health.offerings.get(offering_id)
+        if _is_fresh(record, now=now, maximum_staleness_hours=staleness_hours):
+            skipped_fresh.append(offering_id)
+            continue
+        targets.append(
+            ProbeTarget(key=offering_id, provider_id=offering.provider_id, offering=offering)
+        )
+
+    for alias, declared in sorted(declared_probeable.items()):
+        record = health.offerings.get(alias)
+        if _is_fresh(record, now=now, maximum_staleness_hours=staleness_hours):
+            skipped_fresh.append(alias)
+            continue
+        targets.append(
+            ProbeTarget(key=alias, provider_id=_declared_provider_id(declared), declared=declared)
+        )
+
+    return Worklist(
+        targets=tuple(targets),
+        admitted=admitted,
+        skipped_fresh=tuple(sorted(skipped_fresh)),
+        skipped_withheld=tuple(sorted(policy.withheld)),
+        skipped_passthrough=tuple(sorted(passthrough_aliases)),
+    )
+
+
+def probe_offering(
+    offering: ProbeTarget,
+    *,
+    transport: Transport,
+    now: Clock,
+    sleep: Sleep = time.sleep,
+    retry_backoff_seconds: float = RATE_LIMIT_RETRY_BACKOFF_SECONDS,
+) -> Outcome:
+    """Call one Offering once, and return what it means.
+
+    A rate-limit-shaped failure — `classify` returns `inconclusive` with
+    `reason="rate_limited"` — is retried once, after `retry_backoff_seconds`,
+    before it counts. Whatever the second attempt classifies to is the
+    final `Outcome`, even if it is `inconclusive` again. Every other
+    outcome, including a genuine `self_healing` rate limit that states a
+    reset time, stands on the first attempt.
+    """
+    response = transport(offering)
+    at = now()
+    outcome = classify(
+        provider=offering.provider_id,
+        http_status=response.http_status,
+        body=response.body,
+        transport=response.transport,
+        now=at,
+    )
+    if outcome.bucket == INCONCLUSIVE and outcome.reason == REASON_RATE_LIMITED:
+        sleep(retry_backoff_seconds)
+        response = transport(offering)
+        at = now()
+        outcome = classify(
+            provider=offering.provider_id,
+            http_status=response.http_status,
+            body=response.body,
+            transport=response.transport,
+            now=at,
+        )
+    return outcome
+
+
+class _ProviderPacer:
+    """Enforce one provider's minimum interval between Probe starts.
+
+    `wait_turn` reserves the next start slot under a lock, then sleeps
+    outside a caller's own accounting only through the injected `sleep`.
+    The reservation is what enforces the interval; the transport call
+    itself runs outside the lock, so up to `concurrency` calls (bounded
+    by the caller's thread pool size) can still overlap.
+    """
+
+    def __init__(self, minimum_interval_seconds: float, *, now: Clock, sleep: Sleep) -> None:
+        self._interval = minimum_interval_seconds
+        self._now = now
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._next_start: datetime | None = None
+
+    def wait_turn(self) -> None:
+        with self._lock:
+            current = self._now()
+            if self._next_start is not None and current < self._next_start:
+                wait_seconds = (self._next_start - current).total_seconds()
+                if wait_seconds > 0:
+                    self._sleep(wait_seconds)
+                current = self._now()
+            self._next_start = current + timedelta(seconds=self._interval)
+
+
+def _pacing_for(provider_id: str, pacing: dict[str, Pacing]) -> Pacing:
+    return pacing.get(provider_id, pacing["default"])
+
+
+def probe_offerings(
+    targets: tuple[ProbeTarget, ...],
+    *,
+    pacing: dict[str, Pacing],
+    transport: Transport,
+    now: Clock,
+    sleep: Sleep = time.sleep,
+) -> dict[OfferingKey, Outcome]:
+    """Probe every target, respecting each provider's pacing.
+
+    Each provider carries its own concurrency limit (at most that many
+    calls to it in flight at once) and its own minimum interval (at
+    least that many seconds between the starts of two calls to it),
+    both from Policy's `pacing` table. Different providers proceed
+    independently — one provider's pace never delays another's.
+
+    `now` and `sleep` are the injected clock. A test supplies a fake
+    pair so pacing is assertable with no real waiting.
+    """
+    by_provider: dict[str, list[ProbeTarget]] = {}
+    for target in targets:
+        by_provider.setdefault(target.provider_id, []).append(target)
+
+    results: dict[OfferingKey, Outcome] = {}
+    results_lock = threading.Lock()
+
+    def _run_one(target: ProbeTarget, pacer: _ProviderPacer) -> None:
+        pacer.wait_turn()
+        outcome = probe_offering(target, transport=transport, now=now, sleep=sleep)
+        with results_lock:
+            results[target.key] = outcome
+
+    executors: list[ThreadPoolExecutor] = []
+    try:
+        futures = []
+        for provider_id, provider_targets in by_provider.items():
+            rule = _pacing_for(provider_id, pacing)
+            pacer = _ProviderPacer(rule.minimum_interval_seconds, now=now, sleep=sleep)
+            executor = ThreadPoolExecutor(max_workers=rule.concurrency)
+            executors.append(executor)
+            for target in provider_targets:
+                futures.append(executor.submit(_run_one, target, pacer))
+        for future in futures:
+            future.result()
+    finally:
+        for executor in executors:
+            executor.shutdown(wait=True)
+
+    return results
+
+
+def format_summary_line(key: OfferingKey, outcome: Outcome, body: Any = None) -> str:
+    """Render one Offering's Probe result as one report line.
+
+    Pass the line through `litellm_maintainer.redact.redact` before
+    printing it. A provider error can echo a request header or a
+    credential; this function does not redact anything itself.
+    """
+    line = f"{key}: {outcome.bucket}"
+    if outcome.reason and outcome.bucket != ANSWERED:
+        line += f" ({outcome.reason})"
+    if outcome.reset_at is not None:
+        line += f" reset_at={outcome.reset_at.isoformat()}"
+    if outcome.bucket != ANSWERED and body is not None:
+        detail = _short_body_repr(body)
+        if detail:
+            line += f" — {detail}"
+    return line
+
+
+def live_transport(
+    target: ProbeTarget, *, credential: str | None = None, timeout: float = 15.0
+) -> TransportResponse:
+    """Call a real provider. The orchestrator decides when this runs.
+
+    This function is never invoked by a test and never invoked by
+    `--dry-run`. It builds the tiny probe request (see `PROBE_MESSAGES`,
+    `PROBE_MAX_TOKENS`, and the warning at the top of this module about
+    `temperature`) and posts it to the Offering's base URL. `credential`
+    is the bearer token to send; the caller resolves it from the Feed
+    provider's credential hint. A transport-level failure, including a
+    timeout, returns a `TransportResponse` with `transport="timeout"`
+    rather than raising, so `classify` always has something to read.
+    """
+    import httpx
+
+    base_url = target.base_url()
+    if not base_url:
+        return TransportResponse(http_status=None, body=None, transport="timeout")
+
+    headers = {"Content-Type": "application/json"}
+    if credential:
+        headers["Authorization"] = f"Bearer {credential}"
+
+    payload = {
+        "model": target.request_model(),
+        "messages": list(PROBE_MESSAGES),
+        "max_tokens": PROBE_MAX_TOKENS,
+    }
+
+    try:
+        response = httpx.post(base_url, json=payload, headers=headers, timeout=timeout)
+    except httpx.HTTPError:
+        return TransportResponse(http_status=None, body=None, transport="timeout")
+
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    return TransportResponse(http_status=response.status_code, body=body, transport=None)
+
+
+def _short_body_repr(body: Any, limit: int = 200) -> str:
+    """Return a short, printable form of a provider response body."""
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            text = str(error.get("message", ""))
+        elif isinstance(error, str):
+            text = error
+        else:
+            text = str(body.get("message", ""))
+    else:
+        text = str(body) if body is not None else ""
+    return text[:limit]

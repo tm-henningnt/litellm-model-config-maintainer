@@ -16,7 +16,7 @@ add a schema library as a dependency.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -38,9 +38,12 @@ TOP_LEVEL_KEYS = {
     "pacing",
     "schedule",
     "safety",
+    "translation_overrides",
 }
 
-REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS
+# `translation_overrides` is optional. It is the escape hatch, not the
+# norm: leave it out of a Policy that needs no per-Offering exception.
+REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {"translation_overrides"}
 
 PROVIDER_RULE_KEYS = {"mode", "pricing", "models", "translation"}
 NAMING_KEYS = {"provider_labels", "alias_overrides", "alias_prefix"}
@@ -199,6 +202,13 @@ class Policy:
     pacing: dict[str, Pacing]
     schedule: Schedule
     safety: Safety
+    # A per-Offering translation override, keyed by Offering id. The
+    # escape hatch for a single named Offering; a per-provider exception
+    # belongs in `providers.<id>.translation` instead. Its keys replace
+    # the translated `litellm_params`, key by key, after any per-provider
+    # override already applied. Defaults to empty: most Policy files need
+    # none.
+    translation_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
@@ -381,6 +391,16 @@ def _parse_safety(raw: Any) -> Safety:
     return Safety(maximum_removal_share=maximum_removal_share, snapshot_count=snapshot_count)
 
 
+def _parse_translation_overrides(raw: Any) -> dict[str, dict[str, Any]]:
+    raw = _require_dict(raw, "translation_overrides")
+    result: dict[str, dict[str, Any]] = {}
+    for offering_id, params in raw.items():
+        result[offering_id] = dict(
+            _require_dict(params, f"translation_overrides.{offering_id}")
+        )
+    return result
+
+
 def parse_policy(raw: Any) -> Policy:
     """Validate a parsed YAML value and return a `Policy`.
 
@@ -403,6 +423,9 @@ def parse_policy(raw: Any) -> Policy:
         pacing=_parse_pacing(raw["pacing"]),
         schedule=_parse_schedule(raw["schedule"]),
         safety=_parse_safety(raw["safety"]),
+        translation_overrides=_parse_translation_overrides(
+            raw.get("translation_overrides", {})
+        ),
     )
 
 
@@ -545,5 +568,9 @@ def describe_policy(policy: Policy) -> str:
         f"Safety: maximum_removal_share={safety.maximum_removal_share} "
         f"snapshot_count={safety.snapshot_count}"
     )
+
+    lines.append(f"Translation overrides: {len(policy.translation_overrides)}")
+    for offering_id in sorted(policy.translation_overrides):
+        lines.append(f"  {offering_id}")
 
     return "\n".join(lines)

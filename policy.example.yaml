@@ -232,3 +232,21 @@ schedule:
 safety:
   maximum_removal_share: 0.25
   snapshot_count: 10
+
+# ─────────────────────────────────────────────────────────────
+# translation_overrides
+#
+# Optional. Overrides the translation for one named Offering, by
+# Offering id (`<provider>:<provider_model_id>`). This is the escape
+# hatch for a single exceptional Offering. A whole provider needing an
+# exception belongs in `providers.<id>.translation` instead — see
+# `example-legacy-provider` above.
+#
+# Each entry's keys replace the translated `litellm_params`, key by
+# key, after any provider-level `translation` override already applied.
+# Leave this key out of a Policy that needs no per-Offering exception;
+# most Policy files do.
+# ─────────────────────────────────────────────────────────────
+translation_overrides:
+  "example-mixed-provider:coder-small":
+    api_base: "os.environ/EXAMPLE_MIXED_PROVIDER_ALTERNATE_BASE_URL"

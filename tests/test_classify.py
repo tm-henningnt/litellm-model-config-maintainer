@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from litellm_maintainer.classify import BUCKETS, Outcome, classify
+from litellm_maintainer.classify import BUCKETS, REASONS, Outcome, classify
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "classify"
 
@@ -29,6 +29,27 @@ FIXTURE_FILES = sorted(
 )
 FIXTURE_IDS = [p.stem for p in FIXTURE_FILES]
 
+# The expected `reason` for each fixture. `reason` names the condition
+# classify read; `expected_outcome` (the fixture's own field) names the
+# bucket, the consequence. Two fixtures share a reason with a
+# different bucket: the two quota fixtures below (`self_healing`) and
+# `gemini-quota` (`needs_operator`, a zero limit) all read as
+# `quota_exhausted`, per CAPTURE.md's "A quota error is not always
+# self-healing".
+EXPECTED_REASON: dict[str, str] = {
+    "cline-envelope": "malformed_response",
+    "cline-string-error": "plan_entitlement_refused",
+    "gemini-deprecated": "identifier_gone",
+    "gemini-quota": "quota_exhausted",
+    "opencode-go-gateway": "gateway_error",
+    "opencode-go-plan": "plan_entitlement_refused",
+    "opencode-go-rate-limit": "rate_limited",
+    "openrouter-gone": "identifier_gone",
+    "qwen-quota-anthropic": "quota_exhausted",
+    "qwen-quota-openai": "quota_exhausted",
+    "transport-timeout": "timeout",
+}
+
 
 def _parse_expected_reset_at(value: str | None) -> datetime | None:
     if value is None:
@@ -38,7 +59,7 @@ def _parse_expected_reset_at(value: str | None) -> datetime | None:
 
 @pytest.mark.parametrize("fixture_path", FIXTURE_FILES, ids=FIXTURE_IDS)
 def test_classify_matches_fixture_expectation(fixture_path, load_fixture):
-    """classify reproduces the outcome and reset time each fixture records."""
+    """classify reproduces the outcome, reset time and reason each fixture records."""
     fixture = load_fixture(f"classify/{fixture_path.name}")
 
     outcome = classify(
@@ -51,6 +72,8 @@ def test_classify_matches_fixture_expectation(fixture_path, load_fixture):
 
     assert outcome.bucket == fixture["expected_outcome"]
     assert outcome.reset_at == _parse_expected_reset_at(fixture["expected_reset_at"])
+    assert outcome.reason == EXPECTED_REASON[fixture_path.stem]
+    assert outcome.reason in REASONS
 
 
 def test_the_same_quota_condition_in_two_json_shapes_agrees(load_fixture):
@@ -203,6 +226,7 @@ def test_an_unusual_body_shape_classifies_without_raising(body):
 
     assert isinstance(outcome, Outcome)
     assert outcome.bucket in BUCKETS
+    assert outcome.reason in REASONS
 
 
 def test_a_readable_completion_is_an_answer_and_not_inconclusive():
@@ -221,6 +245,7 @@ def test_a_readable_completion_is_an_answer_and_not_inconclusive():
 
     assert outcome.bucket == "answered"
     assert outcome.reset_at is None
+    assert outcome.reason == "answered"
 
 
 def test_a_success_with_no_readable_completion_needs_the_operator(load_fixture):
