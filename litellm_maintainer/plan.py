@@ -416,7 +416,21 @@ def plan(
 
     # Declared Offerings pass through verbatim. The Feed does not
     # publish them, so no selection, translation or naming rule applies.
+    # The ordinary Excluded check still does: `reduce` Excludes a
+    # Declared Offering on a non-exempt failure (a gateway error, a
+    # timeout — CONTEXT.md, "Passthrough Auth": "Other failure kinds
+    # still Exclude it"), and an Excluded Offering must leave the
+    # Generated Config (story 19) whether it is Declared or Discovered.
+    # A Passthrough Auth Offering's quota and authentication failures
+    # never set `excluded` (`reduce._PASSTHROUGH_EXEMPT_REASONS`), so
+    # this check cannot drop one for a failure that belongs to a
+    # caller. Recovery is the ordinary path too: a later Probe success
+    # or a passed reset time clears `excluded` in Health State.
     for declared in policy.declared:
+        record = health.get(declared.alias)
+        if record is not None and record.excluded:
+            excluded.append(declared.alias)
+            continue
         entry: dict[str, Any] = {
             "model_name": declared.alias,
             "litellm_params": dict(declared.litellm_params),

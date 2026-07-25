@@ -104,9 +104,23 @@ class ProbeTarget:
         return str(self.declared.litellm_params.get("model", ""))
 
     def base_url(self) -> str | None:
-        """Return the endpoint base URL, when the Offering states one."""
+        """Return the endpoint base URL, when the Offering states one.
+
+        A Declared Offering may state one as `litellm_params.api_base`.
+        Most do not (litellm resolves the vendor's URL itself from the
+        `model` prefix); such an Offering cannot be probed directly,
+        and `live_transport` reports the attempt as measuring nothing.
+        """
         if self.offering is not None:
             return self.offering.endpoint.get("base_url")
+        assert self.declared is not None
+        api_base = self.declared.litellm_params.get("api_base")
+        return api_base if isinstance(api_base, str) and api_base else None
+
+    def protocol(self) -> str | None:
+        """Return the Feed's stated endpoint protocol, when one exists."""
+        if self.offering is not None:
+            return self.offering.endpoint.get("protocol")
         return None
 
 
@@ -421,27 +435,74 @@ _ANTHROPIC_SHAPED_PROVIDERS = frozenset({"qwencloud-token-plan"})
 _OPENAI_COMPLETIONS_PATH = "/chat/completions"
 _ANTHROPIC_MESSAGES_PATH = "/messages"
 
+# The Feed states one protocol per Offering (`endpoint.protocol`). The
+# probe payload is OpenAI-shaped, so a protocol that is not
+# `openai_chat_completions` needs its own path. Gemini publishes
+# `gemini_generate_content` with the native base URL, but the same host
+# serves an OpenAI-compatible surface under `/openai`, which accepts
+# the same bearer credential. Posting the OpenAI payload to the native
+# base 404s, so route by protocol here. NOT verified by a live call
+# (this build forbade live probes); verified by the URL test only.
+_PROTOCOL_PATHS = {
+    "openai_chat_completions": _OPENAI_COMPLETIONS_PATH,
+    "gemini_generate_content": "/openai" + _OPENAI_COMPLETIONS_PATH,
+}
 
-def completions_path_for(provider_id: str) -> str:
-    """Return the completions path a Probe appends, for `provider_id`.
 
-    Most providers speak the OpenAI chat-completions protocol. Return
-    `/chat/completions` for those. The Qwen Token Plan speaks an
-    Anthropic-shaped protocol. Return `/messages` for it.
+def completions_path_for(provider_id: str, protocol: str | None = None) -> str:
+    """Return the completions path a Probe appends.
+
+    The Qwen Token Plan speaks an Anthropic-shaped protocol; return
+    `/messages` for it. Otherwise route by the Feed's stated
+    `endpoint.protocol` (see `_PROTOCOL_PATHS`). Return
+    `/chat/completions` when the protocol is absent or unrecognised.
     """
     if provider_id in _ANTHROPIC_SHAPED_PROVIDERS:
         return _ANTHROPIC_MESSAGES_PATH
+    if protocol is not None and protocol in _PROTOCOL_PATHS:
+        return _PROTOCOL_PATHS[protocol]
     return _OPENAI_COMPLETIONS_PATH
 
 
-def build_probe_url(base_url: str, provider_id: str) -> str:
+def build_probe_url(base_url: str, provider_id: str, protocol: str | None = None) -> str:
     """Build the full URL a Probe posts to.
 
-    Append the completions path for `provider_id`'s protocol (see
+    Append the completions path for the provider and protocol (see
     `completions_path_for`) to `base_url`. This is pure string work: a
     test can assert the built URL with no network call.
     """
-    return base_url.rstrip("/") + completions_path_for(provider_id)
+    return base_url.rstrip("/") + completions_path_for(provider_id, protocol)
+
+
+_ENV_CREDENTIAL_REFERENCE = "os.environ/"
+
+
+def probe_credential(
+    target: ProbeTarget, *, feed: Feed, resolver: Callable[[str], str | None]
+) -> str | None:
+    """Resolve the credential a live Probe of `target` must send.
+
+    The Prober calls providers DIRECTLY, so each call carries that
+    provider's own credential — never the proxy's `LITELLM_MASTER_KEY`,
+    which no provider accepts. For a Discovered Offering, the Feed
+    provider's `authentication.credential_hint` names the variable and
+    `resolver` looks it up (`cli._credential_resolver` reads the
+    environment, then the `.env.local`-style file). For a Declared
+    Offering, read `litellm_params.api_key`: an `os.environ/NAME`
+    reference resolves through `resolver`, a literal string is the
+    credential itself. Return `None` when nothing names one.
+    """
+    if target.offering is not None:
+        provider = feed.providers.get(target.provider_id)
+        hint = provider.credential_hint if provider is not None else None
+        return resolver(hint) if hint else None
+    assert target.declared is not None
+    api_key = target.declared.litellm_params.get("api_key")
+    if not isinstance(api_key, str) or not api_key:
+        return None
+    if api_key.startswith(_ENV_CREDENTIAL_REFERENCE):
+        return resolver(api_key[len(_ENV_CREDENTIAL_REFERENCE):])
+    return api_key
 
 
 def live_transport(
@@ -462,9 +523,16 @@ def live_transport(
 
     base_url = target.base_url()
     if not base_url:
-        return TransportResponse(http_status=None, body=None, transport="timeout")
+        # No URL to call, so no call happened. Return a response
+        # `classify` reads as Inconclusive (`unmeasured`): the attempt
+        # measured nothing, and Health State must stay untouched. An
+        # earlier version returned `transport="timeout"` here, which
+        # classifies `self_healing` — a fabricated failure that
+        # Excluded every Declared Offering with no `api_base` on the
+        # first live run, without one network packet sent.
+        return TransportResponse(http_status=None, body=None, transport=None)
 
-    url = build_probe_url(base_url, target.provider_id)
+    url = build_probe_url(base_url, target.provider_id, target.protocol())
 
     headers = {"Content-Type": "application/json"}
     if credential:

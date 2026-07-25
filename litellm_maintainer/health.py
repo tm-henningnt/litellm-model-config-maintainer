@@ -78,6 +78,12 @@ def write_health(path: Path, state: HealthState) -> None:
     a partial file. A partial Health State file would be worse than
     none, because `read_health` cannot tell "no data" from "half the
     data, and the rest lost".
+
+    Create the parent directory when it does not exist, the same way
+    `journal.append_observation` does. `probe` and the watcher's
+    confirming Probe write here without `ensure_instance_dirs`, so a
+    fresh instance directory crashed the write AFTER the probes ran,
+    and their results were lost.
     """
     document = {
         "schema_version": _SCHEMA_VERSION,
@@ -85,6 +91,7 @@ def write_health(path: Path, state: HealthState) -> None:
     }
 
     directory = path.parent
+    directory.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "w") as f:

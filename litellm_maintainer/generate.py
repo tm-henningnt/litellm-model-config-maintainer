@@ -10,6 +10,8 @@ the envelope-downgrade report — live in `litellm_maintainer.safety`.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +35,25 @@ def write_config(config: dict[str, Any], path: Path) -> None:
     """Write `config` to `path` as YAML, with the generated-by header.
 
     Create the parent directory when it does not exist yet.
+
+    Write atomically: a temporary file in the same directory, then a
+    rename onto `path`, the same discipline `health.write_health`
+    applies. The Generated Config is the one file the proxy's
+    `--reload` watcher reads, so a plain in-place write that dies
+    half-way would hand the proxy a truncated YAML document — and the
+    next run would read that truncated file as "no previous config",
+    which silently disarms the removal-share safety rail.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_config(config))
+    text = render_config(config)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        os.unlink(tmp_name)
+        raise
 
 
 def read_previous_config(path: Path) -> dict[str, Any] | None:

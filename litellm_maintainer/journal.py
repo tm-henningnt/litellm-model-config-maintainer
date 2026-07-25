@@ -23,12 +23,17 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from litellm_maintainer.classify import Bucket, Outcome, Reason
 from litellm_maintainer.reduce import Observation
+
+if TYPE_CHECKING:
+    from litellm_maintainer.feed import Feed
+    from litellm_maintainer.policy import Policy
 
 
 def append_observation(path: Path, observation: Observation) -> None:
@@ -97,6 +102,64 @@ def read_observations(path: Path) -> JournalRead:
             except Exception:
                 skipped += 1
     return JournalRead(observations=observations, skipped=skipped)
+
+
+def observation_key_map(*, feed: "Feed", policy: "Policy") -> dict[str, str]:
+    """Map each Alias the proxy can serve to its Health State key.
+
+    The proxy's failure callback records the ALIAS, because the Alias
+    is the only name litellm's Router exposes to it (see
+    `providers/journal_failure_callback.py`, `model_group`). Health
+    State keys a Discovered Offering by its Offering id
+    (`<provider>:<provider_model_id>`) and a Declared Offering by its
+    Alias (`litellm_maintainer.reduce`, `OfferingKey`). Without this
+    map, a Journal entry for a Discovered Offering lands under a key
+    `reduce` discards and `plan` never reads, so a real failure the
+    proxy served never Excludes anything.
+
+    Map over the Offerings Policy currently ADMITS
+    (`prober._discovered_admitted`, the Prober's own worklist source),
+    never over the whole Feed. Within the admitted set every Alias is
+    unique — `plan` refuses the run otherwise — but across the whole
+    Feed it is not: the operator's own data holds a pair, where a paid
+    Offering and its `:free` sibling derive one Alias because the
+    provider label swallows the `free` token. Only the admitted one can
+    be in the Generated Config, so only it can appear in a Journal
+    entry.
+
+    A Declared Offering's Alias maps to itself, and it wins over a
+    Discovered Offering that derives the same Alias — the same
+    precedence `plan` enforces with its collision refusal.
+    """
+    from litellm_maintainer.naming import alias_for
+    from litellm_maintainer.prober import _discovered_admitted
+
+    mapping: dict[str, str] = {}
+    for offering_id in _discovered_admitted(feed, policy):
+        mapping[alias_for(policy, offering_id)] = offering_id
+    for declared in policy.declared:
+        mapping[declared.alias] = declared.alias
+    return mapping
+
+
+def resolve_observation_keys(
+    observations: list[Observation], key_map: dict[str, str]
+) -> list[Observation]:
+    """Rewrite each Observation's Alias to its Health State key.
+
+    Apply `observation_key_map`'s result to what `read_observations`
+    returned, before the list reaches `reduce`. An `offering_id` absent
+    from `key_map` passes through unchanged: it names an Offering
+    Policy no longer admits, and `reduce` discards such a record on its
+    own. Returns a new list; never mutates `observations`.
+    """
+    resolved: list[Observation] = []
+    for observation in observations:
+        key = key_map.get(observation.offering_id, observation.offering_id)
+        if key != observation.offering_id:
+            observation = replace(observation, offering_id=key)
+        resolved.append(observation)
+    return resolved
 
 
 def truncate_processed(path: Path, upto: datetime) -> int:

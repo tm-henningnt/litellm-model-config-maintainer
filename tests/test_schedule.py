@@ -538,7 +538,12 @@ def test_run_folds_the_observation_journal_into_health_state(tmp_path: Path, mon
 
     raw = _run_policy_raw(require_proxy=False)
     raw["declared"] = [
-        {"alias": "claude-declared-test", "litellm_params": {"model": "anthropic/claude-test"}}
+        {"alias": "claude-declared-test", "litellm_params": {"model": "anthropic/claude-test"}},
+        # A healthy sibling: the gateway failure below Excludes
+        # `claude-declared-test`, and an Excluded Offering leaves the
+        # Generated Config, so a second Alias keeps the run from the
+        # zero-offered refusal.
+        {"alias": "claude-declared-healthy", "litellm_params": {"model": "anthropic/claude-two"}},
     ]
     policy_path = tmp_path / "policy.yaml"
     policy_path.write_text(yaml.safe_dump(raw))
@@ -579,6 +584,11 @@ def test_run_folds_the_observation_journal_into_health_state(tmp_path: Path, mon
     record = written.offerings["claude-declared-test"]
     assert record.excluded is True
     assert record.reason == "gateway_error"
+    # And the Excluded Declared Offering leaves the Generated Config
+    # (story 19), while the healthy sibling stays.
+    config = yaml.safe_load((tmp_path / "config.yaml").read_text())
+    names = [e["model_name"] for e in config["model_list"]]
+    assert names == ["claude-declared-healthy"]
 
 
 def test_run_refuses_an_implausibly_short_feed_the_same_way_generate_does(tmp_path: Path):

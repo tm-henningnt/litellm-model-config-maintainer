@@ -18,7 +18,12 @@ from litellm_maintainer.deploy import deploy_provider_modules
 from litellm_maintainer.feed import load_feed
 from litellm_maintainer.generate import read_previous_config, write_config
 from litellm_maintainer.health import read_health, write_health
-from litellm_maintainer.journal import read_observations, truncate_processed
+from litellm_maintainer.journal import (
+    observation_key_map,
+    read_observations,
+    resolve_observation_keys,
+    truncate_processed,
+)
 from litellm_maintainer.notify import (
     default_notifier,
     detect_events,
@@ -35,6 +40,7 @@ from litellm_maintainer.prober import (
     build_worklist,
     format_summary_line,
     live_transport,
+    probe_credential,
     probe_offering,
     probe_offerings,
 )
@@ -95,6 +101,28 @@ def _credential_resolver(env_path: Path | None):
         return os.environ.get(name) or file_values.get(name) or None
 
     return resolver
+
+
+def _probe_live_transport(feed, env_path: Path | None):
+    """Return a live probe transport that authenticates per provider.
+
+    The Prober calls providers DIRECTLY, so each call must carry that
+    provider's own credential, named by the Feed provider's
+    `authentication.credential_hint` (see `prober.probe_credential`).
+    Warning: never pass `LITELLM_MASTER_KEY` here. That is the proxy's
+    own inbound credential; no provider accepts it, so every probe
+    would classify `needs_operator` and Exclude a working Offering.
+    Only `smoke.py`, which calls THROUGH the proxy, sends the master
+    key.
+    """
+    resolver = _credential_resolver(env_path)
+
+    def transport(target):
+        return live_transport(
+            target, credential=probe_credential(target, feed=feed, resolver=resolver)
+        )
+
+    return transport
 
 
 def _report_skipped_health_records(health_state, mapping: dict[str, str]) -> None:
@@ -379,7 +407,11 @@ def cmd_probe(args: argparse.Namespace) -> int:
         print(redact(f"Policy is invalid: {exc}", mapping), file=sys.stderr)
         return 1
 
-    feed = load_feed(Path(args.feed))
+    try:
+        feed = load_feed(Path(args.feed))
+    except Exception as exc:  # noqa: BLE001 - a read failure reports, it never crashes
+        print(redact(f"Could not read the Feed: {exc}", mapping), file=sys.stderr)
+        return 1
     now = datetime.now(timezone.utc)
 
     from litellm_maintainer.paths import health_path, journal_path
@@ -414,11 +446,13 @@ def cmd_probe(args: argparse.Namespace) -> int:
         return 0
 
     # Live path. The orchestrator decides whether this ever runs; it
-    # makes a real network call per target in `worklist.targets`.
+    # makes a real network call per target in `worklist.targets`. Each
+    # call carries the target provider's own credential
+    # (`_probe_live_transport`), never the proxy's master key.
     outcomes = probe_offerings(
         worklist.targets,
         pacing=policy.pacing,
-        transport=live_transport,
+        transport=_probe_live_transport(feed, env_path),
         now=lambda: datetime.now(timezone.utc),
     )
     # The Observation Journal never reaches Health State unless `reduce`
@@ -426,12 +460,18 @@ def cmd_probe(args: argparse.Namespace) -> int:
     # rotates). Read it fresh every run, fold
     # it in here, and only then rotate the file -- rotating before
     # `write_health` succeeds would lose an entry no Health State ever
-    # recorded.
+    # recorded. The proxy records the ALIAS; Health State keys a
+    # Discovered Offering by its Offering id, so resolve the keys first
+    # (`journal.observation_key_map`) or the entry silently changes
+    # nothing.
     journal_read = read_observations(j_path)
+    observations = resolve_observation_keys(
+        journal_read.observations, observation_key_map(feed=feed, policy=policy)
+    )
     next_health = reduce(
         prior=prior_health,
         outcomes=outcomes,
-        observations=journal_read.observations,
+        observations=observations,
         admitted=worklist.admitted,
         passthrough_auth=frozenset(worklist.skipped_passthrough),
         now=now,
@@ -456,34 +496,45 @@ def build_confirm_probe(*, policy, feed, home: Path | None, mapping: dict[str, s
     ambiguous (Inconclusive) Journal entry never changes Health State on
     a Journal entry alone.
 
-    Looks `offering_id` up as a Discovered Offering in `feed` first,
-    then as a Declared Offering's Alias in `policy.declared`. Prints a
-    warning and does nothing when neither matches -- the Offering left
-    Policy or the Feed between the failure and the confirming call, which
-    is worth a log line, never a crash.
+    A Journal entry records the ALIAS (see
+    `providers/journal_failure_callback.py`), so `offering_id` arrives
+    as an Alias. Resolve it to its Health State key first
+    (`journal.observation_key_map`): a Discovered Offering's key is its
+    Offering id, a Declared Offering's key is the Alias itself. Prints
+    a warning and does nothing when the resolved key names no Offering
+    in the Feed or Policy -- the Offering left Policy or the Feed
+    between the failure and the confirming call, which is worth a log
+    line, never a crash.
+
+    The confirming Probe authenticates with the target provider's own
+    credential (`_probe_live_transport`), never the proxy's master key.
     """
     from litellm_maintainer.paths import health_path
+
+    key_map = observation_key_map(feed=feed, policy=policy)
+    transport = _probe_live_transport(feed, env_path=_default_env_path())
 
     def confirm(offering_id: str) -> None:
         h_path = health_path(home)
         prior_health = read_health(h_path)
         now = datetime.now(timezone.utc)
 
-        offering = feed.offering(offering_id)
-        declared = next((d for d in policy.declared if d.alias == offering_id), None)
+        key = key_map.get(offering_id, offering_id)
+        offering = feed.offering(key)
+        declared = next((d for d in policy.declared if d.alias == key), None)
 
-        if offering is not None:
+        if declared is not None:
             target = ProbeTarget(
-                key=offering_id, provider_id=offering.provider_id, offering=offering
-            )
-            is_passthrough = False
-        elif declared is not None:
-            target = ProbeTarget(
-                key=offering_id,
+                key=key,
                 provider_id=_declared_provider_id(declared),
                 declared=declared,
             )
             is_passthrough = declared.passthrough_auth
+        elif offering is not None:
+            target = ProbeTarget(
+                key=key, provider_id=offering.provider_id, offering=offering
+            )
+            is_passthrough = False
         else:
             print(
                 redact(
@@ -496,21 +547,19 @@ def build_confirm_probe(*, policy, feed, home: Path | None, mapping: dict[str, s
 
         outcome = probe_offering(
             target,
-            transport=functools.partial(
-                live_transport, credential=os.environ.get("LITELLM_MASTER_KEY")
-            ),
+            transport=transport,
             now=lambda: datetime.now(timezone.utc),
         )
         next_health = reduce(
             prior=prior_health,
-            outcomes={offering_id: outcome},
+            outcomes={key: outcome},
             observations=[],
-            admitted=frozenset(prior_health.offerings) | {offering_id},
-            passthrough_auth=frozenset({offering_id}) if is_passthrough else frozenset(),
+            admitted=frozenset(prior_health.offerings) | {key},
+            passthrough_auth=frozenset({key}) if is_passthrough else frozenset(),
             now=now,
         )
         write_health(h_path, next_health)
-        print(redact(f"watch: confirming Probe for {offering_id}: {outcome.bucket}", mapping))
+        print(redact(f"watch: confirming Probe for {key}: {outcome.bucket}", mapping))
 
     return confirm
 
@@ -586,7 +635,11 @@ def cmd_smoke(args: argparse.Namespace) -> int:
         print(redact(f"Policy is invalid: {exc}", mapping), file=sys.stderr)
         return 1
 
-    feed = load_feed(Path(args.feed))
+    try:
+        feed = load_feed(Path(args.feed))
+    except Exception as exc:  # noqa: BLE001 - a read failure reports, it never crashes
+        print(redact(f"Could not read the Feed: {exc}", mapping), file=sys.stderr)
+        return 1
     entries = build_smoke_entries(feed=feed, policy=policy)
     grouped = group_by_rule(entries)
 
@@ -844,11 +897,11 @@ def cmd_run(
         )
         return 1
 
-    # 1. Probe what is stale.
+    # 1. Probe what is stale. The live transport authenticates per
+    # provider (`_probe_live_transport`); the proxy's master key would
+    # fail at every provider.
     worklist = build_worklist(feed=feed, policy=policy, health=prior_health, now=now)
-    transport = probe_transport or functools.partial(
-        live_transport, credential=os.environ.get("LITELLM_MASTER_KEY")
-    )
+    transport = probe_transport or _probe_live_transport(feed, env_path)
     outcomes = probe_offerings(worklist.targets, pacing=policy.pacing, transport=transport, now=now_fn)
 
     # 2. Reduce the outcomes into Health State, and write it. Fold in
@@ -856,12 +909,19 @@ def cmd_run(
     # reach Health State, not just what this tick itself probed. Rotate
     # the Journal only after `reduce`'s result is safely written, per
     # ADR 0001.
+    # The proxy records the ALIAS; Health State keys a Discovered
+    # Offering by its Offering id, so resolve the keys first
+    # (`journal.observation_key_map`) or the entry silently changes
+    # nothing.
     j_path = journal_path(home)
     journal_read = read_observations(j_path)
+    observations = resolve_observation_keys(
+        journal_read.observations, observation_key_map(feed=feed, policy=policy)
+    )
     next_health = reduce(
         prior=prior_health,
         outcomes=outcomes,
-        observations=journal_read.observations,
+        observations=observations,
         admitted=worklist.admitted,
         passthrough_auth=frozenset(worklist.skipped_passthrough),
         now=now,

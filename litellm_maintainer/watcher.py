@@ -244,7 +244,7 @@ def cmd_watch(args: object) -> int:
 
     from litellm_maintainer.feed import load_feed
     from litellm_maintainer.paths import journal_path
-    from litellm_maintainer.policy import load_policy
+    from litellm_maintainer.policy import PolicyError, load_policy
 
     assert isinstance(args, argparse.Namespace)
 
@@ -254,8 +254,20 @@ def cmd_watch(args: object) -> int:
     mapping = cli_module.build_redaction_map(env_path)
     home = Path(args.home) if getattr(args, "home", None) else None
 
-    policy = load_policy(Path(args.policy))
-    feed = load_feed(Path(args.feed))
+    try:
+        policy = load_policy(Path(args.policy))
+    except PolicyError as exc:
+        print(
+            cli_module.redact(f"Policy is invalid: {exc}", mapping), file=sys.stderr
+        )
+        return 1
+    try:
+        feed = load_feed(Path(args.feed))
+    except Exception as exc:  # noqa: BLE001 - a read failure reports, it never crashes
+        print(
+            cli_module.redact(f"Could not read the Feed: {exc}", mapping), file=sys.stderr
+        )
+        return 1
 
     confirm = cli_module.build_confirm_probe(policy=policy, feed=feed, home=home, mapping=mapping)
 
