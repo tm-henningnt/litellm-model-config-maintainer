@@ -461,12 +461,19 @@ def test_offered_counts_and_names_declared_offerings_alongside_discovered(
     reaches the Generated Config verbatim. Before correction 10, `status`
     counted Discovered Offerings only, so `Offered` undercounted by
     exactly the operator's 10 Declared Offerings (64 instead of 74).
+
+    74 is now 86: the 12 ChatGPT worker seats added 2026-07-26, also
+    Declared Offerings. `opencode-go:hy3-preview` (see `HY3_PREVIEW_ALIAS`
+    in test_translate.py) does not move this number — against
+    `feed-current.json` it is `retired` and `hidden`, so it is Withheld
+    from the Generated Config even though the Prober still reaches it
+    (see `test_prober.py`).
     """
     result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
     entry_count = len(result.config["model_list"])
 
     assert len(result.report.admitted) == entry_count
-    assert entry_count == 74  # the operator's pinned number (correction 10)
+    assert entry_count == 86  # the operator's pinned number: 74 + 12 ChatGPT worker seats
 
     lines = status_lines(policy=operator_policy, health={}, report=result.report, now=NOW)
     assert lines[0] == f"Offered: {entry_count}"

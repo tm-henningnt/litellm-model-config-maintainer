@@ -10,15 +10,18 @@ four different things.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from litellm_maintainer.classify import ANSWERED, NEEDS_OPERATOR, Outcome
+from litellm_maintainer.classify import ANSWERED, NEEDS_OPERATOR, Outcome, classify
 from litellm_maintainer.feed import load_feed, parse_feed
-from litellm_maintainer.policy import Pacing, load_policy, parse_policy
+from litellm_maintainer.policy import DeclaredOffering, Pacing, load_policy, parse_policy
+from litellm_maintainer.sse import read_stream
 from litellm_maintainer.prober import (
+    build_probe_payload,
     ProbeTarget,
     TransportResponse,
     build_probe_url,
@@ -250,27 +253,52 @@ def test_control_the_same_offering_is_probed_once_its_baseline_fault_is_removed(
 
 def test_the_worklist_for_the_operators_real_policy_is_pinned():
     # A future change to the baseline, or to any other filter, must not
-    # move these counts silently. Both were read from the code, not
+    # move these counts silently. All were read from the code, not
     # guessed (`build_worklist` against `feed-current.json` and the
     # operator's real Policy, empty Health State).
     #
-    # 68, not the earlier 72. On 2026-07-26 the four direct Claude
-    # Declared Offerings were marked Passthrough Auth: the operator
-    # routes a Claude subscription from the client through the proxy,
-    # so the CALLER holds the credential. The Prober must not probe
-    # them — it would measure litellm's fallback to ANTHROPIC_API_KEY,
-    # which is not the credential real traffic uses.
+    # 81, not the earlier 68. Two things changed it, both measured, not
+    # guessed:
+    #
+    # 1. +12: the ChatGPT worker seats added 2026-07-26. They are
+    #    ordinary Declared Offerings, NOT Passthrough Auth — this proxy
+    #    holds the worker key itself — so the Prober probes all 12.
+    # 2. +1: `opencode-go:hy3-preview`. Unrelated to the seats: it scores
+    #    58.8, above the quality threshold, and the operator's Policy
+    #    sets `opencode-go: mode: all`, with no dedup for a `hy3` /
+    #    `hy3-preview` pair. `build_worklist` reads Policy, not the
+    #    Generated Config (module docstring), so it reaches this
+    #    Offering even though it is `retired` and `hidden` in
+    #    `feed-current.json` and never appears in the generated
+    #    entries — the worklist may reach an Excluded Offering so it
+    #    can recover.
+    #
+    # The earlier 72 already accounted for the four direct Claude
+    # Declared Offerings being marked Passthrough Auth on 2026-07-26:
+    # the operator routes a Claude subscription from the client through
+    # the proxy, so the CALLER holds the credential, and the Prober must
+    # not probe them — it would measure litellm's fallback to
+    # ANTHROPIC_API_KEY, which is not the credential real traffic uses.
     feed = load_feed(FEED_CURRENT_PATH)
     policy = load_policy(OPERATOR_POLICY_PATH)
     health = HealthState(offerings={})
 
     worklist = build_worklist(feed=feed, policy=policy, health=health, now=NOW)
 
-    assert len(worklist.targets) == 68
+    assert len(worklist.targets) == 81
     assert len(worklist.skipped_passthrough) == 10
-    assert not [t for t in worklist.targets if t.offering is None], (
-        "every Declared Offering the operator runs is Passthrough Auth"
-    )
+
+    # No Declared Offering in the worklist is Passthrough Auth — a
+    # Passthrough Auth Declared Offering belongs in
+    # `skipped_passthrough`, never in `targets`. The 12 ChatGPT worker
+    # seats ARE legitimate non-passthrough Declared targets (`offering`
+    # is None because they carry no Feed id; `declared` names them).
+    declared_targets = [t for t in worklist.targets if t.offering is None]
+    assert len(declared_targets) == 12
+    for target in declared_targets:
+        assert target.declared is not None
+        assert target.declared.passthrough_auth is False
+        assert target.declared.alias.startswith(("claude-chatgpt1-", "claude-chatgpt2-"))
 
 
 # ---------------------------------------------------------------------------
@@ -464,3 +492,106 @@ def test_the_qwen_token_plan_probes_the_anthropic_shaped_messages_path():
     )
 
     assert url == "https://token-plan.example.invalid/anthropic/messages"
+
+
+# ---------------------------------------------------------------------------
+# The Probe streams. See spec-corrections.md 15 and 16, and the shared
+# reader in litellm_maintainer.sse.
+# ---------------------------------------------------------------------------
+
+
+def _sse_body(*objs, keep_alives: int = 0, done: bool = True) -> str:
+    lines = [": keep-alive" for _ in range(keep_alives)]
+    lines += [f"data: {json.dumps(o)}" for o in objs]
+    if done:
+        lines.append("data: [DONE]")
+    return "\n\n".join(lines) + "\n\n"
+
+
+def _target() -> ProbeTarget:
+    declared = DeclaredOffering(
+        alias="claude-seat",
+        litellm_params={
+            "model": "openai/claude-gpt-5.6-luna",
+            "api_base": "http://127.0.0.1:4011/v1",
+        },
+    )
+    return ProbeTarget(key="claude-seat", provider_id="openai", declared=declared)
+
+
+def test_a_probe_requests_a_streamed_response():
+    """litellm's ChatGPT provider answers streamed and fails
+    non-streaming. The operator runs two local litellm worker seats, so
+    a non-streaming Probe would Exclude twelve working Offerings on its
+    first sweep.
+    """
+    payload = build_probe_payload(_target())
+    assert payload["stream"] is True
+    assert "temperature" not in payload, "Claude 5 accepts temperature=1 only"
+
+
+def test_a_streamed_probe_that_emits_no_text_still_answers():
+    """A reasoning model on this token budget spends it on reasoning and
+    emits `content: ""`. That is a working route, not a failure.
+    Measured on Groq and on Gemini.
+    """
+    raw = _sse_body(
+        {"choices": [{"delta": {"role": "assistant", "content": ""}}]},
+        {"choices": [{"delta": {"reasoning_content": "The"}}]},
+        keep_alives=1,
+    )
+    read = read_stream(raw)
+    assert read.chunks_seen == 2 and read.content == ""
+    body = {"choices": [{"message": {"content": read.content}}]} if read.chunks_seen else {}
+    assert classify(provider="groq", http_status=200, body=body, now=NOW).bucket == ANSWERED
+
+
+def test_a_streamed_probe_with_no_well_formed_chunk_does_not_answer():
+    read = read_stream(": keep-alive\n\ndata: [DONE]\n\n")
+    assert read.chunks_seen == 0
+    body = {"choices": [{"message": {"content": read.content}}]} if read.chunks_seen else {}
+    assert classify(provider="groq", http_status=200, body=body, now=NOW).bucket != ANSWERED
+
+
+def test_an_openrouter_keep_alive_comment_is_not_read_as_a_chunk():
+    """OpenRouter emits `: OPENROUTER PROCESSING` before real chunks."""
+    raw = ": OPENROUTER PROCESSING\n\n" + _sse_body(
+        {"choices": [{"delta": {"content": "ok"}}]}
+    )
+    read = read_stream(raw)
+    assert read.chunks_seen == 1 and read.content == "ok"
+
+
+def test_a_declared_probe_strips_the_litellm_routing_prefix():
+    """The first live sweep of the worker seats found this.
+
+    `litellm_params.model` carries a litellm ROUTING prefix. litellm
+    strips it before calling the provider. The Prober posts directly, so
+    it must strip it too. Leaving it on sent
+    `openai/claude-gpt-5.6-luna` to a worker advertising
+    `claude-gpt-5.6-luna`, and all twelve seats reported
+    needs_operator.
+    """
+    assert build_probe_payload(_target())["model"] == "claude-gpt-5.6-luna"
+
+
+def test_a_declared_probe_keeps_a_vendor_path_inside_the_model_id():
+    """Strip only the routing prefix, never a vendor path."""
+    declared = DeclaredOffering(
+        alias="claude-x",
+        litellm_params={
+            "model": "openrouter/cohere/north-mini-code:free",
+            "api_base": "https://example.invalid/v1",
+        },
+    )
+    target = ProbeTarget(key="claude-x", provider_id="openrouter", declared=declared)
+    assert build_probe_payload(target)["model"] == "cohere/north-mini-code:free"
+
+
+def test_a_declared_model_with_no_prefix_is_sent_unchanged():
+    declared = DeclaredOffering(
+        alias="claude-y",
+        litellm_params={"model": "bare-model", "api_base": "https://example.invalid/v1"},
+    )
+    target = ProbeTarget(key="claude-y", provider_id="bare", declared=declared)
+    assert build_probe_payload(target)["model"] == "bare-model"

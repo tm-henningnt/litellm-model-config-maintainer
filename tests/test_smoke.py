@@ -759,27 +759,45 @@ def test_a_blank_line_and_a_keep_alive_comment_are_ignored():
 
 
 # ---------------------------------------------------------------------
-# The operator's real Policy: the rule count goes from 7 to 8, and the
-# new rule is the ChatGPT one.
+# The operator's real Policy: the rule count goes from 7 to 8 (the
+# ChatGPT subscription rule), then from 8 to 9 (the ChatGPT worker-seat
+# rule, added 2026-07-26).
 # ---------------------------------------------------------------------
 
 
-def test_the_operator_policy_gains_one_smoke_rule_for_the_chatgpt_route():
+def test_the_operator_policy_gains_a_smoke_rule_for_the_chatgpt_worker_seats():
     """Determined by running the code, not by guessing: against
-    `feed-current.json`, the operator's real Policy produces 8 smoke
-    rules, one of them `declared:chatgpt`, naming a `claude-gpt-*`
-    Alias. Before this change (no `proxy_authenticated` entries) the
-    same Policy and Feed produced 7.
+    `feed-current.json`, the operator's real Policy now produces 9 smoke
+    rules, not 8.
+
+    The new one is `declared:openai`, naming the 12 `claude-chatgpt{1,2}-*`
+    worker-seat Aliases added 2026-07-26 (`SEAT_ALIASES` in
+    test_translate.py). It is distinct from `declared:chatgpt`, the rule
+    for the 6 direct ChatGPT-subscription Aliases: the seats route
+    through the generic `openai/` prefix to a local worker, not through
+    litellm's own `chatgpt/` provider, so they group under a different
+    rule label. Both rules coexist; neither replaces the other.
+
+    Before `proxy_authenticated` existed (an earlier change, not this
+    one), the same Policy and Feed produced 7 rules.
     """
     policy = load_policy(OPERATOR_POLICY_PATH)
     feed = load_feed(FEED_CURRENT_PATH)
     entries = build_smoke_entries(feed=feed, policy=policy)
     grouped = group_by_rule(entries)
 
-    assert len(grouped) == 8
+    assert len(grouped) == 9
+
     assert "declared:chatgpt" in grouped
     chatgpt_entries = grouped["declared:chatgpt"]
     assert all(e.alias.startswith("claude-gpt-") for e in chatgpt_entries)
+
+    assert "declared:openai" in grouped
+    seat_entries = grouped["declared:openai"]
+    assert len(seat_entries) == 12
+    assert all(
+        e.alias.startswith(("claude-chatgpt1-", "claude-chatgpt2-")) for e in seat_entries
+    )
 
 
 def test_removing_proxy_authenticated_from_the_operator_policy_makes_the_rule_uncallable():

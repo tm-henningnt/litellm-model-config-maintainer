@@ -33,8 +33,10 @@ from litellm_maintainer.reduce import OfferingHealth
 # top-level module import, not a package import.
 from test_translate import (
     CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA,
+    HY3_PREVIEW_ALIAS,
     OPENCODE_GO_MOVED_ALIASES,
     RENAMED_ALIASES,
+    SEAT_ALIASES,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -94,15 +96,25 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
     documented differences (spec-corrections.md, corrections 4 and 5;
     ticket text names only two). Any entry outside those four
     categories must match the frozen config exactly, field for field.
+
+    On top of the 78, exactly 13 new Aliases now appear and are named
+    explicitly, never absorbed into an open-ended "anything else is
+    fine": the 12 ChatGPT worker-seat Declared Offerings (`SEAT_ALIASES`,
+    added 2026-07-26) and one newly-admitted Discovered Offering,
+    `HY3_PREVIEW_ALIAS` — unrelated to the seat change, see that
+    constant's docstring in `test_translate.py`.
     """
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     assert result.refusal is None
 
     generated = {e["model_name"]: e for e in result.config["model_list"]}
     frozen = _frozen_entries_by_renamed_alias(frozen_config)
+    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS}
 
-    assert len(generated) == 78
-    assert set(generated) == set(frozen), (
+    assert len(new_aliases) == 13
+    assert len(generated) == 78 + 13
+    assert new_aliases <= set(generated)
+    assert set(generated) - new_aliases == set(frozen), (
         "the Alias set itself differs — that would hide a wrong base URL "
         "even if this assertion alone passed, which is why the entry-by-"
         "entry comparison below still runs on every shared Alias"
@@ -110,6 +122,20 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
 
     unexplained: list[tuple[str, dict, dict]] = []
     for alias, generated_entry in generated.items():
+        # Difference 5: the 12 ChatGPT worker-seat Aliases. They are not
+        # IN the frozen config at all (added 2026-07-26), so there is no
+        # frozen entry to diff against; their exact shape is pinned in
+        # test_translate.py's dedicated seat test.
+        if alias in SEAT_ALIASES:
+            continue
+
+        # Difference 6, unrelated to the seat change: a newly-admitted
+        # Discovered Offering, also absent from the frozen config. See
+        # `HY3_PREVIEW_ALIAS`'s docstring in test_translate.py.
+        if alias == HY3_PREVIEW_ALIAS:
+            assert generated_entry["litellm_params"]["model"] == "openai/hy3-preview"
+            continue
+
         frozen_entry = frozen[alias]
 
         # Difference 1: the seven OpenCode Go Aliases move from the
@@ -207,16 +233,25 @@ def test_the_audited_snapshot_has_exactly_four_documented_differences_no_fifth(
 
 
 # Correction 9: `_is_sunsetting` now needs OUR OWN Health State record,
-# so this test — unlike the first — must seed one. These are the four
+# so this test — unlike the first — must seed one. These are the five
 # OpenCode Go Offerings the operator runs today that the Feed reports as
 # `retired` and `hidden`. Verified against `tests/fixtures/feed-current
-# .json` below (`test_the_four_retired_offerings_are_retired_and_
+# .json` below (`test_the_five_retired_offerings_are_retired_and_
 # hidden_in_the_fixture`) before they are relied on here.
-FOUR_RETIRED_HIDDEN_OPENCODE_GO_IDS = (
+#
+# `opencode-go:hy3-preview` is the fifth. It is unrelated to the four
+# named in the original ticket text: it is the same Offering that
+# `HY3_PREVIEW_ALIAS` names in `test_translate.py`, `retired` and
+# `hidden` here in `feed-current.json` even though it was `available`
+# and `listed` in `feed-audited.json`. Same underlying fact everywhere:
+# the operator's `opencode-go: mode: all` rule tracks it regardless of
+# revision.
+FIVE_RETIRED_HIDDEN_OPENCODE_GO_IDS = (
     "opencode-go:glm-5",
     "opencode-go:kimi-k2.5",
     "opencode-go:minimax-m2.5",
     "opencode-go:qwen3.5-plus",
+    "opencode-go:hy3-preview",
 )
 
 # Correction 9: two more Offerings are Sunsetting on a `deprecated`
@@ -240,12 +275,12 @@ def _raw_offering(path: Path, offering_id: str) -> dict:
     raise AssertionError(f"fixture offering {offering_id!r} not found in {path}")
 
 
-def test_the_four_retired_offerings_are_retired_and_hidden_in_the_fixture():
+def test_the_five_retired_offerings_are_retired_and_hidden_in_the_fixture():
     """Verify correction 9's claim against the fixture before seeding
     Health State on it below. The spec has been wrong before (correction
     6); do not trust a claim about fixture data without reproducing it.
     """
-    for offering_id in FOUR_RETIRED_HIDDEN_OPENCODE_GO_IDS:
+    for offering_id in FIVE_RETIRED_HIDDEN_OPENCODE_GO_IDS:
         raw = _raw_offering(FEED_CURRENT_PATH, offering_id)
         assert raw["availability"]["status"] == "retired", offering_id
         assert raw["policy"]["visibility"] == "hidden", offering_id
@@ -264,7 +299,7 @@ def test_the_two_deprecated_offerings_stay_listed_in_the_fixture():
 
 
 def _seeded_health(now: datetime) -> dict[str, OfferingHealth]:
-    """Health State recording a success for all six Sunsetting Offerings.
+    """Health State recording a success for all seven Sunsetting Offerings.
 
     A working `OfferingHealth` record: `last_success_at` set, nothing
     excluded. `_is_sunsetting` reads `last_success_at is not None`; it
@@ -272,11 +307,11 @@ def _seeded_health(now: datetime) -> dict[str, OfferingHealth]:
     """
     return {
         offering_id: OfferingHealth(excluded=False, last_success_at=now, last_attempt_at=now)
-        for offering_id in FOUR_RETIRED_HIDDEN_OPENCODE_GO_IDS + TWO_DEPRECATED_LISTED_IDS
+        for offering_id in FIVE_RETIRED_HIDDEN_OPENCODE_GO_IDS + TWO_DEPRECATED_LISTED_IDS
     }
 
 
-def test_the_four_retired_offerings_are_sunsetting_still_offered_and_named_in_the_report(
+def test_the_five_retired_offerings_are_sunsetting_still_offered_and_named_in_the_report(
     feed_current, operator_policy
 ):
     health = _seeded_health(NOW)
@@ -285,12 +320,12 @@ def test_the_four_retired_offerings_are_sunsetting_still_offered_and_named_in_th
 
     admitted = set(result.report.admitted)
     sunsetting = set(result.report.sunsetting)
-    for offering_id in FOUR_RETIRED_HIDDEN_OPENCODE_GO_IDS:
+    for offering_id in FIVE_RETIRED_HIDDEN_OPENCODE_GO_IDS:
         assert offering_id in admitted, offering_id
         assert offering_id in sunsetting, offering_id
 
 
-def test_the_four_retired_offerings_are_dropped_with_empty_health_state(
+def test_the_five_retired_offerings_are_dropped_with_empty_health_state(
     feed_current, operator_policy
 ):
     """The mirror case: with no Health State record, a `retired` and
@@ -300,9 +335,9 @@ def test_the_four_retired_offerings_are_dropped_with_empty_health_state(
     """
     result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
     admitted = set(result.report.admitted)
-    for offering_id in FOUR_RETIRED_HIDDEN_OPENCODE_GO_IDS:
+    for offering_id in FIVE_RETIRED_HIDDEN_OPENCODE_GO_IDS:
         assert offering_id not in admitted, offering_id
-    assert set(result.report.restorable_by_probe) == set(FOUR_RETIRED_HIDDEN_OPENCODE_GO_IDS)
+    assert set(result.report.restorable_by_probe) == set(FIVE_RETIRED_HIDDEN_OPENCODE_GO_IDS)
 
 
 def test_the_two_deprecated_offerings_are_sunsetting_on_status_alone(

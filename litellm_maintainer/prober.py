@@ -38,6 +38,7 @@ from litellm_maintainer.classify import (
 from litellm_maintainer.feed import Feed, Offering
 from litellm_maintainer.plan import _passes_baseline
 from litellm_maintainer.policy import DeclaredOffering, Pacing, Policy
+from litellm_maintainer.sse import read_stream
 from litellm_maintainer.reduce import HealthState, OfferingHealth
 
 OfferingKey = str
@@ -98,11 +99,30 @@ class ProbeTarget:
     declared: DeclaredOffering | None = None
 
     def request_model(self) -> str:
-        """Return the model identifier a transport would call."""
+        """Return the model identifier a transport would call.
+
+        A Declared Offering's `litellm_params.model` carries a litellm
+        ROUTING prefix, such as `openai/claude-gpt-5.6-luna`. litellm
+        strips that prefix before it calls the provider; it names which
+        client litellm should use, and is no part of the provider's own
+        model id. The Prober posts directly, so it must strip it too.
+
+        Leaving it on sent `openai/claude-gpt-5.6-luna` to a worker that
+        advertises `claude-gpt-5.6-luna`, and every one of the twelve
+        worker seats came back `needs_operator` on the first live sweep.
+        Only a live run found it: the URL was right and the credential
+        was right, so nothing else could have.
+
+        Strip only the FIRST segment. A vendor path inside the id
+        survives, so a Declared `openrouter/cohere/north-mini-code:free`
+        correctly calls `cohere/north-mini-code:free`.
+        """
         if self.offering is not None:
             return self.offering.endpoint.get("model", self.offering.provider_model_id)
         assert self.declared is not None
-        return str(self.declared.litellm_params.get("model", ""))
+        model = str(self.declared.litellm_params.get("model", ""))
+        _, separator, remainder = model.partition("/")
+        return remainder if separator and remainder else model
 
     def base_url(self) -> str | None:
         """Return the endpoint base URL, when the Offering states one.
@@ -273,11 +293,17 @@ def build_worklist(
     Raise `UnknownProviderError` when `provider` names a provider Policy
     does not configure. A silent empty sweep would read as success.
     """
-    if provider is not None and provider not in policy.providers:
-        known = ", ".join(sorted(policy.providers)) or "none"
-        raise UnknownProviderError(
-            f"Policy configures no provider named {provider!r}. Known: {known}."
-        )
+    if provider is not None:
+        # A Declared Offering has no Feed provider. Its provider id comes
+        # from its own model prefix, so the worker seats resolve to
+        # `openai`, which is not a Policy provider at all. Scoping must
+        # reach them: they are the reason `--provider` exists.
+        declared_providers = {_declared_provider_id(d) for d in policy.declared}
+        if provider not in policy.providers and provider not in declared_providers:
+            known = ", ".join(sorted(set(policy.providers) | declared_providers)) or "none"
+            raise UnknownProviderError(
+                f"Policy configures no provider named {provider!r}. Known: {known}."
+            )
     discovered = _discovered_admitted(feed, policy)
     declared_probeable, passthrough_aliases = _declared_admitted(policy)
 
@@ -573,22 +599,58 @@ def live_transport(
     if credential:
         headers["Authorization"] = f"Bearer {credential}"
 
-    payload = {
-        "model": target.request_model(),
-        "messages": list(PROBE_MESSAGES),
-        "max_tokens": PROBE_MAX_TOKENS,
-    }
+    payload = build_probe_payload(target)
 
     try:
         response = httpx.post(url, json=payload, headers=headers, timeout=timeout)
     except httpx.HTTPError:
         return TransportResponse(http_status=None, body=None, transport="timeout")
 
-    try:
-        body = response.json()
-    except ValueError:
-        body = None
+    if response.status_code >= 400:
+        # An error is not streamed. Read it as a plain body so classify
+        # sees the provider's own message and status.
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        return TransportResponse(
+            http_status=response.status_code, body=body, transport=None
+        )
+
+    read = read_stream(response.text)
+    # Answered when the stream carried at least one well-formed chunk,
+    # not when it carried text. A reasoning model on this small token
+    # budget spends it on reasoning and emits `content: ""`, and that is
+    # a working route. Measured on Groq and Gemini.
+    body = (
+        {"choices": [{"message": {"content": read.content}}]} if read.chunks_seen else {}
+    )
     return TransportResponse(http_status=response.status_code, body=body, transport=None)
+
+
+def build_probe_payload(target: ProbeTarget) -> dict[str, Any]:
+    """Build the request one Probe sends. Pure, so a test can read it.
+
+    Always streams. litellm's ChatGPT provider answers a streamed
+    request and fails a non-streaming one, and the operator runs two
+    local litellm worker seats behind this proxy, so a non-streaming
+    Probe would Exclude twelve working Offerings on its first sweep. The
+    smoke check streams for the same reason; the two must agree, because
+    a disagreement between them is how a false failure survives.
+
+    Verified before the change that every provider this Prober calls
+    streams on the URL `build_probe_url` produces: groq, openrouter,
+    cline, opencode-zen, opencode-go and gemini.
+
+    Sends no `temperature`. The Claude 5 family accepts `temperature=1`
+    only, so a health check that sends 0 fails every Claude 5 model.
+    """
+    return {
+        "model": target.request_model(),
+        "messages": list(PROBE_MESSAGES),
+        "max_tokens": PROBE_MAX_TOKENS,
+        "stream": True,
+    }
 
 
 def _short_body_repr(body: Any, limit: int = 200) -> str:

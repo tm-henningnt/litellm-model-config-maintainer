@@ -31,7 +31,11 @@ from litellm_maintainer.policy import Policy, load_policy, parse_policy
 # The rename table is the single authority for correction 4
 # (spec-corrections.md). `test_translate.py` already holds it; import it
 # rather than keeping a third copy that could drift from the other two.
-from test_translate import RENAMED_ALIASES
+# `SEAT_ALIASES` and `HY3_PREVIEW_ALIAS` are the 13 Aliases now produced
+# beyond the frozen config's 78 — the 12 ChatGPT worker seats (added
+# 2026-07-26) and one newly-admitted Discovered Offering, unrelated to
+# the seat change (see that constant's docstring).
+from test_translate import HY3_PREVIEW_ALIAS, RENAMED_ALIASES, SEAT_ALIASES
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FEED_AUDITED_PATH = FIXTURES / "feed-audited.json"
@@ -176,14 +180,24 @@ def test_every_alias_in_the_frozen_config_is_reproduced_except_the_seven_renamed
     could replace the hand-built names (spec-corrections.md, correction
     4). Every other Alias currently in use is reproduced unchanged, and
     none of the other 71 is renamed.
+
+    On top of the frozen 78, exactly 13 new Aliases now appear, named
+    explicitly rather than waved through by an open-ended check:
+    `SEAT_ALIASES` (the 12 ChatGPT worker seats, added 2026-07-26) and
+    `HY3_PREVIEW_ALIAS` (one newly-admitted Discovered Offering,
+    unrelated to the seat change — see its docstring in
+    `test_translate.py`).
     """
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     generated_aliases = {e["model_name"] for e in result.config["model_list"]}
 
     frozen_aliases = {e["model_name"] for e in frozen_config["model_list"]}
     expected_aliases = {RENAMED_ALIASES.get(alias, alias) for alias in frozen_aliases}
+    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS}
 
-    assert generated_aliases == expected_aliases
+    assert len(new_aliases) == 13
+    assert new_aliases <= generated_aliases
+    assert generated_aliases - new_aliases == expected_aliases
     # None of the renamed Aliases survives; each produces its recorded
     # new name instead.
     for old_name, new_name in RENAMED_ALIASES.items():

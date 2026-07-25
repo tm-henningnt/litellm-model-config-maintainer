@@ -24,6 +24,10 @@ from litellm_maintainer.policy import (
     parse_policy,
 )
 
+# `HY3_PREVIEW_ALIAS` is a newly-admitted Discovered Offering, unrelated
+# to the ChatGPT-seat change — see its docstring in test_translate.py.
+from test_translate import HY3_PREVIEW_ALIAS
+
 EXAMPLE_POLICY = Path(__file__).parent.parent / "policy.example.yaml"
 FIXTURES = Path(__file__).parent / "fixtures"
 EXPECTED_CONFIG = FIXTURES / "expected-config.yaml"
@@ -419,7 +423,11 @@ def test_the_operator_policy_reproduces_every_alias_in_the_frozen_config():
 
     declared_aliases = {d.alias for d in policy.declared}
     discovered_aliases = [a for a in _expected_aliases() if a not in declared_aliases]
-    assert len(declared_aliases) == 10
+    # 10 direct-Claude/ChatGPT-subscription entries plus the 12 ChatGPT
+    # worker seats added 2026-07-26. None of the 12 is in the frozen
+    # config, so `discovered_aliases` (drawn from the frozen file) is
+    # unaffected by the larger `declared_aliases` set.
+    assert len(declared_aliases) == 22
     assert len(discovered_aliases) == 68
 
     # The operator renamed seven Aliases on 2026-07-25, to get one
@@ -443,10 +451,19 @@ def test_the_operator_policy_reproduces_every_alias_in_the_frozen_config():
     }
     expected = {RENAMED.get(alias, alias) for alias in discovered_aliases}
 
+    # `opencode-go:hy3-preview` is newly admitted here too: it scores
+    # 58.8, above the quality threshold, `policy.yaml` sets
+    # `opencode-go: mode: all`, and this loop applies the same gates
+    # `plan` does. It is unrelated to the ChatGPT-seat change — see its
+    # docstring (`HY3_PREVIEW_ALIAS`) in test_translate.py.
+    assert "opencode-go:hy3-preview" in admitted
+    assert len(admitted) == 69
+    expected = expected | {HY3_PREVIEW_ALIAS}
+
     produced = {alias_for(policy, offering_id) for offering_id in admitted}
     assert produced == expected
 
     # Every Alias derives. The override map is empty on purpose.
     assert policy.naming.alias_overrides == {}
-    assert len(admitted) == 68
-    assert len(produced) == 68  # no two Offerings share an Alias
+    assert len(admitted) == 69
+    assert len(produced) == 69  # no two Offerings share an Alias

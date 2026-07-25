@@ -47,6 +47,7 @@ from typing import Any, Callable
 from litellm_maintainer.classify import ANSWERED, INCONCLUSIVE, Outcome, classify
 from litellm_maintainer.feed import Feed, Offering
 from litellm_maintainer.naming import alias_for
+from litellm_maintainer.sse import StreamedRead, read_stream
 from litellm_maintainer.policy import Policy
 from litellm_maintainer.prober import (
     TransportResponse,
@@ -442,65 +443,7 @@ def build_smoke_payload(entry: SmokeEntry) -> dict[str, Any]:
     }
 
 
-@dataclass(frozen=True)
-class StreamedRead:
-    """What one streamed smoke response carried.
-
-    `chunks_seen` counts well-formed chat completion chunks. It decides
-    whether the call Answered, because the smoke check tests WIRING, not
-    an answer. `content` is the assistant text, for the report only.
-    """
-
-    content: str
-    chunks_seen: int
-
-
-def extract_streamed_content(raw_text: str) -> StreamedRead:
-    """Read a streamed SSE response body.
-
-    Read each Server-Sent Event line. Ignore a blank line, a keep-alive
-    comment line (starts with `:`), a line that carries no `data:`
-    field, and the `[DONE]` sentinel. Ignore a chunk this function
-    cannot parse as JSON -- a parse failure is not a provider failure,
-    the same class of mistake the streaming change itself fixes.
-
-    Count every well-formed chunk, and separately concatenate any
-    assistant content it carries. The two differ, and the difference
-    matters: a reasoning model on a small token budget spends it on
-    `reasoning_content` and emits `content: ""`. That is a working
-    route, not a malformed response. Never raise.
-    """
-    chunks: list[str] = []
-    seen = 0
-    for raw_line in raw_text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith(":"):
-            continue
-        if not line.startswith(_SSE_DATA_PREFIX):
-            continue
-        data = line[len(_SSE_DATA_PREFIX) :].strip()
-        if not data or data == _SSE_DONE_SENTINEL:
-            continue
-        try:
-            parsed = json.loads(data)
-        except ValueError:
-            continue
-        if not isinstance(parsed, dict):
-            continue
-        choices = parsed.get("choices")
-        if not isinstance(choices, list) or not choices:
-            continue
-        first_choice = choices[0]
-        if not isinstance(first_choice, dict):
-            continue
-        delta = first_choice.get("delta")
-        if not isinstance(delta, dict):
-            continue
-        seen += 1
-        content = delta.get("content")
-        if content:
-            chunks.append(str(content))
-    return StreamedRead(content="".join(chunks), chunks_seen=seen)
+extract_streamed_content = read_stream
 
 
 def live_smoke_transport(

@@ -28,6 +28,11 @@ from litellm_maintainer.generate import HEADER, render_config, write_config
 from litellm_maintainer.plan import plan
 from litellm_maintainer.policy import load_policy, parse_policy
 
+# `HY3_PREVIEW_ALIAS` is a newly-admitted OpenCode Go Discovered
+# Offering, absent from the frozen config, unrelated to ticket 05 or the
+# ChatGPT-seat change — see its docstring in test_translate.py.
+from test_translate import HY3_PREVIEW_ALIAS
+
 FIXTURES = Path(__file__).parent / "fixtures"
 FEED_PATH = FIXTURES / "feed-audited.json"
 EXPECTED_CONFIG_PATH = FIXTURES / "expected-config.yaml"
@@ -292,6 +297,13 @@ def test_generated_opencode_go_entries_match_the_frozen_config_with_one_differen
     the `/messages` base URL to the generic `openai/` prefix and the
     plain OpenCode Go base URL. Every other field — every Alias, every
     other `litellm_params` — matches exactly.
+
+    One further Alias, `HY3_PREVIEW_ALIAS`, is not in the frozen config
+    at all: `opencode-go:hy3-preview` scores 58.8, above the quality
+    threshold, and the operator's Policy sets `opencode-go: mode: all`,
+    so it is freshly admitted. This is unrelated to ticket 05's rule and
+    is named on its own rather than folded into the "one difference"
+    the frozen config already accounts for.
     """
     generated_opencode_go = {
         name: params
@@ -299,13 +311,22 @@ def test_generated_opencode_go_entries_match_the_frozen_config_with_one_differen
         if name.startswith("claude-opencode-go-")
     }
 
+    assert HY3_PREVIEW_ALIAS in generated_opencode_go
+    new_opencode_go_aliases = {HY3_PREVIEW_ALIAS}
+
     # All 22 named Offerings minus the 2 Withheld (mimo-v2-omni,
     # mimo-v2-pro) leaves 20 admitted OpenCode Go Aliases, matching the
-    # 20 active (non-commented) OpenCode Go blocks in the frozen config.
-    assert len(generated_opencode_go) == 20
-    assert set(generated_opencode_go) == set(frozen_opencode_go_entries)
+    # 20 active (non-commented) OpenCode Go blocks in the frozen config,
+    # plus the one newly-admitted `HY3_PREVIEW_ALIAS` above.
+    assert len(generated_opencode_go) == 20 + len(new_opencode_go_aliases)
+    assert set(generated_opencode_go) - new_opencode_go_aliases == set(frozen_opencode_go_entries)
 
     for model_name, generated_params in generated_opencode_go.items():
+        if model_name in new_opencode_go_aliases:
+            assert generated_params["model"] == "openai/hy3-preview"
+            assert generated_params["api_base"] == OPENCODE_GO_BASE_URL
+            continue
+
         frozen_params = frozen_opencode_go_entries[model_name]
 
         if model_name in ANTHROPIC_PREFIXED_ALIASES:

@@ -81,6 +81,39 @@ CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA = {
     "claude-cline-free-laguna-xs-2.1",
 }
 
+# The 12 ChatGPT worker-seat Aliases. The operator added these to
+# `policy.yaml` on 2026-07-26, as ordinary Declared Offerings: two local
+# litellm instances (`127.0.0.1:4011` and `:4012`), each fronting its own
+# ChatGPT OAuth session, six models named per seat. They are NOT
+# Passthrough Auth — this proxy holds the worker key itself
+# (`os.environ/LITELLM_CHATGPT_SEAT{1,2}_WORKER_KEY`), so the Prober
+# probes them and the smoke check calls them like any other Declared
+# Offering.
+SEAT_MODELS = (
+    "gpt-5.6-sol",
+    "gpt-5.6-terra",
+    "gpt-5.6-luna",
+    "gpt-5.5",
+    "gpt-5.4",
+    "gpt-5.4-mini",
+)
+SEAT_ALIASES = {
+    f"claude-chatgpt{seat}-{model}" for seat in (1, 2) for model in SEAT_MODELS
+}
+
+# A second, unrelated fact, discovered while measuring the seat change
+# rather than caused by it: the operator's Policy sets
+# `opencode-go: mode: all`. Against `feed-audited.json`,
+# `opencode-go:hy3-preview` is `available`, `listed`, and scores 58.8 —
+# above the quality threshold of 18 — so `mode: all` admits it, even
+# though `expected-config.yaml` never wrote it. The same Offering is
+# `retired` and `hidden` in `feed-current.json` (see
+# `FIVE_RETIRED_HIDDEN_OPENCODE_GO_IDS` in `test_acceptance.py`). Named
+# here on its own so no test folds it silently into "anything else is
+# fine".
+HY3_PREVIEW_ID = "opencode-go:hy3-preview"
+HY3_PREVIEW_ALIAS = "claude-opencode-go-hy3-preview"
+
 
 @pytest.fixture(scope="module")
 def feed_audited():
@@ -505,9 +538,14 @@ def test_declared_offerings_pass_through_verbatim(operator_policy, feed_audited)
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     entries = {e["model_name"]: e for e in result.config["model_list"]}
 
-    assert len(operator_policy.declared) == 10
+    # 10 direct-Claude/ChatGPT-subscription entries plus the 12 ChatGPT
+    # worker seats added 2026-07-26 (SEAT_ALIASES).
+    assert len(operator_policy.declared) == 22
     for declared in operator_policy.declared:
         entry = entries[declared.alias]
+        # The whole `litellm_params` mapping, not only `model`: a
+        # Declared Offering must be immune to every layer, and a
+        # shallow check would miss a rewritten `api_base` or `api_key`.
         assert entry["litellm_params"] == declared.litellm_params
         if declared.model_info is not None:
             assert entry["model_info"] == declared.model_info
@@ -515,10 +553,39 @@ def test_declared_offerings_pass_through_verbatim(operator_policy, feed_audited)
             assert "model_info" not in entry
 
 
+def test_the_twelve_chatgpt_worker_seats_pass_through_with_the_worker_key_unrewritten(
+    operator_policy, feed_audited
+):
+    """The 12 seat Aliases (SEAT_ALIASES) are Declared Offerings, not
+    Passthrough Auth: this proxy holds the worker key itself
+    (`policy.yaml`'s comment above the seat entries). Every field must
+    reach the Generated Config unrewritten: the `openai/` prefix (not
+    `chatgpt/`, which would silently misroute to the real ChatGPT
+    backend — see `docs/gotchas.md`), the worker's own `api_base`, and
+    the unresolved `os.environ/...` key reference.
+    """
+    result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
+    entries = {e["model_name"]: e for e in result.config["model_list"]}
+
+    assert len(SEAT_ALIASES) == 12
+    assert SEAT_ALIASES <= set(entries)
+
+    for seat, port in (("chatgpt1", "4011"), ("chatgpt2", "4012")):
+        worker_key_env = f"os.environ/LITELLM_CHATGPT_SEAT{seat[-1]}_WORKER_KEY"
+        for model in SEAT_MODELS:
+            alias = f"claude-{seat}-{model}"
+            entry = entries[alias]
+            params = entry["litellm_params"]
+            assert params["model"] == f"openai/claude-{model}"
+            assert params["api_base"] == f"http://127.0.0.1:{port}/v1"
+            assert params["api_key"] == worker_key_env
+            assert "model_info" not in entry
+
+
 # --- The whole-config test ---------------------------------------------
 
 
-def test_the_operator_policy_produces_all_78_aliases_with_three_documented_differences(
+def test_the_operator_policy_reproduces_78_aliases_with_three_differences_and_thirteen_additions(
     feed_audited, operator_policy, frozen_config
 ):
     """`plan`, given the audited snapshot and the operator's Policy,
@@ -542,6 +609,12 @@ def test_the_operator_policy_produces_all_78_aliases_with_three_documented_diffe
     test). This is a property of the pinned fixture's data, not of the
     translation rule — the rule is proven correct against
     `feed-current.json` above.
+
+    On top of the 78, exactly 13 new Aliases now appear: the 12 ChatGPT
+    worker-seat Declared Offerings (`SEAT_ALIASES`, added 2026-07-26) and
+    one newly-admitted Discovered Offering, `HY3_PREVIEW_ALIAS` — a fact
+    unrelated to the seat change, documented where that constant is
+    defined above.
     """
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     generated = {e["model_name"]: e["litellm_params"] for e in result.config["model_list"]}
@@ -550,10 +623,15 @@ def test_the_operator_policy_produces_all_78_aliases_with_three_documented_diffe
     for old_name, new_name in RENAMED_ALIASES.items():
         frozen[new_name] = frozen.pop(old_name)
 
-    assert len(generated) == 78
-    assert set(generated) == set(frozen)
+    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS}
+    assert len(new_aliases) == 13
+    assert len(generated) == 78 + 13
+    assert new_aliases <= set(generated)
+    assert set(generated) - new_aliases == set(frozen)
 
     for model_name, generated_params in generated.items():
+        if model_name in new_aliases:
+            continue
         if model_name in OPENCODE_GO_MOVED_ALIASES:
             continue
         if model_name in CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA:
@@ -576,10 +654,12 @@ def test_the_cline_gap_is_exactly_the_nine_affected_aliases_no_more_no_fewer(
     for old_name, new_name in RENAMED_ALIASES.items():
         frozen[new_name] = frozen.pop(old_name)
 
+    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS}
     mismatched_model_prefix = {
         name
         for name, params in generated.items()
         if name not in OPENCODE_GO_MOVED_ALIASES
+        and name not in new_aliases
         and params.get("model") != frozen[name].get("model")
     }
     assert mismatched_model_prefix == CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA
