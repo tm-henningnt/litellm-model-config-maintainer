@@ -7,6 +7,7 @@ Keep this module thin. The work belongs in the module a command wraps —
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import sys
 from datetime import datetime, timezone
@@ -25,6 +26,15 @@ from litellm_maintainer.prober import (
 )
 from litellm_maintainer.redact import build_redaction_map, redact
 from litellm_maintainer.reduce import reduce
+from litellm_maintainer.report import print_status
+from litellm_maintainer.smoke import (
+    build_smoke_entries,
+    format_smoke_line,
+    group_by_rule,
+    live_smoke_transport,
+    pick_healthiest,
+    run_smoke_check,
+)
 from litellm_maintainer.safety import (
     SafetyError,
     detect_envelope_downgrades,
@@ -335,6 +345,129 @@ def cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_status(args: argparse.Namespace) -> int:
+    """Print what is offered, Excluded, Withheld, Sunsetting, and awaiting approval.
+
+    Read-only: makes no network call, writes no file. Ticket 13
+    (`report.py`). Exit 0 on success. Exit 1 when the Policy is
+    invalid or the Feed could not be read, printing why.
+
+    `status` runs `plan` itself, over the Feed and Policy given and the
+    Health State already on disk, so the picture it prints is the same
+    one `generate` would act on right now. It never writes Health
+    State (see `litellm_maintainer.health`, "written only by this
+    path") and never writes the Generated Config.
+    """
+    env_path = Path(args.env) if args.env else _default_env_path()
+    mapping = build_redaction_map(env_path)
+    home = Path(args.home) if args.home else None
+
+    try:
+        policy = load_policy(Path(args.policy))
+    except PolicyError as exc:
+        print(redact(f"Policy is invalid: {exc}", mapping), file=sys.stderr)
+        return 1
+
+    try:
+        feed = load_feed(Path(args.feed))
+    except Exception as exc:  # noqa: BLE001 - a read failure reports, it never crashes
+        print(redact(f"Could not read the Feed: {exc}", mapping), file=sys.stderr)
+        return 1
+
+    from litellm_maintainer.paths import health_path
+
+    health_state = read_health(health_path(home))
+    now = datetime.now(timezone.utc)
+    result = plan(feed=feed, policy=policy, health=health_state.offerings, now=now)
+
+    print_status(
+        policy=policy,
+        health=health_state.offerings,
+        report=result.report,
+        feed=feed,
+        now=now,
+        mapping=mapping,
+        out=sys.stdout,
+    )
+    return 0
+
+
+def cmd_smoke(args: argparse.Namespace) -> int:
+    """Check one Offering per distinct translation rule, through the proxy.
+
+    Grouping and Offering choice come from `litellm_maintainer.smoke`;
+    see its module docstring. `--dry-run` prints which rule would be
+    checked with which Alias and calls nothing: it never builds a
+    transport and never calls `run_smoke_check`. Otherwise it makes one
+    real HTTP call per distinct rule to the running proxy, using
+    `LITELLM_MASTER_KEY` from the environment.
+
+    Exit 0 whether or not a rule reports FAILED or UNVERIFIED: the
+    smoke check reports loudly, it never refuses a write and never
+    changes Health State (ticket 14). Exit 1 only when the Policy is
+    invalid, printing a message that names the offending key.
+    """
+    env_path = Path(args.env) if args.env else _default_env_path()
+    mapping = build_redaction_map(env_path)
+    try:
+        policy = load_policy(Path(args.policy))
+    except PolicyError as exc:
+        print(redact(f"Policy is invalid: {exc}", mapping), file=sys.stderr)
+        return 1
+
+    feed = load_feed(Path(args.feed))
+    entries = build_smoke_entries(feed=feed, policy=policy)
+    grouped = group_by_rule(entries)
+
+    from litellm_maintainer.paths import health_path
+
+    home = Path(args.home) if args.home else None
+    health_state = read_health(health_path(home))
+
+    print(redact(f"{len(grouped)} distinct translation rule(s) to check", mapping))
+    for rule in sorted(grouped):
+        chosen = pick_healthiest(grouped[rule], health=health_state.offerings)
+        if chosen is None:
+            print(redact(f"  {rule}: UNVERIFIED (no healthy Offering)", mapping))
+        else:
+            print(redact(f"  {rule}: would call {chosen.alias}", mapping))
+
+    if args.dry_run:
+        return 0
+
+    # Live path. The orchestrator decides whether this ever runs; it
+    # makes one real HTTP call to the running proxy per distinct rule,
+    # never a call to a provider directly. `LITELLM_MASTER_KEY` is read
+    # from the environment here, never hardcoded, and never printed:
+    # every line below goes through `redact` first.
+    master_key = os.environ.get("LITELLM_MASTER_KEY")
+    base_url = f"{args.proxy_base.rstrip('/')}/v1/chat/completions"
+    transport = functools.partial(
+        live_smoke_transport, base_url=base_url, credential=master_key
+    )
+
+    result = run_smoke_check(
+        entries,
+        health=health_state.offerings,
+        transport=transport,
+        now=lambda: datetime.now(timezone.utc),
+    )
+
+    print("Results:")
+    for check in result.checks:
+        print(redact(format_smoke_line(check), mapping))
+
+    if result.failed:
+        print(
+            redact(
+                f"WARNING: {len(result.failed)} translation rule(s) FAILED the smoke check.",
+                mapping,
+            ),
+            file=sys.stderr,
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="litellm_maintainer")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -402,6 +535,43 @@ def build_parser() -> argparse.ArgumentParser:
         "--env", default=None, help="Path to a .env-style file to redact from output"
     )
     rollback_parser.set_defaults(func=cmd_rollback)
+
+    status_parser = subparsers.add_parser(
+        "status", help="Print what is offered, Excluded, Withheld, Sunsetting, and awaiting approval"
+    )
+    status_parser.add_argument("--feed", required=True, help="Path to the Feed document")
+    status_parser.add_argument("--policy", required=True, help="Path to the Policy file")
+    status_parser.add_argument(
+        "--home", default=None, help="Instance directory (default: $LITELLM_MAINTAINER_HOME)"
+    )
+    status_parser.add_argument(
+        "--env", default=None, help="Path to a .env-style file to redact from output"
+    )
+    status_parser.set_defaults(func=cmd_status)
+
+    smoke_parser = subparsers.add_parser(
+        "smoke",
+        help="Check one Offering per distinct translation rule, through the running proxy",
+    )
+    smoke_parser.add_argument("--feed", required=True, help="Path to the Feed document")
+    smoke_parser.add_argument("--policy", required=True, help="Path to the Policy file")
+    smoke_parser.add_argument(
+        "--home", default=None, help="Instance directory (default: $LITELLM_MAINTAINER_HOME)"
+    )
+    smoke_parser.add_argument(
+        "--proxy-base",
+        default="http://localhost:4000",
+        help="The running proxy's base URL (default: %(default)s)",
+    )
+    smoke_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print which rule would be checked with which Alias, and call nothing",
+    )
+    smoke_parser.add_argument(
+        "--env", default=None, help="Path to a .env-style file to redact from output"
+    )
+    smoke_parser.set_defaults(func=cmd_smoke)
 
     return parser
 

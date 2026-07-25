@@ -114,12 +114,22 @@ class PlanReport:
     path (correction 9), and 4 of 78 is under the default
     `maximum_removal_share`, so the removal-share safety check does not
     catch the loss on its own.
+
+    `withheld` lists a Discovered Offering id Policy's `withheld` map
+    names, reached in the Feed this run. Ticket 08's integration review
+    found this gap: `PlanReport` carried no field for it, so a Withheld
+    Offering was reported nowhere and the operator could not tell it
+    apart from a Candidate or an Exclusion. Ticket 13 (`report.py`)
+    reads this field, alongside `policy.withheld[offering_id]` for the
+    reason text, to print the "Withheld" section of `status`. This is
+    the one field ticket 13's brief authorised adding to `PlanReport`.
     """
 
     admitted: tuple[str, ...] = ()
     candidates: tuple[str, ...] = ()
     sunsetting: tuple[str, ...] = ()
     excluded: tuple[str, ...] = ()
+    withheld: tuple[str, ...] = ()
     aliases: dict[str, str] = field(default_factory=dict)
     pricing_contradictions: tuple[PricingContradiction, ...] = ()
     duplicate_provider_model_ids: tuple[DuplicateProviderModelId, ...] = ()
@@ -289,6 +299,7 @@ def plan(
     candidates: list[str] = []
     sunsetting: list[str] = []
     excluded: list[str] = []
+    withheld: list[str] = []
     pricing_contradictions: list[PricingContradiction] = []
     restorable_by_probe: list[str] = []
 
@@ -402,6 +413,7 @@ def plan(
             if allowed_pricing is not None and offering.pricing_kind not in allowed_pricing:
                 continue
             if offering.id in policy.withheld:
+                withheld.append(offering.id)
                 continue
             if offering.id in superseded_ids:
                 # A Declared Offering names this one as the Discovered
@@ -494,6 +506,7 @@ def plan(
         candidates=tuple(sorted(set(candidates))),
         sunsetting=tuple(sunsetting),
         excluded=tuple(excluded),
+        withheld=tuple(withheld),
         aliases=dict(aliases_by_id),
         pricing_contradictions=tuple(pricing_contradictions),
         duplicate_provider_model_ids=duplicate_provider_model_ids,
