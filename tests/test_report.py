@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
-from litellm_maintainer.feed import Feed
-from litellm_maintainer.plan import PlanReport
-from litellm_maintainer.policy import Policy, Quality, Naming, Safety, Schedule
+import pytest
+
+from litellm_maintainer.feed import Feed, load_feed
+from litellm_maintainer.plan import PlanReport, plan
+from litellm_maintainer.policy import Policy, Quality, Naming, Safety, Schedule, load_policy
 from litellm_maintainer.redact import build_redaction_map, redact
 from litellm_maintainer.reduce import OfferingHealth
 from litellm_maintainer.report import (
@@ -28,6 +31,10 @@ from litellm_maintainer.report import (
 )
 
 NOW = datetime(2026, 7, 25, 12, 0, 0, tzinfo=timezone.utc)
+
+FIXTURES = Path(__file__).parent / "fixtures"
+FEED_CURRENT_PATH = FIXTURES / "feed-current.json"
+OPERATOR_POLICY_PATH = Path("/Users/hentol/.config/litellm-maintainer/policy.yaml")
 
 
 def _empty_policy(**overrides) -> Policy:
@@ -382,6 +389,31 @@ def test_a_credential_value_in_a_status_line_is_redacted(tmp_path, capsys):
     assert "<REDACTED:MY_KEY>" in captured.out
 
 
+def _section(lines: tuple[str, ...], start_marker: str, end_marker: str) -> str:
+    """Return the lines between the line starting `start_marker` and the
+    line starting `end_marker`, exclusive of both.
+
+    Line-index based, unlike a naive `"\n".join(lines).split(marker)`:
+    "Stale Withheld:" itself contains "Withheld:" as a substring, which
+    makes a plain string split misattribute the boundary. Matching
+    whole lines by their start avoids that trap.
+    """
+    start = next(i for i, line in enumerate(lines) if line.startswith(start_marker))
+    end = next(i for i, line in enumerate(lines) if i > start and line.startswith(end_marker))
+    return "\n".join(lines[start + 1 : end])
+
+
+def _empty_feed(offerings=(), providers=None) -> Feed:
+    return Feed(
+        schema_version="1",
+        offerings=tuple(offerings),
+        providers=providers or {},
+        profiles=(),
+        notices=(),
+        raw={},
+    )
+
+
 def test_a_base_url_from_a_declared_offering_is_redacted_when_it_matches_the_redaction_map():
     # redact() maps whole credential VALUES read from an env file, and
     # applies a regex net for a bare `sk-...` token or a `Bearer ...`
@@ -398,3 +430,193 @@ def test_a_base_url_from_a_declared_offering_is_redacted_when_it_matches_the_red
 
     assert "private-gateway.example.internal" not in result
     assert "<REDACTED:BASE_URL>" in result
+
+
+# --- Correction 10: Offered omits Declared Offerings; Withheld omits an ----
+# --- entry an earlier gate would also drop --------------------------------
+#
+# The first group below uses the operator's own real Policy and the real
+# `feed-current.json` fixture (both already used the same way by
+# `tests/test_quality_and_sunsetting.py`), so a regression here is a
+# regression against the operator's actual numbers, not a made-up shape.
+
+
+@pytest.fixture(scope="module")
+def feed_current() -> Feed:
+    return load_feed(FEED_CURRENT_PATH)
+
+
+@pytest.fixture(scope="module")
+def operator_policy() -> Policy:
+    return load_policy(OPERATOR_POLICY_PATH)
+
+
+def test_offered_counts_and_names_declared_offerings_alongside_discovered(
+    feed_current, operator_policy
+):
+    """`Offered` must equal the entry count `generate` writes, computed
+    from the same `plan` result so the two numbers cannot drift apart.
+
+    A Declared Offering IS offered (CONTEXT.md, "Declared Offering"): it
+    reaches the Generated Config verbatim. Before correction 10, `status`
+    counted Discovered Offerings only, so `Offered` undercounted by
+    exactly the operator's 10 Declared Offerings (64 instead of 74).
+    """
+    result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
+    entry_count = len(result.config["model_list"])
+
+    assert len(result.report.admitted) == entry_count
+    assert entry_count == 74  # the operator's pinned number (correction 10)
+
+    lines = status_lines(policy=operator_policy, health={}, report=result.report, now=NOW)
+    assert lines[0] == f"Offered: {entry_count}"
+
+
+def test_offered_marks_a_declared_offering_as_declared_in_the_listing():
+    """A Declared Offering behaves differently from a Discovered one — it
+    is never a Candidate, never renamed, never repriced, and no Feed
+    change can affect it (CONTEXT.md, "Declared Offering"). The listing
+    marks it "(Declared)" so a reader can tell the two apart at a glance,
+    rather than reading a bare Alias with no clue why it never moves.
+    """
+    policy = _empty_policy()
+    report = PlanReport(admitted=("claude-sonnet-5",), aliases={})
+
+    lines = status_lines(policy=policy, health={}, report=report, now=NOW)
+
+    assert "  claude-sonnet-5 -> (Declared)" in lines
+
+
+def test_withheld_names_every_feed_published_entry_even_one_an_earlier_gate_would_also_drop(
+    feed_current, operator_policy
+):
+    """The Policy holds 18 Withheld entries; 15 name Offerings the Feed
+    still publishes. Before correction 10, `status` named only 13,
+    because a Withheld Offering was recorded only when the Withheld
+    check was the gate that stopped it — an earlier gate (here, the
+    named-list / pricing / baseline filter) dropped
+    `opencode-go:mimo-v2-omni` and `opencode-go:mimo-v2-pro` first, so
+    neither ever reached the Withheld check.
+    """
+    result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
+
+    assert "opencode-go:mimo-v2-omni" in result.report.withheld
+    assert "opencode-go:mimo-v2-pro" in result.report.withheld
+    assert len(result.report.withheld) == 15
+
+    withheld_section = _section(
+        status_lines(policy=operator_policy, health={}, report=result.report, now=NOW),
+        "Withheld:",
+        "Stale Withheld",
+    )
+    assert "opencode-go:mimo-v2-omni" in withheld_section
+    assert "opencode-go:mimo-v2-pro" in withheld_section
+
+
+def test_a_withheld_entry_naming_an_offering_absent_from_the_feed_is_reported_separately(
+    feed_current, operator_policy
+):
+    """Three Withheld Policy lines name Offerings `feed-current.json`
+    does not publish at all: `openrouter:qwen/qwen3-coder:free`,
+    `gdm:gemma4-31b-it` and `gdm:gpt-oss-120b`. These are stale Policy
+    lines worth pruning (correction 10); the report names them in their
+    own group rather than silently dropping them, and never in the
+    ordinary Withheld count.
+    """
+    result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
+
+    stale_ids = {entry.offering_id for entry in result.report.withheld_stale}
+    assert stale_ids == {
+        "openrouter:qwen/qwen3-coder:free",
+        "gdm:gemma4-31b-it",
+        "gdm:gpt-oss-120b",
+    }
+    assert stale_ids.isdisjoint(result.report.withheld)
+
+    all_lines = status_lines(policy=operator_policy, health={}, report=result.report, now=NOW)
+    withheld_section = _section(all_lines, "Withheld:", "Stale Withheld")
+    stale_section = _section(all_lines, "Stale Withheld", "Sunsetting:")
+    assert "openrouter:qwen/qwen3-coder:free" not in withheld_section
+    assert "openrouter:qwen/qwen3-coder:free" in stale_section
+    assert "gdm:gemma4-31b-it" in stale_section
+
+
+def test_a_stale_withheld_entry_names_an_unknown_provider_differently_from_a_known_one(
+    feed_current, operator_policy
+):
+    """`gdm` is not a Feed provider at all; `openrouter` is a Feed
+    provider that simply no longer publishes this one Offering. Both
+    are stale, worth pruning, but they are two different shades of
+    stale, and the report keeps that distinction rather than flattening
+    it: an unknown provider likely means the whole line is obsolete, a
+    known provider missing one model may just need the id refreshed.
+    """
+    assert "gdm" not in feed_current.providers
+    assert "openrouter" in feed_current.providers
+
+    result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
+    by_id = {entry.offering_id: entry for entry in result.report.withheld_stale}
+
+    assert by_id["gdm:gemma4-31b-it"].unknown_provider is True
+    assert by_id["gdm:gpt-oss-120b"].unknown_provider is True
+    assert by_id["openrouter:qwen/qwen3-coder:free"].unknown_provider is False
+
+
+def test_withheld_and_stale_withheld_together_account_for_every_policy_line(
+    feed_current, operator_policy
+):
+    """`Withheld` plus `Stale Withheld` must always add up to every id
+    Policy's `withheld` map names — the operator's full "what have I
+    withheld" answer, with no entry silently lost between the two
+    groups (correction 10: "Withheld is an operator DECISION").
+    """
+    result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
+
+    accounted = set(result.report.withheld) | {
+        entry.offering_id for entry in result.report.withheld_stale
+    }
+    assert accounted == set(operator_policy.withheld)
+    assert len(operator_policy.withheld) == 18
+
+
+def test_withheld_report_is_computed_independent_of_the_selection_pipeline():
+    """A synthetic, minimal reproduction of the filter-order fault,
+    independent of the real fixtures above. An Offering that fails the
+    baseline capability filter (no `tool_use`) AND is named in
+    `policy.withheld` must still be reported as Withheld: the baseline
+    filter is an earlier gate than the Withheld check in the Selection
+    loop, so a version that records Withheld only at that check's own
+    `continue` misses it entirely.
+    """
+    from litellm_maintainer.feed import Offering, Provider
+    from litellm_maintainer.policy import ProviderRule
+
+    offering = Offering(
+        id="acme:no-tool-use",
+        provider_id="acme",
+        provider_model_id="no-tool-use",
+        capabilities=(),  # no tool_use: fails `_passes_baseline`, an earlier gate
+        endpoint={"model": "acme/no-tool-use"},
+        pricing={"kind": "free"},
+        availability={"status": "available"},
+        quality={"coding_score": 25},
+        policy={"visibility": "listed"},
+        raw={},
+    )
+    feed = _empty_feed(
+        offerings=(offering,),
+        providers={
+            "acme": Provider(
+                id="acme", name="Acme", default_base_url=None, authentication={}, raw={}
+            )
+        },
+    )
+    policy = _empty_policy(
+        providers={"acme": ProviderRule(mode="all")},
+        withheld={"acme:no-tool-use": "kept for the test"},
+    )
+
+    result = plan(feed=feed, policy=policy, health={}, now=NOW)
+
+    assert result.report.withheld == ("acme:no-tool-use",)
+    assert result.report.admitted == ()

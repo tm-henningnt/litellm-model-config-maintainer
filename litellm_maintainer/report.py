@@ -181,15 +181,23 @@ def status_lines(
 ) -> tuple[str, ...]:
     """Build the plain-text lines of the `status` view. Pure.
 
-    Prints, in order: what is offered, what is Excluded (with the
-    reason and the expected return), what is Withheld (with the
-    reason), what is Sunsetting, what awaits approval as a Candidate,
-    and the Feed's own profile picks when `feed` is given.
+    Prints, in order: what is offered (a Discovered Offering or a
+    Declared Offering, marked "(Declared)" alike), what is Excluded
+    (with the reason and the expected return), what is Withheld (with
+    the reason), the Withheld Policy lines the Feed no longer publishes
+    ("Stale Withheld" — worth pruning), what is Sunsetting, what awaits
+    approval as a Candidate, and the Feed's own profile picks when
+    `feed` is given.
 
     Withheld, Excluded, Candidate and Sunsetting are four different
     states (CONTEXT.md). Each Offering id appears in at most one of
     these sections: `plan` already keeps them apart in `PlanReport`,
-    this function only prints what it is given.
+    this function only prints what it is given. "Withheld" and "Stale
+    Withheld" together name every id in `policy.withheld`
+    (spec-corrections.md, correction 10): `PlanReport.withheld` and
+    `PlanReport.withheld_stale` are computed straight from Policy
+    against the Feed, not from the Selection pipeline, so this line
+    count can never drift from `len(policy.withheld)`.
     """
     lines: list[str] = []
 
@@ -207,6 +215,16 @@ def status_lines(
     for offering_id in sorted(report.withheld):
         reason = policy.withheld.get(offering_id, "(no reason recorded)")
         lines.append(f"  {offering_id}: {reason}")
+
+    lines.append(f"Stale Withheld (Feed does not publish this Offering): {len(report.withheld_stale)}")
+    for entry in sorted(report.withheld_stale, key=lambda e: e.offering_id):
+        reason = policy.withheld.get(entry.offering_id, "(no reason recorded)")
+        shade = (
+            "provider unknown to the Feed"
+            if entry.unknown_provider
+            else "provider known, Offering not published"
+        )
+        lines.append(f"  {entry.offering_id}: {reason} ({shade})")
 
     lines.append(f"Sunsetting: {len(report.sunsetting)}")
     for offering_id in sorted(report.sunsetting):

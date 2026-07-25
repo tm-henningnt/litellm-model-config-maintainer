@@ -121,8 +121,15 @@ class PlanReport:
     Offering was reported nowhere and the operator could not tell it
     apart from a Candidate or an Exclusion. Ticket 13 (`report.py`)
     reads this field, alongside `policy.withheld[offering_id]` for the
-    reason text, to print the "Withheld" section of `status`. This is
-    the one field ticket 13's brief authorised adding to `PlanReport`.
+    reason text, to print the "Withheld" section of `status`.
+
+    Correction 10 (spec-corrections.md) found that `withheld` must not
+    come from the Selection pipeline: Withheld is an operator decision,
+    read straight from Policy against the Feed, so it names every
+    Withheld Offering id the Feed still publishes — whatever else would
+    also have excluded it. `withheld_stale` names a Withheld Policy line
+    for an Offering the Feed does not publish at all, so the operator
+    can prune it. See `_compute_withheld`.
     """
 
     admitted: tuple[str, ...] = ()
@@ -130,11 +137,60 @@ class PlanReport:
     sunsetting: tuple[str, ...] = ()
     excluded: tuple[str, ...] = ()
     withheld: tuple[str, ...] = ()
+    withheld_stale: tuple["WithheldStaleEntry", ...] = ()
     aliases: dict[str, str] = field(default_factory=dict)
     pricing_contradictions: tuple[PricingContradiction, ...] = ()
     duplicate_provider_model_ids: tuple[DuplicateProviderModelId, ...] = ()
     feed_notices: tuple[str, ...] = ()
     restorable_by_probe: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WithheldStaleEntry:
+    """A Withheld Policy line naming an Offering the Feed does not publish.
+
+    Worth pruning from Policy either way. `unknown_provider` tells the
+    operator which shade of stale this is: `True` when the id's
+    provider is not one the Feed lists at all (Policy names a provider
+    the Feed never covered); `False` when the provider is a Feed
+    provider, but this Offering id is not one of its current
+    Offerings (the Feed retired or renamed it).
+    """
+
+    offering_id: str
+    unknown_provider: bool
+
+
+def _compute_withheld(
+    policy: Policy, feed: Feed
+) -> tuple[tuple[str, ...], tuple[WithheldStaleEntry, ...]]:
+    """Read the Withheld report straight from Policy against the Feed.
+
+    Withheld is an operator decision (CONTEXT.md, "Withheld"), not a
+    consequence of Selection. Correction 10 found that recording a
+    Withheld Offering only when the Withheld check is the gate that
+    stops it under-reports: an earlier gate (visibility, the baseline
+    capability filter, the named list, or the pricing filter) can drop
+    the same Offering first, so it never reaches the Withheld check at
+    all and the operator never sees it. This function does not walk
+    the Selection loop; it checks each `policy.withheld` id against the
+    Feed directly, so no other gate can pre-empt it.
+    """
+    present: list[str] = []
+    stale: list[WithheldStaleEntry] = []
+    for offering_id in policy.withheld:
+        if feed.offering(offering_id) is not None:
+            present.append(offering_id)
+        else:
+            provider_id, _, _ = offering_id.partition(":")
+            stale.append(
+                WithheldStaleEntry(
+                    offering_id=offering_id,
+                    unknown_provider=provider_id not in feed.providers,
+                )
+            )
+    stale.sort(key=lambda entry: entry.offering_id)
+    return tuple(sorted(present)), tuple(stale)
 
 
 @dataclass(frozen=True)
@@ -299,7 +355,6 @@ def plan(
     candidates: list[str] = []
     sunsetting: list[str] = []
     excluded: list[str] = []
-    withheld: list[str] = []
     pricing_contradictions: list[PricingContradiction] = []
     restorable_by_probe: list[str] = []
 
@@ -356,6 +411,12 @@ def plan(
         if declared.model_info is not None:
             entry["model_info"] = dict(declared.model_info)
         entries.append(entry)
+        # A Declared Offering IS offered: it reaches the Generated
+        # Config verbatim (correction 10). `report.py` prints
+        # "(Declared)" for an admitted id absent from `aliases` — see
+        # `PlanReport.aliases` — so the id recorded here is the Alias
+        # itself, the only id a Declared Offering has.
+        admitted.append(declared.alias)
 
     for provider_id, rule in sorted(policy.providers.items()):
         if provider_id not in _translatable_providers():
@@ -413,7 +474,10 @@ def plan(
             if allowed_pricing is not None and offering.pricing_kind not in allowed_pricing:
                 continue
             if offering.id in policy.withheld:
-                withheld.append(offering.id)
+                # Reported separately by `_compute_withheld`, read
+                # straight from Policy against the Feed (correction 10)
+                # so no earlier gate can pre-empt it. This `continue`
+                # still keeps a Withheld Offering out of admission.
                 continue
             if offering.id in superseded_ids:
                 # A Declared Offering names this one as the Discovered
@@ -501,12 +565,15 @@ def plan(
             ]
         }
 
+    withheld, withheld_stale = _compute_withheld(policy, feed)
+
     report = PlanReport(
         admitted=tuple(admitted),
         candidates=tuple(sorted(set(candidates))),
         sunsetting=tuple(sunsetting),
         excluded=tuple(excluded),
-        withheld=tuple(withheld),
+        withheld=withheld,
+        withheld_stale=withheld_stale,
         aliases=dict(aliases_by_id),
         pricing_contradictions=tuple(pricing_contradictions),
         duplicate_provider_model_ids=duplicate_provider_model_ids,

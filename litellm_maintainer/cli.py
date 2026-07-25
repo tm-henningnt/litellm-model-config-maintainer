@@ -13,9 +13,18 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from litellm_maintainer.deploy import deploy_provider_modules
 from litellm_maintainer.feed import load_feed
 from litellm_maintainer.generate import read_previous_config, write_config
 from litellm_maintainer.health import read_health, write_health
+from litellm_maintainer.notify import (
+    default_notifier,
+    detect_events,
+    notify_all,
+    previous_run_state_path,
+    read_previous_run_state,
+    write_previous_run_state,
+)
 from litellm_maintainer.plan import plan
 from litellm_maintainer.policy import PolicyError, describe_policy, load_policy
 from litellm_maintainer.prober import (
@@ -26,7 +35,17 @@ from litellm_maintainer.prober import (
 )
 from litellm_maintainer.redact import build_redaction_map, redact
 from litellm_maintainer.reduce import reduce
-from litellm_maintainer.report import print_status
+from litellm_maintainer.report import append_run_log, print_status
+from litellm_maintainer.schedule import (
+    DEFAULT_TICK_SECONDS,
+    build_plist_spec,
+    due,
+    health_state_age,
+    install as install_plist,
+    launchctl_load_command,
+    launchctl_unload_command,
+    uninstall as uninstall_plist,
+)
 from litellm_maintainer.smoke import (
     build_smoke_entries,
     format_smoke_line,
@@ -468,6 +487,341 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     return 0
 
 
+# --- run: the scheduled tick ------------------------------------------------
+#
+# Ticket 16. See `litellm_maintainer.schedule` for the pure `due` gate and
+# `.scratch/maintainer-v1/spec-corrections.md`, correction 9: this command
+# chains probe, reduce, then plan, in that order, and never plans alone.
+# `generate` (above) is a convenience command only; a scheduled run must
+# use this one.
+
+
+def _read_last_run_at(run_log_path: Path) -> "datetime | None":
+    """Read the timestamp of the last line this command wrote to the run log.
+
+    Both a real run line (`report.run_log_line`) and a skipped-tick line
+    (`_append_tick_skip_line`, below) start with an ISO timestamp
+    followed by a space, so one reader covers both. A missing file, an
+    empty file, or a line that does not start with a timestamp all read
+    as `None` — "no previous run" — never an error: this is a
+    convenience read of a log file, not Health State or Policy.
+    """
+    try:
+        lines = run_log_path.read_text().splitlines()
+    except FileNotFoundError:
+        return None
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        timestamp_text = line.split(" ", 1)[0]
+        try:
+            return datetime.fromisoformat(timestamp_text)
+        except ValueError:
+            return None
+    return None
+
+
+def _append_tick_skip_line(
+    run_log_path: Path, *, now: datetime, reason: str, mapping: dict[str, str]
+) -> None:
+    """Append one run-log line stating why a tick did not run.
+
+    The only run-log line this command writes for a tick `due` refused.
+    A real run instead calls `report.append_run_log`, which carries the
+    full `PlanReport`; a skipped tick has none to carry, so this writes
+    a shorter line in the same file, redacted the same way.
+    """
+    line = redact(f"{now.isoformat()} skip: {reason}", mapping)
+    run_log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(run_log_path, "a") as f:
+        f.write(line + "\n")
+
+
+def _live_proxy_check(base_url: str, *, timeout: float = 5.0) -> bool:
+    """Whether the proxy answers `/health/liveliness`. The orchestrator
+    decides when this ever runs: `cmd_run` calls it only when a test has
+    not supplied its own `proxy_checker`, and never at all on
+    `--dry-run`."""
+    import httpx
+
+    try:
+        response = httpx.get(f"{base_url.rstrip('/')}/health/liveliness", timeout=timeout)
+    except httpx.HTTPError:
+        return False
+    return response.status_code < 500
+
+
+def cmd_run(
+    args: argparse.Namespace,
+    *,
+    proxy_checker=None,
+    probe_transport=None,
+    notifier=None,
+    clock=None,
+) -> int:
+    """Run one scheduled tick: the due gate, then the real pipeline.
+
+    `due` (`litellm_maintainer.schedule`) decides whether this tick
+    runs. When it does not, this command appends one run-log line
+    naming why and exits 0: a quiet tick is not a failure.
+
+    When it does run, the pipeline chains, in order: probe what is
+    stale, reduce the outcomes into Health State and write it, plan
+    with that real Health State (never an empty one — correction 9),
+    the safety rail, snapshot and write, deploy the provider modules
+    (content-compare only), append the run log, and notify only when
+    `notify.detect_events` finds news.
+
+    `--dry-run` reports the schedule's own inputs (last run time,
+    Health State's age) and returns 0. It calls `proxy_checker`,
+    `probe_transport` and every network or write step below not at
+    all: dry-run reads Policy, the Feed and Health State from disk and
+    prints what it read, nothing else.
+
+    `proxy_checker`, `probe_transport`, `notifier` and `clock` are
+    dependency-injection seams for tests, matching the shape
+    `litellm_maintainer.prober` already uses (a transport and a
+    clock). Each defaults to the real thing — an HTTP check, the real
+    provider transport, `notify.default_notifier`, and the real clock
+    — used only when the operator runs `run` for real, never in a
+    test.
+    """
+    from litellm_maintainer.paths import ensure_instance_dirs, health_path, run_log_path, snapshots_dir
+
+    env_path = Path(args.env) if args.env else _default_env_path()
+    mapping = build_redaction_map(env_path)
+    home = Path(args.home) if args.home else None
+
+    now_fn = clock or (lambda: datetime.now(timezone.utc))
+    now = now_fn()
+
+    try:
+        policy = load_policy(Path(args.policy))
+    except PolicyError as exc:
+        print(redact(f"Policy is invalid: {exc}", mapping), file=sys.stderr)
+        return 1
+
+    ensure_instance_dirs(home)
+    h_path = health_path(home)
+    prior_health = read_health(h_path)
+    log_path = run_log_path(home)
+    last_run_at = _read_last_run_at(log_path)
+    age = health_state_age(prior_health.offerings, now=now)
+
+    if args.dry_run:
+        print(redact(f"Schedule: {policy.schedule}", mapping))
+        print(redact(f"Last run: {last_run_at.isoformat() if last_run_at else 'never'}", mapping))
+        print(
+            redact(
+                f"Health State age: {age if age is not None else 'never recorded'}",
+                mapping,
+            )
+        )
+        print(
+            "Dry run: would check the proxy, evaluate the due gate, then chain "
+            "probe, reduce, plan, the safety rail and deploy. No network call "
+            "made, no file written."
+        )
+        return 0
+
+    # A launchd tick fires far more often than most Policy would ever run.
+    # Check the cheapest, optimistic case (proxy up) first: when even that
+    # would not run — a disabled schedule, or an interval not yet elapsed —
+    # no real proxy state changes the answer, so skip the network call
+    # entirely. `due` only ever turns a run into a skip when the proxy is
+    # required and down, never the reverse, so this pre-check is sound.
+    optimistic = due(
+        schedule=policy.schedule, last_run_at=last_run_at, proxy_up=True, health_age=age, now=now
+    )
+    if not optimistic.run:
+        _append_tick_skip_line(log_path, now=now, reason=optimistic.reason, mapping=mapping)
+        print(redact(f"Skipped: {optimistic.reason}", mapping))
+        return 0
+
+    checker = proxy_checker or functools.partial(_live_proxy_check, args.proxy_base)
+    proxy_up = checker()
+
+    decision = due(
+        schedule=policy.schedule,
+        last_run_at=last_run_at,
+        proxy_up=proxy_up,
+        health_age=age,
+        now=now,
+    )
+    if not decision.run:
+        _append_tick_skip_line(log_path, now=now, reason=decision.reason, mapping=mapping)
+        print(redact(f"Skipped: {decision.reason}", mapping))
+        return 0
+
+    catch_up_note = " (catch-up)" if decision.catch_up else ""
+    print(redact(f"Running: {decision.reason}{catch_up_note}", mapping))
+
+    try:
+        feed = load_feed(Path(args.feed))
+    except Exception as exc:  # noqa: BLE001 - a read failure refuses, it never crashes
+        print(redact(f"Refused to run: the Feed could not be read ({exc}).", mapping), file=sys.stderr)
+        return 1
+
+    # 1. Probe what is stale.
+    worklist = build_worklist(feed=feed, policy=policy, health=prior_health, now=now)
+    transport = probe_transport or functools.partial(
+        live_transport, credential=os.environ.get("LITELLM_MASTER_KEY")
+    )
+    outcomes = probe_offerings(worklist.targets, pacing=policy.pacing, transport=transport, now=now_fn)
+
+    # 2. Reduce the outcomes into Health State, and write it.
+    next_health = reduce(
+        prior=prior_health,
+        outcomes=outcomes,
+        observations=[],
+        admitted=worklist.admitted,
+        passthrough_auth=frozenset(worklist.skipped_passthrough),
+        now=now,
+    )
+    write_health(h_path, next_health)
+
+    # 3. Plan with the REAL Health State this run just wrote. Never plan
+    # against the empty dict `generate` uses on its own (correction 9).
+    result = plan(feed=feed, policy=policy, health=next_health.offerings, now=now)
+    if result.refusal is not None:
+        print(redact(f"Refused to write: {result.refusal}", mapping), file=sys.stderr)
+        _append_tick_skip_line(
+            log_path, now=now, reason=f"refused: {result.refusal}", mapping=mapping
+        )
+        return 1
+
+    # 4. The safety rail, then write, snapshot and prune.
+    out_path = Path(args.out)
+    previous_config = read_previous_config(out_path)
+    previous_count = (
+        len(previous_config.get("model_list", [])) if previous_config is not None else None
+    )
+    new_count = len(result.config.get("model_list", []))
+    dropped_aliases = removed_aliases(previous_config, result.config)
+
+    validation_problems = validate_config_before_write(
+        result.config, credential_resolver=_credential_resolver(env_path)
+    )
+    if validation_problems:
+        print(redact("Refused to write: the config failed validation.", mapping), file=sys.stderr)
+        for problem in validation_problems:
+            print(redact(f"  {problem}", mapping), file=sys.stderr)
+        return 1
+
+    zero_refusal = refusal_for_zero_offered(new_count)
+    removal_refusal = refusal_for_removal_share(
+        previous_count=previous_count,
+        new_count=new_count,
+        maximum_removal_share=policy.safety.maximum_removal_share,
+        removed_aliases=dropped_aliases,
+    )
+    threshold_refusal_message = zero_refusal or (
+        removal_refusal.message if removal_refusal is not None else None
+    )
+    if threshold_refusal_message is not None:
+        if not args.force:
+            print(redact(threshold_refusal_message, mapping), file=sys.stderr)
+            return 1
+        print(redact(f"Forced past refusal: {threshold_refusal_message}", mapping))
+
+    envelope_downgrades = detect_envelope_downgrades(previous_config, result.config)
+    if envelope_downgrades:
+        print(
+            redact(
+                "WARNING: the following Aliases lose the envelope-unwrapping "
+                "handler this run: "
+                f"{', '.join(sorted(envelope_downgrades))}.",
+                mapping,
+            )
+        )
+
+    snapshot_config(out_path, snapshots_dir(home), keep=policy.safety.snapshot_count, now=now)
+    write_config(result.config, out_path)
+
+    # 5. Deploy the provider modules, content-compare only.
+    written_modules: list[Path] = []
+    if args.provider_modules_source:
+        target_dir = Path(args.provider_modules_target)
+        written_modules = deploy_provider_modules(Path(args.provider_modules_source), target_dir)
+
+    # 6. Append the run log, and notify only when there is news.
+    from litellm_maintainer.paths import instance_home
+
+    state_path = previous_run_state_path(instance_home(home))
+    previous_run_state = read_previous_run_state(state_path)
+    admitted = frozenset(result.report.admitted)
+    candidates = frozenset(result.report.candidates)
+    events = detect_events(
+        previous=previous_run_state,
+        admitted=admitted,
+        candidates=candidates,
+        previous_health=prior_health.offerings,
+        health=next_health.offerings,
+        proxy_ok=proxy_up,
+        now=now,
+    )
+    notify_all(events, mapping=mapping, notifier=notifier or default_notifier)
+    write_previous_run_state(state_path, admitted=admitted, candidates=candidates)
+
+    append_run_log(log_path, now=now, report=result.report, notification_count=len(events), mapping=mapping)
+
+    print(
+        redact(
+            f"Wrote {new_count} Aliases to {out_path}. "
+            f"{len(written_modules)} provider module(s) deployed. "
+            f"{len(events)} notification(s).",
+            mapping,
+        )
+    )
+    return 0
+
+
+# --- install / uninstall: the launchd tick job ------------------------------
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    """Write the launchd plist that ticks `run`. Never calls `launchctl`.
+
+    Idempotent: running this twice writes the same file (fixed by
+    label), leaving exactly one job. Prints the `launchctl` command
+    that registers the job; never runs it — the orchestrator decides
+    whether the job actually starts.
+    """
+    spec = build_plist_spec(
+        python_executable=args.python,
+        policy_path=args.policy,
+        feed_path=args.feed,
+        home=args.home,
+        tick_seconds=args.tick_seconds,
+    )
+    path = install_plist(Path(args.target_dir), spec)
+    print(f"Wrote {path}")
+    print(f"Run this to register the job: {launchctl_load_command(path)}")
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    """Remove the launchd plist. Safe when nothing is installed.
+
+    Prints the `launchctl` command that unregisters the job first,
+    since removing the file alone does not stop an already-running
+    job; never runs the command itself.
+    """
+    from litellm_maintainer.schedule import DEFAULT_LABEL, plist_path
+
+    target_dir = Path(args.target_dir)
+    path = plist_path(target_dir, DEFAULT_LABEL)
+    print(f"Run this first, to unregister the job: {launchctl_unload_command(path)}")
+
+    removed = uninstall_plist(target_dir)
+    if removed is None:
+        print("Nothing was installed.")
+    else:
+        print(f"Removed {removed}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="litellm_maintainer")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -572,6 +926,90 @@ def build_parser() -> argparse.ArgumentParser:
         "--env", default=None, help="Path to a .env-style file to redact from output"
     )
     smoke_parser.set_defaults(func=cmd_smoke)
+
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Run one scheduled tick: the due gate, then probe, reduce, plan, and deploy",
+    )
+    run_parser.add_argument("--feed", required=True, help="Path to the Feed document")
+    run_parser.add_argument("--policy", required=True, help="Path to the Policy file")
+    run_parser.add_argument(
+        "--out",
+        default=str(_default_out_path()),
+        help="Path to write the Generated Config to (default: %(default)s)",
+    )
+    run_parser.add_argument(
+        "--home", default=None, help="Instance directory (default: $LITELLM_MAINTAINER_HOME)"
+    )
+    run_parser.add_argument(
+        "--env", default=None, help="Path to a .env-style file to redact from output"
+    )
+    run_parser.add_argument(
+        "--proxy-base",
+        default="http://localhost:4000",
+        help="The running proxy's base URL, checked for liveliness (default: %(default)s)",
+    )
+    run_parser.add_argument(
+        "--provider-modules-source",
+        default=None,
+        help="Directory of provider handler modules to deploy (default: none deployed)",
+    )
+    run_parser.add_argument(
+        "--provider-modules-target",
+        default=None,
+        help="Directory to deploy provider handler modules into, content-compare only",
+    )
+    run_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Write anyway when only a safety-rail threshold refused (never a validation failure)",
+    )
+    run_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report the schedule's own inputs and call nothing: no network, no write",
+    )
+    run_parser.set_defaults(func=cmd_run)
+
+    install_parser = subparsers.add_parser(
+        "install", help="Write the launchd plist that ticks 'run'. Never calls launchctl."
+    )
+    install_parser.add_argument(
+        "--policy", required=True, help="Path the installed job passes to 'run --policy'"
+    )
+    install_parser.add_argument(
+        "--feed", required=True, help="Path the installed job passes to 'run --feed'"
+    )
+    install_parser.add_argument(
+        "--home", default=None, help="Path the installed job passes to 'run --home'"
+    )
+    install_parser.add_argument(
+        "--python",
+        default=sys.executable,
+        help="Python executable the plist invokes (default: %(default)s)",
+    )
+    install_parser.add_argument(
+        "--tick-seconds",
+        type=int,
+        default=DEFAULT_TICK_SECONDS,
+        help="How often launchd ticks 'run' (default: %(default)s)",
+    )
+    install_parser.add_argument(
+        "--target-dir",
+        default=str(Path.home() / "Library" / "LaunchAgents"),
+        help="Directory to write the plist into (default: %(default)s)",
+    )
+    install_parser.set_defaults(func=cmd_install)
+
+    uninstall_parser = subparsers.add_parser(
+        "uninstall", help="Remove the launchd plist. Safe when nothing is installed."
+    )
+    uninstall_parser.add_argument(
+        "--target-dir",
+        default=str(Path.home() / "Library" / "LaunchAgents"),
+        help="Directory the plist was written into (default: %(default)s)",
+    )
+    uninstall_parser.set_defaults(func=cmd_uninstall)
 
     return parser
 

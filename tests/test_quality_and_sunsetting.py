@@ -255,13 +255,21 @@ def test_the_four_sunsetting_offerings_the_operator_runs_lack_the_coding_flag_an
 
 def test_requiring_the_coding_capability_is_not_applied(feed_current, operator_policy):
     """An admitted Offering that lacks the `coding` flag exists. If the
-    flag ever gated admission, this would be empty."""
+    flag ever gated admission, this would be empty.
+
+    `result.report.admitted` also names each admitted Declared Offering,
+    by its Alias (correction 10: a Declared Offering is offered too).
+    The Feed does not publish Declared Offerings, so `feed.offering`
+    returns `None` for one; skip those here, since this test is about
+    Discovered Offerings' `coding` flag only.
+    """
     result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
 
     admitted_without_flag = [
         offering_id
         for offering_id in result.report.admitted
-        if "coding" not in feed_current.offering(offering_id).capabilities
+        if feed_current.offering(offering_id) is not None
+        and "coding" not in feed_current.offering(offering_id).capabilities
     ]
     assert admitted_without_flag, "expected at least one admitted Offering with no 'coding' flag"
 
