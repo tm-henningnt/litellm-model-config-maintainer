@@ -890,7 +890,7 @@ def test_generate_refuses_when_health_state_is_empty_and_would_drop_a_sunsetting
     captured = capsys.readouterr()
     message = captured.err + captured.out
     assert "Refused to write" in message
-    assert "Health State is empty" in message
+    assert "no Probe has ever measured" in message
     assert "groq:hidden-leaving" in message
     assert not out_path.exists(), "a refused run must write nothing"
 
@@ -1004,3 +1004,134 @@ def test_rollback_command_fails_when_no_snapshot_exists(tmp_path):
 
     assert exit_code == 1
     assert out_path.read_text() == "model_list: [{model_name: claude-existing, litellm_params: {model: x}}]\n"
+
+
+def test_a_probe_of_one_provider_does_not_clear_the_refusal_for_another(
+    tmp_path, capsys
+):
+    """The first live sweep taught this rule.
+
+    A sweep scoped to one provider leaves Health State non-empty while
+    every Sunsetting Offering is still unprobed. A refusal keyed on "is
+    Health State empty" would pass at that point and drop them silently.
+    So the refusal keys on "no Probe has ever measured THIS Offering".
+    """
+    home = tmp_path / "home"
+    feed_path = tmp_path / "feed.json"
+    feed_path.write_text(
+        json.dumps(
+            _feed_raw(
+                [
+                    {
+                        **_groq_offering("hidden-leaving"),
+                        "availability": {"status": "retired"},
+                        "policy": {"visibility": "hidden"},
+                    },
+                    _groq_offering("ordinary"),
+                ]
+            )
+        )
+    )
+    policy_path = _write(
+        tmp_path / "policy.yaml", _policy_raw(providers={"groq": {"mode": "all"}})
+    )
+    env_path = _empty_env(tmp_path / "env")
+
+    # Health State holds a record for an unrelated Offering, so it is
+    # NOT empty. The Sunsetting one is still unmeasured.
+    from litellm_maintainer.health import write_health
+    from litellm_maintainer.paths import ensure_instance_dirs, health_path
+    from litellm_maintainer.reduce import HealthState, OfferingHealth
+
+    ensure_instance_dirs(home)
+    write_health(
+        health_path(home),
+        HealthState(
+            offerings={
+                "groq:ordinary": OfferingHealth(
+                    excluded=False,
+                    reason="answered",
+                    bucket="answered",
+                    reset_at=None,
+                    last_success_at=datetime(2026, 7, 26, tzinfo=timezone.utc),
+                    last_attempt_at=datetime(2026, 7, 26, tzinfo=timezone.utc),
+                    failure_count=0,
+                )
+            }
+        ),
+    )
+
+    exit_code = main(
+        [
+            "generate", "--feed", str(feed_path), "--policy", str(policy_path),
+            "--out", str(tmp_path / "out.yaml"), "--home", str(home),
+            "--env", str(env_path),
+        ]
+    )
+    message = "".join(capsys.readouterr())
+    assert exit_code == 1, "a non-empty Health State must not clear the refusal"
+    assert "groq:hidden-leaving" in message
+    assert not (tmp_path / "out.yaml").exists()
+
+
+def test_a_sunsetting_offering_that_was_probed_and_failed_no_longer_refuses(
+    tmp_path, capsys
+):
+    """The refusal must be clearable, never a permanent wall.
+
+    Once a Probe has measured an Offering, the operator has the answer.
+    A model that was probed and did not answer is dropped for a good
+    reason, so generate proceeds.
+    """
+    home = tmp_path / "home"
+    feed_path = tmp_path / "feed.json"
+    feed_path.write_text(
+        json.dumps(
+            _feed_raw(
+                [
+                    {
+                        **_groq_offering("hidden-leaving"),
+                        "availability": {"status": "retired"},
+                        "policy": {"visibility": "hidden"},
+                    },
+                    _groq_offering("ordinary"),
+                ]
+            )
+        )
+    )
+    policy_path = _write(
+        tmp_path / "policy.yaml", _policy_raw(providers={"groq": {"mode": "all"}})
+    )
+    env_path = _empty_env(tmp_path / "env")
+
+    from litellm_maintainer.health import write_health
+    from litellm_maintainer.paths import ensure_instance_dirs, health_path
+    from litellm_maintainer.reduce import HealthState, OfferingHealth
+
+    ensure_instance_dirs(home)
+    write_health(
+        health_path(home),
+        HealthState(
+            offerings={
+                "groq:hidden-leaving": OfferingHealth(
+                    excluded=True,
+                    reason="gateway_error",
+                    bucket="self_healing",
+                    reset_at=None,
+                    last_success_at=None,
+                    last_attempt_at=datetime(2026, 7, 26, tzinfo=timezone.utc),
+                    failure_count=1,
+                )
+            }
+        ),
+    )
+
+    exit_code = main(
+        [
+            "generate", "--feed", str(feed_path), "--policy", str(policy_path),
+            "--out", str(tmp_path / "out.yaml"), "--home", str(home),
+            "--env", str(env_path),
+        ]
+    )
+    assert exit_code == 0, "a measured Offering must not block the write forever"
+    assert (tmp_path / "out.yaml").exists()

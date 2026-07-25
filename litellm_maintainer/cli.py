@@ -385,25 +385,36 @@ def cmd_generate(args: argparse.Namespace) -> int:
     # warning on a command that then writes the file is read once and
     # never again.
     #
-    # Refuse only when the run would actually lose something. An empty
-    # Health State that costs no Offering is not worth blocking, and a
-    # contributor with a Declared-only Policy meets no wall.
-    if (
-        not health_state.offerings
-        and result.report.restorable_by_probe
-        and not args.force
-    ):
-        dropped = ", ".join(sorted(result.report.restorable_by_probe))
+    # Refuse only when the run would actually lose something, and only
+    # while a Probe could still settle it.
+    #
+    # Key on "no record at all", not on an empty Health State and not on
+    # `restorable_by_probe` alone. An empty Health State is the wrong
+    # test: a sweep scoped to one provider leaves Health State non-empty
+    # while every Sunsetting Offering is still unprobed. And
+    # `restorable_by_probe` also lists an Offering that WAS probed and
+    # failed, which is dropped for a good reason; refusing on that would
+    # be a wall no probe could ever clear.
+    never_probed = tuple(
+        sorted(
+            offering_id
+            for offering_id in result.report.restorable_by_probe
+            if offering_id not in health_state.offerings
+        )
+    )
+    if never_probed and not args.force:
+        dropped = ", ".join(never_probed)
         print(
             redact(
-                "Refused to write: Health State is empty, so this run would "
-                f"drop {len(result.report.restorable_by_probe)} Sunsetting "
-                f"Offering(s) that answer today: {dropped}.\n"
-                "Sunsetting needs a success this tool recorded itself, and no "
-                "Probe has run yet. The removal-share guard does not catch "
-                "this, because the count is small.\n"
+                f"Refused to write: this run would drop {len(never_probed)} "
+                f"Sunsetting Offering(s) no Probe has ever measured: {dropped}.\n"
+                "Sunsetting needs a success this tool recorded itself. The "
+                "removal-share guard does not catch this, because the count "
+                "is small.\n"
                 "Run 'run' to probe, reduce and generate in one step, or "
-                "'probe' and then 'generate'. Use --force to write anyway.",
+                "'probe' and then 'generate'. Probe them and this refusal "
+                "clears, whether they answer or not. Use --force to write "
+                "anyway.",
                 mapping,
             ),
             file=sys.stderr,
