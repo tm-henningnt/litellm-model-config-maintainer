@@ -1,0 +1,234 @@
+# Example Policy for litellm-model-config-maintainer.
+#
+# Policy is the operator's hand-written declaration of which Offerings
+# the tool may use, under which Aliases, and which Offerings are
+# withheld and why. Write it once, by hand. Edit it by hand later.
+# Nothing in this project writes to Policy at run time.
+#
+# This file carries every supported field. Copy it, then replace each
+# fictional id and value with your own. No value here is real: the
+# provider ids, model ids and Aliases below do not exist.
+#
+# Validate a Policy with:
+#   python -m litellm_maintainer.cli validate --policy policy.yaml
+
+# ─────────────────────────────────────────────────────────────
+# providers
+#
+# One rule per provider. Each rule states a selection `mode`:
+#
+#   all:   take every Offering the provider publishes, after the
+#          baseline filter (tool use required; image, audio, video,
+#          embedding and safety Offerings excluded).
+#   named: take only the Offerings listed under `models`.
+#
+# `models`, when present, holds Offering ids in the form
+# `<provider>:<provider_model_id>`. It is required when mode is
+# `named`.
+#
+# `pricing`, when present, admits only the listed pricing kinds (one or
+# more of free, free_tier, paid, unknown, subscription_included).
+#
+# WARNING: never set `pricing` for a provider whose free tier is an
+# account entitlement. An unpriced Offering carries the pricing kind
+# `unknown`, which means the Feed publishes no price. It does not mean
+# paid. A provider can be free to your account for a reason the Feed
+# cannot observe — a subscription, a grandfathered plan, a company
+# account. Setting a pricing filter there admits nothing, because the
+# Feed never marks such an Offering `free`. Express an account-level
+# free tier by omitting the pricing filter for that provider, never by
+# expecting the Feed to state it.
+#
+# `translation`, when present, overrides the built-in translation rule
+# for every Offering of this provider. Use it only for a provider whose
+# calling convention needs an exception; leave it unset otherwise.
+# ─────────────────────────────────────────────────────────────
+providers:
+  # A curated subscription pool: take every model it offers.
+  example-subscription-pool:
+    mode: all
+
+  # A large free-tier mirror: take only the free Offerings.
+  example-free-mirror:
+    mode: all
+    pricing: [free, free_tier]
+
+  # A provider whose free tier is an account entitlement. The Feed
+  # marks its Offerings paid or unknown, never free, because it cannot
+  # see your billing arrangement. No pricing filter here — see the
+  # warning above.
+  example-account-entitlement-provider:
+    mode: all
+
+  # A mixed provider: name the specific models you want, ignore price.
+  example-mixed-provider:
+    mode: named
+    models:
+      - "example-mixed-provider:coder-large"
+      - "example-mixed-provider:coder-small"
+
+  # A provider needing a translation override for one exceptional case.
+  example-legacy-provider:
+    mode: named
+    models:
+      - "example-legacy-provider:legacy-model-1"
+    translation:
+      strip_model_prefix: true
+
+# ─────────────────────────────────────────────────────────────
+# quality
+#
+# The quality gate. An Offering scoring at or above
+# `minimum_coding_score` is admitted. An Offering with no score is a
+# Candidate: reported, never added, never dropped, until you admit it
+# through `approved_candidates` below.
+# ─────────────────────────────────────────────────────────────
+quality:
+  minimum_coding_score: 20
+
+# ─────────────────────────────────────────────────────────────
+# approved_candidates
+#
+# Offering ids you admit despite a missing quality score. Approving a
+# Candidate is one line: add its id here.
+# ─────────────────────────────────────────────────────────────
+approved_candidates:
+  - "example-free-mirror:vendor/new-model:free"
+
+# ─────────────────────────────────────────────────────────────
+# naming
+#
+# `provider_labels` maps a provider id to the label used in an Alias.
+# One entry here fixes the name of every Offering from that provider.
+#
+# The mechanical rule, applied to every Offering with no override.
+# Warning: apply the steps in this order. Lowercase the model
+# identifier. Keep only the part after the last `/`, which drops a
+# vendor path segment such as `google/`. Replace each `:` with `-`, so
+# a variant marker such as `:free` becomes an ordinary token. Split on
+# `-`, then drop a leading or a trailing token the provider label
+# already contains, but never a token in the middle. The Alias is
+# `alias_prefix` + the label + `-` + the surviving tokens joined by
+# `-`. The last step stops a repeat: the label `mixed` plus the model
+# `mixed-coder-large` gives `claude-mixed-coder-large`, and the label
+# `free-mirror` plus `vendor/coder-9b:free` gives
+# `claude-free-mirror-coder-9b`.
+#
+# `alias_overrides` maps a single Offering id to an exact Alias,
+# overriding the mechanical derivation for that one Offering. Use it
+# where an upstream identifier would otherwise force an ugly name, or
+# where you must preserve a name a client already depends on.
+#
+# `alias_prefix` is prepended to every derived Alias.
+# ─────────────────────────────────────────────────────────────
+naming:
+  alias_prefix: "claude-"
+  provider_labels:
+    example-subscription-pool: "sub-pool"
+    example-free-mirror: "free-mirror"
+    example-account-entitlement-provider: "acct-provider"
+    example-mixed-provider: "mixed"
+    example-legacy-provider: "legacy"
+  alias_overrides:
+    "example-mixed-provider:coder-large": "claude-mixed-coder-xl"
+
+# ─────────────────────────────────────────────────────────────
+# withheld
+#
+# Offering id to reason. The Prober never probes a Withheld Offering.
+# Only a human clears one, by removing its entry here.
+# ─────────────────────────────────────────────────────────────
+withheld:
+  "example-mixed-provider:coder-experimental": "billing terms unclear, re-enable once confirmed"
+
+# ─────────────────────────────────────────────────────────────
+# declared
+#
+# An Offering the Feed does not publish. Passed through to Generated
+# Config verbatim, so a Feed change can never rewrite it. Each entry
+# states an `alias` and the `litellm_params` to write verbatim.
+#
+# Set `passthrough_auth: true` when credentials come from the calling
+# client rather than from the proxy. Two things follow: the Prober
+# never probes it, and a quota or authentication failure on it is
+# reported but never Excludes it, because such a failure belongs to one
+# caller and not to the Offering.
+#
+# Set `supersedes` to the Feed Offering id this declaration replaces,
+# when a Declared Offering and a Discovered one would otherwise share
+# an Alias. A Declared Offering always wins the collision; `supersedes`
+# just records which Feed entry it replaces, so the run does not stop.
+#
+# `model_info` is optional and passed through verbatim next to
+# `litellm_params`, for a value litellm reads from there instead
+# (for example, a calling mode).
+# ─────────────────────────────────────────────────────────────
+declared:
+  # A direct vendor entry, credentials supplied by the proxy itself.
+  - alias: "claude-example-direct-model"
+    litellm_params:
+      model: "anthropic/example-direct-model"
+
+  # A subscription entry whose credentials come from the caller, not
+  # from the proxy. No api_key here: the client supplies its own.
+  - alias: "claude-example-caller-subscription"
+    passthrough_auth: true
+    model_info:
+      mode: responses
+    litellm_params:
+      model: "chatgpt/example-caller-subscription-model"
+
+  # A declaration that supersedes a Feed Offering the operator prefers
+  # to call directly rather than through the Feed's own routing.
+  - alias: "claude-example-superseding-model"
+    supersedes: "example-mixed-provider:coder-large"
+    litellm_params:
+      model: "anthropic/example-superseding-model"
+      api_base: "os.environ/EXAMPLE_DIRECT_BASE_URL"
+      api_key: "os.environ/EXAMPLE_DIRECT_API_KEY"
+
+# ─────────────────────────────────────────────────────────────
+# pacing
+#
+# Per-provider Probe pacing: `concurrency` caps simultaneous Probes,
+# `minimum_interval_seconds` sets the minimum gap between two Probes to
+# the same provider. `default` applies to a provider with no entry of
+# its own. Give a free tier a low concurrency and a long interval. Give
+# a subscription provider a higher concurrency; it tolerates parallel
+# calls.
+# ─────────────────────────────────────────────────────────────
+pacing:
+  default:
+    concurrency: 2
+    minimum_interval_seconds: 5
+  example-free-mirror:
+    concurrency: 1
+    minimum_interval_seconds: 10
+  example-subscription-pool:
+    concurrency: 3
+    minimum_interval_seconds: 2
+
+# ─────────────────────────────────────────────────────────────
+# schedule
+#
+# `enabled` turns the schedule on or off. `interval_minutes` sets the
+# run interval. `require_proxy` skips a run while the proxy is down.
+# `maximum_staleness_hours` forces a run despite a down proxy once the
+# config has gone this long without one.
+# ─────────────────────────────────────────────────────────────
+schedule:
+  enabled: true
+  interval_minutes: 60
+  require_proxy: true
+  maximum_staleness_hours: 24
+
+# ─────────────────────────────────────────────────────────────
+# safety
+#
+# `maximum_removal_share` refuses a write that would remove more than
+# this share of the current Aliases. `snapshot_count` sets how many
+# prior Generated Config snapshots to keep for rollback.
+# ─────────────────────────────────────────────────────────────
+safety:
+  maximum_removal_share: 0.25
+  snapshot_count: 10

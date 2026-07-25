@@ -1,0 +1,549 @@
+"""Policy schema, loader and validator.
+
+Policy is the operator's hand-written declaration of which Offerings the
+Generator may use, under which Aliases, and which Offerings are
+deliberately Withheld and why. See CONTEXT.md and the spec's
+"Selection", "Naming", "Declared Offerings", "Probing" and "Schedule"
+sections.
+
+A human writes Policy once, by hand, or edits it by hand later. Nothing
+in this project writes to Policy at run time. `load_policy` only reads
+it.
+
+This module uses hand-written dataclasses and validation. It does not
+add a schema library as a dependency.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+VALID_MODES = {"all", "named"}
+# The Feed publishes five pricing kinds. `subscription_included` is one
+# of them: 56 Offerings carry it in the audited snapshot. Reject a kind
+# the Feed never emits, and accept every kind it does.
+VALID_PRICING_KINDS = {"free", "free_tier", "paid", "unknown", "subscription_included"}
+
+TOP_LEVEL_KEYS = {
+    "providers",
+    "quality",
+    "approved_candidates",
+    "naming",
+    "withheld",
+    "declared",
+    "pacing",
+    "schedule",
+    "safety",
+}
+
+REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS
+
+PROVIDER_RULE_KEYS = {"mode", "pricing", "models", "translation"}
+NAMING_KEYS = {"provider_labels", "alias_overrides", "alias_prefix"}
+DECLARED_KEYS = {"alias", "litellm_params", "passthrough_auth", "supersedes", "model_info"}
+PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
+SCHEDULE_KEYS = {"enabled", "interval_minutes", "require_proxy", "maximum_staleness_hours"}
+SAFETY_KEYS = {"maximum_removal_share", "snapshot_count"}
+QUALITY_KEYS = {"minimum_coding_score"}
+
+
+class PolicyError(ValueError):
+    """An invalid Policy. The message names the offending key."""
+
+
+def _require_dict(value: Any, key: str) -> dict:
+    if not isinstance(value, dict):
+        raise PolicyError(f"'{key}' must be a mapping")
+    return value
+
+
+def _require_list(value: Any, key: str) -> list:
+    if not isinstance(value, list):
+        raise PolicyError(f"'{key}' must be a list")
+    return value
+
+
+def _require_str(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise PolicyError(f"'{key}' must be a non-empty string")
+    return value
+
+
+def _require_number(value: Any, key: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PolicyError(f"'{key}' must be a number")
+    return float(value)
+
+
+def _require_positive_int(value: Any, key: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise PolicyError(f"'{key}' must be a positive integer")
+    return value
+
+
+def _require_bool(value: Any, key: str) -> bool:
+    if not isinstance(value, bool):
+        raise PolicyError(f"'{key}' must be a boolean")
+    return value
+
+
+def _reject_unknown_keys(raw: dict, allowed: set[str], prefix: str) -> None:
+    unknown = set(raw) - allowed
+    if unknown:
+        bad = sorted(unknown)[0]
+        raise PolicyError(f"'{prefix}.{bad}' is not a recognised key")
+
+
+@dataclass(frozen=True)
+class ProviderRule:
+    """One provider's selection rule.
+
+    `mode` is `all` (take every Offering after the baseline filter) or
+    `named` (take only the Offerings in `models`). `pricing`, when set,
+    admits only those pricing kinds. Never set `pricing` for a provider
+    whose free tier is an account entitlement — see the spec's
+    "Selection" section. `translation` overrides the per-provider
+    translation rule for this provider; leave it unset for the ordinary
+    case.
+    """
+
+    mode: str
+    pricing: tuple[str, ...] | None = None
+    models: tuple[str, ...] | None = None
+    translation: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class Quality:
+    """The quality gate. An Offering scoring below `minimum_coding_score`
+    is not admitted. An Offering with no score is a Candidate."""
+
+    minimum_coding_score: float
+
+
+@dataclass(frozen=True)
+class Naming:
+    """Alias derivation rules.
+
+    `provider_labels` maps a provider id to the label used in an Alias.
+    `alias_overrides` maps an Offering id to the exact Alias to use
+    instead of the mechanical derivation. `alias_prefix` is prepended to
+    every derived Alias.
+    """
+
+    provider_labels: dict[str, str]
+    alias_overrides: dict[str, str]
+    alias_prefix: str
+
+
+@dataclass(frozen=True)
+class DeclaredOffering:
+    """An Offering the Feed does not publish, declared by the operator.
+
+    Passed through to Generated Config verbatim. `passthrough_auth`
+    marks an Offering whose credentials come from the calling client:
+    the Prober never probes it, and a quota or authentication failure on
+    it is reported but never Excludes it. `supersedes` names the Feed
+    Offering id this declaration replaces, resolving a name collision.
+    """
+
+    alias: str
+    litellm_params: dict[str, Any]
+    passthrough_auth: bool = False
+    supersedes: str | None = None
+    model_info: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class Pacing:
+    """A provider's probing pace: how many Probes run at once, and the
+    minimum time between two Probes to the same provider."""
+
+    concurrency: int
+    minimum_interval_seconds: float
+
+
+@dataclass(frozen=True)
+class Schedule:
+    """When the maintainer runs. A Policy edit changes this; no service
+    reload is needed."""
+
+    enabled: bool
+    interval_minutes: int
+    require_proxy: bool
+    maximum_staleness_hours: float
+
+
+@dataclass(frozen=True)
+class Safety:
+    """Guard rails the Generator checks before it writes."""
+
+    maximum_removal_share: float
+    snapshot_count: int
+
+
+@dataclass(frozen=True)
+class Policy:
+    """The operator's full, validated Policy."""
+
+    providers: dict[str, ProviderRule]
+    quality: Quality
+    approved_candidates: tuple[str, ...]
+    naming: Naming
+    withheld: dict[str, str]
+    declared: tuple[DeclaredOffering, ...]
+    pacing: dict[str, Pacing]
+    schedule: Schedule
+    safety: Safety
+
+
+def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
+    prefix = f"providers.{provider_id}"
+    raw = _require_dict(raw, prefix)
+    _reject_unknown_keys(raw, PROVIDER_RULE_KEYS, prefix)
+
+    mode = _require_str(raw.get("mode"), f"{prefix}.mode")
+    if mode not in VALID_MODES:
+        raise PolicyError(f"'{prefix}.mode' must be one of {sorted(VALID_MODES)}, got {mode!r}")
+
+    pricing_raw = raw.get("pricing")
+    pricing: tuple[str, ...] | None = None
+    if pricing_raw is not None:
+        pricing_list = _require_list(pricing_raw, f"{prefix}.pricing")
+        for kind in pricing_list:
+            if kind not in VALID_PRICING_KINDS:
+                raise PolicyError(
+                    f"'{prefix}.pricing' names an unrecognised pricing kind: {kind!r}"
+                )
+        pricing = tuple(pricing_list)
+
+    models_raw = raw.get("models")
+    if mode == "named" and not models_raw:
+        raise PolicyError(f"'{prefix}.models' is required when mode is 'named'")
+    models: tuple[str, ...] | None = None
+    if models_raw is not None:
+        models = tuple(_require_list(models_raw, f"{prefix}.models"))
+
+    translation = raw.get("translation")
+    if translation is not None:
+        translation = dict(_require_dict(translation, f"{prefix}.translation"))
+
+    return ProviderRule(mode=mode, pricing=pricing, models=models, translation=translation)
+
+
+def _parse_providers(raw: Any) -> dict[str, ProviderRule]:
+    raw = _require_dict(raw, "providers")
+    return {
+        provider_id: _parse_provider_rule(provider_id, rule)
+        for provider_id, rule in raw.items()
+    }
+
+
+def _parse_quality(raw: Any) -> Quality:
+    raw = _require_dict(raw, "quality")
+    _reject_unknown_keys(raw, QUALITY_KEYS, "quality")
+    if "minimum_coding_score" not in raw:
+        raise PolicyError("'quality.minimum_coding_score' is required")
+    score = _require_number(raw["minimum_coding_score"], "quality.minimum_coding_score")
+    return Quality(minimum_coding_score=score)
+
+
+def _parse_approved_candidates(raw: Any) -> tuple[str, ...]:
+    raw = _require_list(raw, "approved_candidates")
+    for i, item in enumerate(raw):
+        _require_str(item, f"approved_candidates[{i}]")
+    return tuple(raw)
+
+
+def _parse_naming(raw: Any) -> Naming:
+    raw = _require_dict(raw, "naming")
+    _reject_unknown_keys(raw, NAMING_KEYS, "naming")
+    for required in ("provider_labels", "alias_overrides", "alias_prefix"):
+        if required not in raw:
+            raise PolicyError(f"'naming.{required}' is required")
+    provider_labels = _require_dict(raw["provider_labels"], "naming.provider_labels")
+    for k, v in provider_labels.items():
+        _require_str(v, f"naming.provider_labels.{k}")
+    alias_overrides = _require_dict(raw["alias_overrides"], "naming.alias_overrides")
+    for k, v in alias_overrides.items():
+        _require_str(v, f"naming.alias_overrides.{k}")
+    alias_prefix = _require_str(raw["alias_prefix"], "naming.alias_prefix")
+    return Naming(
+        provider_labels=dict(provider_labels),
+        alias_overrides=dict(alias_overrides),
+        alias_prefix=alias_prefix,
+    )
+
+
+def _parse_withheld(raw: Any) -> dict[str, str]:
+    raw = _require_dict(raw, "withheld")
+    for k, v in raw.items():
+        _require_str(v, f"withheld.{k}")
+    return dict(raw)
+
+
+def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
+    prefix = f"declared[{index}]"
+    raw = _require_dict(raw, prefix)
+    _reject_unknown_keys(raw, DECLARED_KEYS, prefix)
+    if "alias" not in raw:
+        raise PolicyError(f"'{prefix}.alias' is required")
+    alias = _require_str(raw["alias"], f"{prefix}.alias")
+    if "litellm_params" not in raw:
+        raise PolicyError(f"'{prefix}.litellm_params' is required")
+    litellm_params = _require_dict(raw["litellm_params"], f"{prefix}.litellm_params")
+    if "model" not in litellm_params:
+        raise PolicyError(f"'{prefix}.litellm_params.model' is required")
+    passthrough_auth = raw.get("passthrough_auth", False)
+    passthrough_auth = _require_bool(passthrough_auth, f"{prefix}.passthrough_auth")
+    supersedes = raw.get("supersedes")
+    if supersedes is not None:
+        supersedes = _require_str(supersedes, f"{prefix}.supersedes")
+    model_info = raw.get("model_info")
+    if model_info is not None:
+        model_info = dict(_require_dict(model_info, f"{prefix}.model_info"))
+    return DeclaredOffering(
+        alias=alias,
+        litellm_params=dict(litellm_params),
+        passthrough_auth=passthrough_auth,
+        supersedes=supersedes,
+        model_info=model_info,
+    )
+
+
+def _parse_declared(raw: Any) -> tuple[DeclaredOffering, ...]:
+    raw = _require_list(raw, "declared")
+    return tuple(_parse_declared_offering(i, item) for i, item in enumerate(raw))
+
+
+def _parse_pacing_entry(provider_id: str, raw: Any) -> Pacing:
+    prefix = f"pacing.{provider_id}"
+    raw = _require_dict(raw, prefix)
+    _reject_unknown_keys(raw, PACING_ENTRY_KEYS, prefix)
+    if "concurrency" not in raw:
+        raise PolicyError(f"'{prefix}.concurrency' is required")
+    concurrency = _require_positive_int(raw["concurrency"], f"{prefix}.concurrency")
+    if "minimum_interval_seconds" not in raw:
+        raise PolicyError(f"'{prefix}.minimum_interval_seconds' is required")
+    interval = _require_number(raw["minimum_interval_seconds"], f"{prefix}.minimum_interval_seconds")
+    if interval < 0:
+        raise PolicyError(f"'{prefix}.minimum_interval_seconds' must not be negative")
+    return Pacing(concurrency=concurrency, minimum_interval_seconds=interval)
+
+
+def _parse_pacing(raw: Any) -> dict[str, Pacing]:
+    raw = _require_dict(raw, "pacing")
+    if "default" not in raw:
+        raise PolicyError("'pacing.default' is required")
+    return {
+        provider_id: _parse_pacing_entry(provider_id, entry) for provider_id, entry in raw.items()
+    }
+
+
+def _parse_schedule(raw: Any) -> Schedule:
+    raw = _require_dict(raw, "schedule")
+    _reject_unknown_keys(raw, SCHEDULE_KEYS, "schedule")
+    for required in SCHEDULE_KEYS:
+        if required not in raw:
+            raise PolicyError(f"'schedule.{required}' is required")
+    enabled = _require_bool(raw["enabled"], "schedule.enabled")
+    interval_minutes = _require_positive_int(raw["interval_minutes"], "schedule.interval_minutes")
+    require_proxy = _require_bool(raw["require_proxy"], "schedule.require_proxy")
+    maximum_staleness_hours = _require_number(
+        raw["maximum_staleness_hours"], "schedule.maximum_staleness_hours"
+    )
+    if maximum_staleness_hours <= 0:
+        raise PolicyError("'schedule.maximum_staleness_hours' must be positive")
+    return Schedule(
+        enabled=enabled,
+        interval_minutes=interval_minutes,
+        require_proxy=require_proxy,
+        maximum_staleness_hours=maximum_staleness_hours,
+    )
+
+
+def _parse_safety(raw: Any) -> Safety:
+    raw = _require_dict(raw, "safety")
+    _reject_unknown_keys(raw, SAFETY_KEYS, "safety")
+    for required in SAFETY_KEYS:
+        if required not in raw:
+            raise PolicyError(f"'safety.{required}' is required")
+    maximum_removal_share = _require_number(
+        raw["maximum_removal_share"], "safety.maximum_removal_share"
+    )
+    if not (0 < maximum_removal_share <= 1):
+        raise PolicyError("'safety.maximum_removal_share' must be between 0 and 1")
+    snapshot_count = _require_positive_int(raw["snapshot_count"], "safety.snapshot_count")
+    return Safety(maximum_removal_share=maximum_removal_share, snapshot_count=snapshot_count)
+
+
+def parse_policy(raw: Any) -> Policy:
+    """Validate a parsed YAML value and return a `Policy`.
+
+    Raise `PolicyError` on any invalid Policy. The message names the
+    offending key.
+    """
+    raw = _require_dict(raw, "<policy>")
+    _reject_unknown_keys(raw, TOP_LEVEL_KEYS, "<policy>")
+    missing = REQUIRED_TOP_LEVEL_KEYS - set(raw)
+    if missing:
+        raise PolicyError(f"'{sorted(missing)[0]}' is required")
+
+    return Policy(
+        providers=_parse_providers(raw["providers"]),
+        quality=_parse_quality(raw["quality"]),
+        approved_candidates=_parse_approved_candidates(raw["approved_candidates"]),
+        naming=_parse_naming(raw["naming"]),
+        withheld=_parse_withheld(raw["withheld"]),
+        declared=_parse_declared(raw["declared"]),
+        pacing=_parse_pacing(raw["pacing"]),
+        schedule=_parse_schedule(raw["schedule"]),
+        safety=_parse_safety(raw["safety"]),
+    )
+
+
+def load_policy(path: Path) -> Policy:
+    """Read, parse and validate the Policy at `path`.
+
+    Raise `PolicyError` on an invalid Policy. The message names the
+    offending key.
+    """
+    with open(path) as f:
+        raw = yaml.safe_load(f)
+    if raw is None:
+        raise PolicyError("the Policy file is empty")
+    return parse_policy(raw)
+
+
+def derive_alias(provider_label: str, provider_model_id: str, alias_prefix: str) -> str:
+    """Derive an Alias from a provider label and a model identifier.
+
+    Ticket 08 owns `litellm_maintainer/naming.py`. Import this function
+    from there, or move it there. Keep one authority for the rule.
+
+    The rule, in four steps. Warning: apply the steps in this order.
+
+    1. Lowercase the model identifier.
+    2. Keep only the part after the last `/`. This drops a vendor path
+       segment such as `google/` or `nvidia/`.
+    3. Replace each `:` with `-`. A variant marker such as `:free`
+       becomes an ordinary token.
+    4. Split on `-`. Drop a leading or a trailing token that the
+       provider label already contains. Do not drop a token in the
+       middle.
+
+    Join the surviving tokens with `-`. The Alias is
+    `alias_prefix + provider_label + "-" + the joined tokens`.
+
+    Step 4 stops a repeat. The label `gemini` plus the model
+    `gemini-3.5-flash` gives `claude-gemini-3.5-flash`, not
+    `claude-gemini-gemini-3.5-flash`. The label `cline-free` plus the
+    model `google/gemma-4-31b-it:free` gives
+    `claude-cline-free-gemma-4-31b-it`.
+
+    The rule reproduces 76 of the operator's 83 recorded Aliases. Seven
+    need an `alias_overrides` entry. See `tests/test_policy.py`.
+    """
+    tokens = [
+        token
+        for token in provider_model_id.lower().split("/")[-1].replace(":", "-").split("-")
+        if token
+    ]
+    label_tokens = set(provider_label.lower().split("-"))
+    while tokens and tokens[0] in label_tokens:
+        tokens.pop(0)
+    while tokens and tokens[-1] in label_tokens:
+        tokens.pop()
+    return f"{alias_prefix}{provider_label}-" + "-".join(tokens)
+
+
+def alias_for(policy: Policy, offering_id: str) -> str:
+    """Return the Alias for a Discovered Offering.
+
+    Use the `alias_overrides` entry when Policy holds one. Otherwise
+    derive the Alias with `derive_alias`. `offering_id` has the form
+    `<provider>:<provider_model_id>`.
+    """
+    override = policy.naming.alias_overrides.get(offering_id)
+    if override is not None:
+        return override
+    provider_id, _, provider_model_id = offering_id.partition(":")
+    label = policy.naming.provider_labels.get(provider_id, provider_id)
+    return derive_alias(label, provider_model_id, policy.naming.alias_prefix)
+
+
+def describe_policy(policy: Policy) -> str:
+    """Render a plain-text summary of what `load_policy` understood.
+
+    Used by the `validate` command. Run the result through
+    `litellm_maintainer.redact.redact` before printing it, since a
+    Declared Offering can hold a base URL.
+    """
+    lines: list[str] = []
+    lines.append("Providers:")
+    for provider_id in sorted(policy.providers):
+        rule = policy.providers[provider_id]
+        detail = f"mode={rule.mode}"
+        if rule.pricing:
+            detail += f" pricing={list(rule.pricing)}"
+        if rule.models:
+            detail += f" models={len(rule.models)}"
+        if rule.translation:
+            detail += " translation=overridden"
+        lines.append(f"  {provider_id}: {detail}")
+
+    lines.append(f"Quality: minimum_coding_score={policy.quality.minimum_coding_score}")
+    lines.append(f"Approved candidates: {len(policy.approved_candidates)}")
+    for candidate_id in policy.approved_candidates:
+        lines.append(f"  {candidate_id}")
+
+    lines.append("Naming:")
+    lines.append(f"  alias_prefix={policy.naming.alias_prefix}")
+    lines.append(f"  provider_labels: {len(policy.naming.provider_labels)}")
+    for provider_id in sorted(policy.naming.provider_labels):
+        lines.append(f"    {provider_id} -> {policy.naming.provider_labels[provider_id]}")
+    lines.append(f"  alias_overrides: {len(policy.naming.alias_overrides)}")
+
+    lines.append(f"Withheld: {len(policy.withheld)}")
+    for offering_id in sorted(policy.withheld):
+        lines.append(f"  {offering_id}: {policy.withheld[offering_id]}")
+
+    lines.append(f"Declared Offerings: {len(policy.declared)}")
+    for declared in policy.declared:
+        detail = f"model={declared.litellm_params.get('model')}"
+        if declared.passthrough_auth:
+            detail += " passthrough_auth=true"
+        if declared.supersedes:
+            detail += f" supersedes={declared.supersedes}"
+        lines.append(f"  {declared.alias}: {detail}")
+
+    lines.append("Pacing:")
+    for provider_id in sorted(policy.pacing):
+        pacing = policy.pacing[provider_id]
+        lines.append(
+            f"  {provider_id}: concurrency={pacing.concurrency} "
+            f"minimum_interval_seconds={pacing.minimum_interval_seconds}"
+        )
+
+    schedule = policy.schedule
+    lines.append(
+        "Schedule: enabled={enabled} interval_minutes={interval} "
+        "require_proxy={require_proxy} maximum_staleness_hours={staleness}".format(
+            enabled=schedule.enabled,
+            interval=schedule.interval_minutes,
+            require_proxy=schedule.require_proxy,
+            staleness=schedule.maximum_staleness_hours,
+        )
+    )
+
+    safety = policy.safety
+    lines.append(
+        f"Safety: maximum_removal_share={safety.maximum_removal_share} "
+        f"snapshot_count={safety.snapshot_count}"
+    )
+
+    return "\n".join(lines)

@@ -1,0 +1,278 @@
+"""Turn a provider response into an Outcome.
+
+`classify` is pure. It reads a provider response and states what it
+means: whether the Offering answered, heals itself, needs the
+operator, is gone, or the attempt measured nothing. It performs no
+input or output: no network, no filesystem, no clock read, no
+environment read. The current time is always the `now` parameter.
+
+See `.scratch/maintainer-v1/spec.md`, section "Failure classification".
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+Bucket = str  # see BUCKETS
+
+ANSWERED = "answered"
+SELF_HEALING = "self_healing"
+NEEDS_OPERATOR = "needs_operator"
+GONE = "gone"
+INCONCLUSIVE = "inconclusive"
+
+BUCKETS = (ANSWERED, SELF_HEALING, NEEDS_OPERATOR, GONE, INCONCLUSIVE)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """The meaning of one provider response.
+
+    `bucket` is one of the values in `BUCKETS`. `reset_at` is a
+    timezone-aware `datetime`, or `None` when the response states no
+    reset time or classify could not parse one.
+    """
+
+    bucket: Bucket
+    reset_at: datetime | None
+
+
+# A relative delay: "Please retry in 32.368329668s."
+_RELATIVE_DELAY_RE = re.compile(r"retry in\s+([0-9]+(?:\.[0-9]+)?)\s*s", re.IGNORECASE)
+
+# An absolute prose time with no year: "07-29 21:45:00 UTC"
+_ABSOLUTE_TIME_RE = re.compile(
+    r"reset at\s+(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\s*UTC", re.IGNORECASE
+)
+
+# A quota metric line reporting its own limit, e.g. "limit: 0".
+_QUOTA_LIMIT_RE = re.compile(r"limit:\s*(\d+)")
+
+# Each word below must name a permanent condition. A word that also
+# fits a transient condition sends a working Offering to `gone`, and
+# `gone` makes the report advise removal from Policy. The bare word
+# "unavailable" was such a word: "temporarily unavailable" matched it.
+# Use the longer phrase that carries the permanence.
+_DEPRECATION_WORDS = ("no longer available", "deprecated", "retired")
+_REMOVAL_WORDS = ("unavailable for free", "use this slug instead", "model not found")
+_ENTITLEMENT_WORDS = ("not supported on", "model_not_supported", "invalid model format")
+_QUOTA_WORD = "quota"
+_GATEWAY_WORDS = (
+    "internal server error",
+    "bad gateway",
+    "gateway error",
+    "gateway time-out",
+    "gateway timeout",
+    "service unavailable",
+    "temporarily unavailable",
+)
+_RATE_LIMIT_WORDS = ("rate limit", "request limit", "too many requests")
+
+# HTTP statuses that decide the bucket when the body states no message.
+# A 502 with an HTML body, which the audit saw from Cloudflare, reads
+# as an empty message and must not fall through to `needs_operator`.
+_RATE_LIMIT_STATUS = 429
+_OPERATOR_STATUSES = (401, 402, 403)
+
+
+def classify(
+    *,
+    provider: str,
+    http_status: int | None,
+    body: object,
+    transport: str | None = None,
+    now: datetime,
+) -> Outcome:
+    """State what a provider response means.
+
+    Read `body` and `http_status` for one provider call. `transport`
+    carries a transport-level condition such as `"timeout"` when no
+    response body exists. `now` resolves a reset time stated with no
+    year. Return an `Outcome`. Never raise.
+
+    classify accepts a success as well as a failure, because a success
+    is not always readable. A Probe hands its response here whatever
+    happened, and reads the bucket:
+
+    - `answered`: the response carries a completion. The Probe
+      succeeded, and the Offering clears its exclusion.
+    - `self_healing`, `needs_operator`, `gone`: the Probe failed.
+    - `inconclusive`: the attempt measured nothing. Health State stays
+      as it is.
+
+    A response with a success HTTP status but no top-level `choices`
+    is a malformed success, not an answer. It returns `needs_operator`.
+    """
+    if transport:
+        # A transport-level condition produces no body. A timeout, a
+        # reset connection and a DNS failure all heal themselves.
+        return Outcome(bucket=SELF_HEALING, reset_at=None)
+
+    is_http_failure = http_status is not None and not (200 <= http_status < 300)
+    is_body_failure = _is_body_failure(body)
+
+    if not is_http_failure and not is_body_failure:
+        if http_status is None:
+            # No status, no body failure, no transport condition. The
+            # attempt states nothing.
+            return Outcome(bucket=INCONCLUSIVE, reset_at=None)
+        if _is_malformed_success(http_status, body):
+            return Outcome(bucket=NEEDS_OPERATOR, reset_at=None)
+        return Outcome(bucket=ANSWERED, reset_at=None)
+
+    message = _extract_message(body)
+    lower = message.lower()
+
+    if any(word in lower for word in _DEPRECATION_WORDS) or any(
+        word in lower for word in _REMOVAL_WORDS
+    ):
+        return Outcome(bucket=GONE, reset_at=None)
+
+    if any(word in lower for word in _ENTITLEMENT_WORDS):
+        return Outcome(bucket=NEEDS_OPERATOR, reset_at=None)
+
+    if _QUOTA_WORD in lower:
+        # A limit of zero means the plan does not include the model,
+        # so no wait clears it. A transient quota states a non-zero
+        # limit and is self-healing.
+        quota_limit = _lowest_quota_limit(message)
+        if quota_limit == 0:
+            return Outcome(bucket=NEEDS_OPERATOR, reset_at=None)
+        reset_at = _parse_reset_time(message, now=now)
+        return Outcome(bucket=SELF_HEALING, reset_at=reset_at)
+
+    if any(word in lower for word in _GATEWAY_WORDS):
+        return Outcome(bucket=SELF_HEALING, reset_at=None)
+
+    if any(word in lower for word in _RATE_LIMIT_WORDS):
+        reset_at = _parse_reset_time(message, now=now)
+        if reset_at is None:
+            # Attributable to our own request rate. The attempt
+            # measured nothing.
+            return Outcome(bucket=INCONCLUSIVE, reset_at=None)
+        return Outcome(bucket=SELF_HEALING, reset_at=reset_at)
+
+    by_status = _classify_by_status(http_status, message, now=now)
+    if by_status is not None:
+        return by_status
+
+    # A failure we do not recognise. The operator must look.
+    return Outcome(bucket=NEEDS_OPERATOR, reset_at=None)
+
+
+def _classify_by_status(
+    http_status: int | None, message: str, *, now: datetime
+) -> Outcome | None:
+    """Choose a bucket from the HTTP status alone.
+
+    Call this only after the message text decided nothing. A gateway
+    returns 502 with an HTML page, and a provider returns 429 with an
+    empty body. Both state the condition in the status and nowhere
+    else. Return `None` when the status states nothing either.
+    """
+    if http_status is None:
+        return None
+    if http_status == _RATE_LIMIT_STATUS:
+        reset_at = _parse_reset_time(message, now=now)
+        if reset_at is None:
+            # Attributable to our own request rate. The attempt
+            # measured nothing.
+            return Outcome(bucket=INCONCLUSIVE, reset_at=None)
+        return Outcome(bucket=SELF_HEALING, reset_at=reset_at)
+    if 500 <= http_status < 600:
+        return Outcome(bucket=SELF_HEALING, reset_at=None)
+    if http_status in _OPERATOR_STATUSES:
+        return Outcome(bucket=NEEDS_OPERATOR, reset_at=None)
+    return None
+
+
+def _is_body_failure(body: object) -> bool:
+    """State whether the body itself signals a failure.
+
+    A body that carries an error, or a success flag that is false, is
+    a failure whatever the HTTP status reports. The error value can be
+    an object with a message, or a plain string.
+    """
+    if not isinstance(body, dict):
+        return False
+    if body.get("error") is not None:
+        return True
+    return body.get("success") is False
+
+
+def _extract_message(body: object) -> str:
+    """Read the failure message text out of a response body.
+
+    Accept an `error` value that is an object with a `message`, or a
+    plain string. Fall back to a top-level `message` key for a body
+    with no `error` key, one shape the same plan returns. Return an
+    empty string when no message is found. Never raise.
+    """
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error")
+    if isinstance(error, str):
+        return error
+    if isinstance(error, dict):
+        message = error.get("message")
+        return "" if message is None else str(message)
+    message = body.get("message")
+    return "" if message is None else str(message)
+
+
+def _lowest_quota_limit(message: str) -> int | None:
+    """Return the lowest `limit:` value quoted in a quota message."""
+    limits = [int(m) for m in _QUOTA_LIMIT_RE.findall(message)]
+    if not limits:
+        return None
+    return min(limits)
+
+
+def _is_malformed_success(http_status: int | None, body: object) -> bool:
+    """State whether a non-failing response is unreadable.
+
+    A response with a success-range HTTP status but no top-level
+    `choices` carries no completion a plain client can read. This is
+    the shape one provider's envelope produces.
+    """
+    if http_status is None or not (200 <= http_status < 300):
+        return False
+    return not isinstance(body, dict) or "choices" not in body
+
+
+def _parse_reset_time(message: str, *, now: datetime) -> datetime | None:
+    """Parse a reset time out of a provider's prose message.
+
+    Handle a relative delay ("retry in 32.368329668s") and an absolute
+    time with no year ("07-29 21:45:00 UTC"). Resolve a missing year
+    from `now`, choosing the year that puts the reset time in the
+    future, because a quota resets forward. Return `None` when the
+    message states no reset time or it cannot be parsed. Never raise.
+    """
+    relative = _RELATIVE_DELAY_RE.search(message)
+    if relative:
+        try:
+            seconds = float(relative.group(1))
+        except ValueError:
+            return None
+        return now + timedelta(seconds=seconds)
+
+    absolute = _ABSOLUTE_TIME_RE.search(message)
+    if absolute:
+        month, day, hour, minute, second = (int(g) for g in absolute.groups())
+        try:
+            candidate = datetime(
+                now.year, month, day, hour, minute, second, tzinfo=timezone.utc
+            )
+        except ValueError:
+            return None
+        if candidate <= now:
+            try:
+                candidate = candidate.replace(year=now.year + 1)
+            except ValueError:
+                return None
+        return candidate
+
+    return None
