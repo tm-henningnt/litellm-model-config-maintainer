@@ -36,6 +36,7 @@ from litellm_maintainer.classify import (
     classify,
 )
 from litellm_maintainer.feed import Feed, Offering
+from litellm_maintainer.plan import _passes_baseline
 from litellm_maintainer.policy import DeclaredOffering, Pacing, Policy
 from litellm_maintainer.reduce import HealthState, OfferingHealth
 
@@ -149,12 +150,17 @@ class Worklist:
 def _discovered_admitted(feed: Feed, policy: Policy) -> dict[OfferingKey, Offering]:
     """Return the Discovered Offerings Policy currently admits.
 
-    Mirrors the selection rule in `litellm_maintainer.plan`
-    (per-provider mode and pricing, the quality gate, `withheld`). Kept
-    independent of `plan.py` on purpose: the Prober's worklist
-    deliberately differs from `plan`'s Selection, since the Prober must
-    still reach an Offering that is currently Excluded, which `plan`
-    leaves out of the Generated Config.
+    Mirrors the selection rule in `litellm_maintainer.plan` (the
+    baseline capability filter, per-provider mode and pricing, the
+    quality gate, `withheld`), reusing `plan._passes_baseline` rather
+    than a second copy of that rule. Otherwise kept independent of
+    `plan.py` on purpose: the Prober's worklist deliberately differs
+    from `plan`'s Selection, since the Prober must still reach an
+    Offering that is currently Excluded, which `plan` leaves out of the
+    Generated Config. The baseline filter is a "this is not a coding
+    model" rule, not a health rule, so it applies here the same way it
+    applies in `plan`: an Excluded Offering that passes the baseline is
+    still probed.
     """
     admitted: dict[OfferingKey, Offering] = {}
     for provider_id, rule in policy.providers.items():
@@ -166,6 +172,8 @@ def _discovered_admitted(feed: Feed, policy: Policy) -> dict[OfferingKey, Offeri
             allowed_pricing = set(rule.pricing)
             offerings = [o for o in offerings if o.pricing_kind in allowed_pricing]
         for offering in offerings:
+            if not _passes_baseline(offering):
+                continue
             if offering.id in policy.withheld:
                 continue
             score = offering.coding_score
@@ -237,8 +245,17 @@ def _is_fresh(record: OfferingHealth | None, *, now: datetime, maximum_staleness
     return age < timedelta(hours=maximum_staleness_hours)
 
 
+class UnknownProviderError(Exception):
+    """A scope named a provider that Policy does not configure."""
+
+
 def build_worklist(
-    *, feed: Feed, policy: Policy, health: HealthState, now: datetime
+    *,
+    feed: Feed,
+    policy: Policy,
+    health: HealthState,
+    now: datetime,
+    provider: str | None = None,
 ) -> Worklist:
     """Build this run's Prober worklist from Policy, Feed and Health State.
 
@@ -246,7 +263,21 @@ def build_worklist(
     this function. The worklist source is Policy, not the Generated
     Config, so an Offering the Generator currently leaves out (Excluded)
     can still be reached here and recover.
+
+    `provider` scopes the sweep to one provider. Use it to spend one
+    provider's quota rather than every provider's, which is how a first
+    live run stays cheap. It narrows only which targets are probed:
+    every other rule is unchanged, and Health State for a provider
+    outside the scope is untouched.
+
+    Raise `UnknownProviderError` when `provider` names a provider Policy
+    does not configure. A silent empty sweep would read as success.
     """
+    if provider is not None and provider not in policy.providers:
+        known = ", ".join(sorted(policy.providers)) or "none"
+        raise UnknownProviderError(
+            f"Policy configures no provider named {provider!r}. Known: {known}."
+        )
     discovered = _discovered_admitted(feed, policy)
     declared_probeable, passthrough_aliases = _declared_admitted(policy)
 
@@ -257,6 +288,8 @@ def build_worklist(
     skipped_fresh: list[OfferingKey] = []
 
     for offering_id, offering in sorted(discovered.items()):
+        if provider is not None and offering.provider_id != provider:
+            continue
         record = health.offerings.get(offering_id)
         if _is_fresh(record, now=now, maximum_staleness_hours=staleness_hours):
             skipped_fresh.append(offering_id)
@@ -266,6 +299,8 @@ def build_worklist(
         )
 
     for alias, declared in sorted(declared_probeable.items()):
+        if provider is not None and _declared_provider_id(declared) != provider:
+            continue
         record = health.offerings.get(alias)
         if _is_fresh(record, now=now, maximum_staleness_hours=staleness_hours):
             skipped_fresh.append(alias)

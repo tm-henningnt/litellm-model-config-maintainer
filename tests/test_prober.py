@@ -16,8 +16,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from litellm_maintainer.classify import ANSWERED, NEEDS_OPERATOR, Outcome
-from litellm_maintainer.feed import parse_feed
-from litellm_maintainer.policy import Pacing, parse_policy
+from litellm_maintainer.feed import load_feed, parse_feed
+from litellm_maintainer.policy import Pacing, load_policy, parse_policy
 from litellm_maintainer.prober import (
     ProbeTarget,
     TransportResponse,
@@ -31,17 +31,24 @@ from litellm_maintainer.redact import redact
 from litellm_maintainer.reduce import HealthState, OfferingHealth, reduce
 
 FIXTURES = Path(__file__).parent / "fixtures" / "classify"
+FEED_CURRENT_PATH = Path(__file__).parent / "fixtures" / "feed-current.json"
+OPERATOR_POLICY_PATH = Path("/Users/hentol/.config/litellm-maintainer/policy.yaml")
 
 NOW = datetime(2026, 7, 25, 12, 0, 0, tzinfo=timezone.utc)
 
 
-def _offering_raw(offering_id: str, *, coding_score: float | None = 50.0) -> dict:
+def _offering_raw(
+    offering_id: str,
+    *,
+    coding_score: float | None = 50.0,
+    capabilities: list[str] | None = None,
+) -> dict:
     provider_id, _, model_id = offering_id.partition(":")
     return {
         "id": offering_id,
         "provider": {"id": provider_id},
         "provider_model_id": model_id,
-        "capabilities": ["tool_use"],
+        "capabilities": ["tool_use"] if capabilities is None else capabilities,
         "endpoint": {
             "protocol": "openai",
             "base_url": f"https://example.invalid/{provider_id}",
@@ -193,6 +200,66 @@ def test_an_offering_whose_reset_time_has_passed_is_probed():
     worklist = build_worklist(feed=feed, policy=policy, health=health, now=NOW)
 
     assert [t.key for t in worklist.targets] == ["acme:model-a"]
+
+
+# ---------------------------------------------------------------------------
+# The worklist applies the same baseline capability filter `plan` applies.
+#
+# Every synthetic Offering below passes the provider mode ("all"), carries no
+# pricing filter to fail, scores above the quality threshold (default 50, the
+# policy minimum is 18), and is not Withheld. The only thing that can make it
+# fail is the baseline itself, so a passing test here is evidence the rule
+# runs, not evidence of some other gate.
+
+
+def test_an_offering_without_tool_use_is_not_probed():
+    feed = _feed(_offering_raw("acme:model-a", capabilities=[]))
+    policy = _policy()
+    health = HealthState(offerings={})
+
+    worklist = build_worklist(feed=feed, policy=policy, health=health, now=NOW)
+
+    assert worklist.targets == ()
+
+
+def test_an_offering_carrying_an_excluded_capability_is_not_probed():
+    feed = _feed(
+        _offering_raw("acme:model-a", capabilities=["tool_use", "image_generation"])
+    )
+    policy = _policy()
+    health = HealthState(offerings={})
+
+    worklist = build_worklist(feed=feed, policy=policy, health=health, now=NOW)
+
+    assert worklist.targets == ()
+
+
+def test_control_the_same_offering_is_probed_once_its_baseline_fault_is_removed():
+    # Same builder, same score, same policy as the two tests above, with
+    # only the baseline fault removed (plain `tool_use`, no excluded
+    # capability). Without this control, the two tests above could pass
+    # because the builder is broken, not because the baseline rule works.
+    feed = _feed(_offering_raw("acme:model-a", capabilities=["tool_use"]))
+    policy = _policy()
+    health = HealthState(offerings={})
+
+    worklist = build_worklist(feed=feed, policy=policy, health=health, now=NOW)
+
+    assert [t.key for t in worklist.targets] == ["acme:model-a"]
+
+
+def test_the_worklist_for_the_operators_real_policy_is_pinned():
+    # A future change to the baseline, or to any other filter, must not
+    # move this count silently. 72 was read from the code, not guessed
+    # (`build_worklist` against `feed-current.json` and the operator's
+    # real Policy, empty Health State).
+    feed = load_feed(FEED_CURRENT_PATH)
+    policy = load_policy(OPERATOR_POLICY_PATH)
+    health = HealthState(offerings={})
+
+    worklist = build_worklist(feed=feed, policy=policy, health=health, now=NOW)
+
+    assert len(worklist.targets) == 72
 
 
 # ---------------------------------------------------------------------------

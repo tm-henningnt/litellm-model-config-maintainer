@@ -63,6 +63,15 @@ def run_log_path(home: Path | None = None) -> Path:
     return instance_home(home) / "state" / "runs.log"
 
 
+def lock_path(home: Path | None = None) -> Path:
+    """Return the path to the maintainer's lock on Health State.
+
+    Three processes act in the maintainer role, so the Health State
+    read, fold and write needs a lock. See ADR 0002.
+    """
+    return instance_home(home) / "state" / "maintainer.lock"
+
+
 def ensure_instance_dirs(home: Path | None = None) -> None:
     """Create the instance directory tree.
 

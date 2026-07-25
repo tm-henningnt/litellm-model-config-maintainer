@@ -840,17 +840,16 @@ def test_generate_force_never_overrides_a_validation_failure(tmp_path):
     assert not out_path.exists()
 
 
-def test_generate_warns_when_health_state_is_empty_and_names_offerings_a_probe_would_restore(
+def test_generate_refuses_when_health_state_is_empty_and_would_drop_a_sunsetting_offering(
     tmp_path, capsys
 ):
-    """Correction 9: `cmd_generate` must read real Health State, and
-    warn when it is empty, naming the count a probe would restore.
-    Mutation-tested: replacing `read_health(...)` with a hard-coded
-    empty `HealthState` unconditionally (simulating the pre-ticket-10
-    `health={}`) still triggers this warning (it should, since Health
-    State really is empty here) — the meaningful mutation is deleting
-    the warning print itself, which makes this test fail on the missing
-    text.
+    """Hardening ticket 02, superseding correction 9's warning.
+
+    A warning on a command that then writes the file is read once and
+    never again. Sunsetting needs a success this tool recorded itself,
+    so an empty Health State drops every Sunsetting Offering, and the
+    removal-share guard cannot catch a drop that small. So generate
+    refuses, writes nothing, and names what it would have dropped.
     """
     home = tmp_path / "home"
     feed_path = tmp_path / "feed.json"
@@ -887,11 +886,34 @@ def test_generate_warns_when_health_state_is_empty_and_names_offerings_a_probe_w
             str(env_path),
         ]
     )
-    assert exit_code == 0
-    out = capsys.readouterr().out
-    assert "Health State is empty" in out
-    assert "1 Sunsetting Offering" in out or "restore 1" in out
-    assert "groq:hidden-leaving" in out
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    message = captured.err + captured.out
+    assert "Refused to write" in message
+    assert "Health State is empty" in message
+    assert "groq:hidden-leaving" in message
+    assert not out_path.exists(), "a refused run must write nothing"
+
+    # The force flag applies the refused change, as it does for every
+    # other refusal.
+    forced = main(
+        [
+            "generate",
+            "--feed",
+            str(feed_path),
+            "--policy",
+            str(policy_path),
+            "--out",
+            str(out_path),
+            "--home",
+            str(home),
+            "--env",
+            str(env_path),
+            "--force",
+        ]
+    )
+    assert forced == 0
+    assert out_path.exists()
 
 
 def test_generate_reports_an_envelope_downgrade_loudly_but_still_writes(tmp_path, monkeypatch):

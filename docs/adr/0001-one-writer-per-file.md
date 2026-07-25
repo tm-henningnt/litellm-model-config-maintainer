@@ -7,8 +7,11 @@ only by a human, the Observation Journal only by the proxy, Health State
 only by the maintainer, Generated Config only by the Generator, and the
 previous-run record only by the code that calls
 `notify.write_previous_run_state`. No process ever writes a file another
-process also writes, so no write can clobber another and no file needs
-locking.
+process also writes, so no write can clobber another.
+
+The last clause of that rule needed narrowing. Three processes can act
+in the maintainer role at once, so Health State does need a lock. See
+ADR 0002. The role partition below still holds.
 
 ## Considered options
 

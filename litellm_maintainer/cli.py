@@ -18,6 +18,7 @@ from litellm_maintainer.deploy import deploy_provider_modules
 from litellm_maintainer.feed import load_feed
 from litellm_maintainer.generate import read_previous_config, write_config
 from litellm_maintainer.health import read_health, write_health
+from litellm_maintainer.lock import LockBusy, maintainer_lock
 from litellm_maintainer.journal import (
     observation_key_map,
     read_observations,
@@ -36,6 +37,7 @@ from litellm_maintainer.plan import plan
 from litellm_maintainer.policy import PolicyError, describe_policy, load_policy
 from litellm_maintainer.prober import (
     ProbeTarget,
+    UnknownProviderError,
     _declared_provider_id,
     build_worklist,
     format_summary_line,
@@ -123,6 +125,61 @@ def _probe_live_transport(feed, env_path: Path | None):
         )
 
     return transport
+
+
+def _fold_into_health_state(
+    *,
+    home: Path | None,
+    outcomes: dict,
+    admitted,
+    passthrough_auth,
+    now,
+    key_map: dict[str, str] | None = None,
+    rotate_journal: bool = True,
+    timeout: float | None = None,
+):
+    """Fold this run's outcomes into Health State, under the lock.
+
+    Take the maintainer's lock, read Health State again, reduce, and
+    write. Read again inside the lock because the copy the caller read
+    before probing is stale by the length of the sweep.
+
+    Warning: never hold this lock across a Probe. A paced sweep takes
+    minutes, and a lock held that long stops the tick and the watcher
+    from recording anything. See ADR 0002.
+
+    Rotate the Observation Journal only after the write succeeds.
+    Rotating first would lose an entry that no Health State ever
+    recorded.
+
+    Raise `LockBusy` when another maintainer process holds the lock. The
+    caller decides what that means.
+    """
+    from litellm_maintainer.paths import health_path, journal_path, lock_path
+
+    h_path = health_path(home)
+    j_path = journal_path(home)
+
+    lock_kwargs = {} if timeout is None else {"timeout": timeout}
+    with maintainer_lock(lock_path(home), **lock_kwargs):
+        fresh_health = read_health(h_path)
+        observations = []
+        journal_read = None
+        if key_map is not None:
+            journal_read = read_observations(j_path)
+            observations = resolve_observation_keys(journal_read.observations, key_map)
+        next_health = reduce(
+            prior=fresh_health,
+            outcomes=outcomes,
+            observations=observations,
+            admitted=admitted,
+            passthrough_auth=passthrough_auth,
+            now=now,
+        )
+        write_health(h_path, next_health)
+        if rotate_journal and journal_read is not None and journal_read.observations:
+            truncate_processed(j_path, now)
+        return next_health
 
 
 def _report_skipped_health_records(health_state, mapping: dict[str, str]) -> None:
@@ -317,31 +374,41 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     health_state = read_health(health_path(home))
     _report_skipped_health_records(health_state, mapping)
-    if not health_state.offerings:
-        print(
-            redact(
-                "Warning: Health State is empty. No Offering can be Sunsetting "
-                "on this run, so a hidden Offering the operator already runs "
-                "stays out until a Probe records it working at least once. "
-                "Run 'probe' before 'generate' to avoid this. See "
-                "spec-corrections.md, correction 9.",
-                mapping,
-            )
-        )
 
     now = datetime.now(timezone.utc)
     result = plan(feed=feed, policy=policy, health=health_state.offerings, now=now)
 
-    if not health_state.offerings and result.report.restorable_by_probe:
+    # Refuse rather than warn. Sunsetting needs OUR OWN recorded success,
+    # so an empty Health State drops every Sunsetting Offering the
+    # operator runs. The removal-share rail does not catch it: the
+    # operator's own case drops 4 of 78, far under any sane share. A
+    # warning on a command that then writes the file is read once and
+    # never again.
+    #
+    # Refuse only when the run would actually lose something. An empty
+    # Health State that costs no Offering is not worth blocking, and a
+    # contributor with a Declared-only Policy meets no wall.
+    if (
+        not health_state.offerings
+        and result.report.restorable_by_probe
+        and not args.force
+    ):
+        dropped = ", ".join(sorted(result.report.restorable_by_probe))
         print(
             redact(
-                "Warning: a Probe run would restore "
-                f"{len(result.report.restorable_by_probe)} Sunsetting Offering(s) "
-                "this run drops for lack of Health State: "
-                f"{', '.join(sorted(result.report.restorable_by_probe))}.",
+                "Refused to write: Health State is empty, so this run would "
+                f"drop {len(result.report.restorable_by_probe)} Sunsetting "
+                f"Offering(s) that answer today: {dropped}.\n"
+                "Sunsetting needs a success this tool recorded itself, and no "
+                "Probe has run yet. The removal-share guard does not catch "
+                "this, because the count is small.\n"
+                "Run 'run' to probe, reduce and generate in one step, or "
+                "'probe' and then 'generate'. Use --force to write anyway.",
                 mapping,
-            )
+            ),
+            file=sys.stderr,
         )
+        return 1
 
     out_path = Path(args.out)
     exit_code, new_count, _dropped_aliases = _apply_safety_rail_and_write(
@@ -422,7 +489,20 @@ def cmd_probe(args: argparse.Namespace) -> int:
     _report_skipped_health_records(prior_health, mapping)
     j_path = journal_path(home)
 
-    worklist = build_worklist(feed=feed, policy=policy, health=prior_health, now=now)
+    try:
+        worklist = build_worklist(
+            feed=feed,
+            policy=policy,
+            health=prior_health,
+            now=now,
+            provider=getattr(args, "provider", None),
+        )
+    except UnknownProviderError as exc:
+        print(redact(str(exc), mapping), file=sys.stderr)
+        return 1
+
+    if getattr(args, "provider", None):
+        print(redact(f"Scoped to provider: {args.provider}", mapping))
 
     print(
         redact(
@@ -464,21 +544,21 @@ def cmd_probe(args: argparse.Namespace) -> int:
     # Discovered Offering by its Offering id, so resolve the keys first
     # (`journal.observation_key_map`) or the entry silently changes
     # nothing.
-    journal_read = read_observations(j_path)
-    observations = resolve_observation_keys(
-        journal_read.observations, observation_key_map(feed=feed, policy=policy)
-    )
-    next_health = reduce(
-        prior=prior_health,
-        outcomes=outcomes,
-        observations=observations,
-        admitted=worklist.admitted,
-        passthrough_auth=frozenset(worklist.skipped_passthrough),
-        now=now,
-    )
-    write_health(h_path, next_health)
-    if journal_read.observations:
-        truncate_processed(j_path, now)
+    try:
+        _fold_into_health_state(
+            home=home,
+            outcomes=outcomes,
+            admitted=worklist.admitted,
+            passthrough_auth=frozenset(worklist.skipped_passthrough),
+            now=now,
+            key_map=observation_key_map(feed=feed, policy=policy),
+        )
+    except LockBusy as busy:
+        print(
+            redact(f"Health State not written: {busy}", mapping),
+            file=sys.stderr,
+        )
+        return 1
 
     print("Results:")
     for target in worklist.targets:
@@ -550,15 +630,18 @@ def build_confirm_probe(*, policy, feed, home: Path | None, mapping: dict[str, s
             transport=transport,
             now=lambda: datetime.now(timezone.utc),
         )
-        next_health = reduce(
-            prior=prior_health,
-            outcomes={key: outcome},
-            observations=[],
-            admitted=frozenset(prior_health.offerings) | {key},
-            passthrough_auth=frozenset({key}) if is_passthrough else frozenset(),
-            now=now,
-        )
-        write_health(h_path, next_health)
+        try:
+            _fold_into_health_state(
+                home=home,
+                outcomes={key: outcome},
+                admitted=frozenset(prior_health.offerings) | {key},
+                passthrough_auth=frozenset({key}) if is_passthrough else frozenset(),
+                now=now,
+                key_map=None,
+            )
+        except LockBusy as busy:
+            print(redact(f"watch: {busy}", mapping))
+            return
         print(redact(f"watch: confirming Probe for {key}: {outcome.bucket}", mapping))
 
     return confirm
@@ -913,22 +996,21 @@ def cmd_run(
     # Offering by its Offering id, so resolve the keys first
     # (`journal.observation_key_map`) or the entry silently changes
     # nothing.
-    j_path = journal_path(home)
-    journal_read = read_observations(j_path)
-    observations = resolve_observation_keys(
-        journal_read.observations, observation_key_map(feed=feed, policy=policy)
-    )
-    next_health = reduce(
-        prior=prior_health,
-        outcomes=outcomes,
-        observations=observations,
-        admitted=worklist.admitted,
-        passthrough_auth=frozenset(worklist.skipped_passthrough),
-        now=now,
-    )
-    write_health(h_path, next_health)
-    if journal_read.observations:
-        truncate_processed(j_path, now)
+    try:
+        next_health = _fold_into_health_state(
+            home=home,
+            outcomes=outcomes,
+            admitted=worklist.admitted,
+            passthrough_auth=frozenset(worklist.skipped_passthrough),
+            now=now,
+            key_map=observation_key_map(feed=feed, policy=policy),
+        )
+    except LockBusy as busy:
+        # Another maintainer is already doing this work. That is not an
+        # error: the tick fires more often than the interval on purpose.
+        _append_tick_skip_line(home, f"another maintainer is running: {busy}", now)
+        print(redact(f"Skipped: {busy}", mapping))
+        return 0
 
     # 3. Plan with the REAL Health State this run just wrote, never a
     # stale one: `cmd_generate` also reads real Health State from disk,
@@ -1121,6 +1203,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Print the worklist and make no network call",
+    )
+    probe_parser.add_argument(
+        "--provider",
+        default=None,
+        help="Probe only this provider. Use it to keep a first live sweep cheap.",
     )
     probe_parser.add_argument(
         "--env", default=None, help="Path to a .env-style file to redact from output"

@@ -47,6 +47,13 @@ The name a client asks the proxy for; litellm's `model_name`. Ours are
 prefixed `claude-`. Distinct from the Offering's `provider_model_id`.
 _Avoid_: model name, alias name
 
+**Health Key**:
+The name under which Health State records an Offering. A Discovered
+Offering's Health Key is its Offering id; a Declared Offering's is its
+Alias, because it has no Feed id. The proxy knows only the Alias, so an
+Observation must be translated to the Health Key before it is folded in.
+_Avoid_: offering key, model key, id
+
 ### The five files
 
 Each has exactly one writer. That rule is the point.
@@ -93,16 +100,39 @@ Excluded. It skips Withheld Offerings, since only a human clears those.
 _Avoid_: tester, checker
 
 **Probe**:
-One attempt to call an Offering. It yields exactly one of three
-outcomes: the Offering answered, it failed, or the attempt was
-Inconclusive.
+One attempt to call an Offering. It yields exactly one of five
+outcomes: Answered, Self-Healing, Needs Operator, Gone, or Inconclusive.
+Each names a consequence, not a cause.
+_Avoid_: test, check
+
+**Answered**:
+The Offering returned a completion a client can read. It clears an
+exclusion.
+_Avoid_: success, passed, ok
+
+**Self-Healing**:
+The Offering is Excluded and retried without asking, because the
+condition passes on its own.
+_Avoid_: failed, transient, retryable
+
+**Needs Operator**:
+The Offering is Excluded and named in the report, because only a human
+decision clears the condition.
+_Avoid_: failed, fatal, error
+
+**Gone**:
+The identifier no longer answers for this account. The Offering is
+Excluded and the report advises removal from Policy. Distinct from the
+Feed's `deprecated` and `retired`, which describe its catalogue and not
+whether a call succeeds.
+_Avoid_: failed, deprecated, retired, removed
 
 **Inconclusive**:
 A Probe that measured nothing usable, because the failure is
 attributable to our own request rate rather than the Offering. It never
 changes Health State. Distinguishing this from a genuine failure is
 what stops the Prober from evicting healthy Offerings.
-_Avoid_: unknown, error, skipped
+_Avoid_: unknown, error, skipped, failed
 
 **Generator**:
 Reads Feed, Policy, and Health State; writes Generated Config.
@@ -133,9 +163,11 @@ _Avoid_: pending, unapproved, quarantined
 
 **Sunsetting**:
 A Discovered Offering the Feed reports as leaving its provider's
-catalogue, and which still answers a Probe. It stays offered, and the
-report names it so the operator can migrate before it stops. The Feed
-gives the warning; the Probe decides whether the Offering still works.
+catalogue, and which our own Health State records as having Answered.
+The Feed's own success record does not count: the Feed observes it with
+the Feed owner's credentials, not ours. It stays offered, and the report
+names it every run so the operator can migrate before it stops. The Feed
+gives the warning; our record decides whether we keep it.
 The two disagree legitimately: a withdrawn identifier commonly serves for
 a grace period.
 _Avoid_: deprecated, retired (those are the Feed's words for its own
