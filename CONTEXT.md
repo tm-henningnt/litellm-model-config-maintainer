@@ -122,3 +122,13 @@ reject it. It is reported, never silently added and never silently
 dropped. Declared Offerings are never Candidates — declaring one is
 already the decision.
 _Avoid_: pending, unapproved, quarantined
+
+**Sunsetting**:
+A Discovered Offering the Feed reports as leaving its provider's
+catalogue, and which still answers a Probe. It stays offered, and the
+report names it so the operator can migrate before it stops. The Feed
+gives the warning; the Probe decides whether the Offering still works.
+The two disagree legitimately: a withdrawn identifier commonly serves for
+a grace period.
+_Avoid_: deprecated, retired (those are the Feed's words for its own
+catalogue, not statements about whether a call succeeds)
