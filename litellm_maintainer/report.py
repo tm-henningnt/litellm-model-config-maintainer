@@ -1,10 +1,10 @@
 """Run report, run log, `status`, and the Feed's profile picks.
 
-Ticket 13 covers three things: a run log line for every run, a
+This module covers three things: a run log line for every run, a
 `status` view of the operator's four Offering states, and a read of
 the Feed's own profile picks. See CONTEXT.md for Withheld, Excluded,
-Candidate and Sunsetting: four different states, and this module keeps
-them apart.
+Candidate and Sunsetting. These are four different states. This module
+keeps them apart.
 
 **Redaction is built into the write path.** `append_run_log` and
 `print_status` are the only functions here that touch a file or a
@@ -37,11 +37,11 @@ def run_log_line(*, now: datetime, report: PlanReport, notification_count: int) 
     """Build one run-log line. Pure: takes values, returns text.
 
     A quiet run — no admitted change, no new Candidate, nothing
-    excluded or gone — still produces a line here, because the
-    operator needs to see the tool ran at all. `notification_count` is
-    the number of notifications this run fired, so a reader can tell a
-    quiet run (0) from a loud one at a glance without re-reading the
-    whole report.
+    excluded or gone — still produces a line here. The operator needs
+    to see the tool ran at all times. `notification_count` is the
+    number of notifications this run fired. A reader can then tell a
+    quiet run (0) from a loud one at a glance, with no need to re-read
+    the whole report.
     """
     return (
         f"{now.isoformat()} run: offered={len(report.admitted)} "
@@ -276,8 +276,8 @@ def _excluded_reason_line(record: OfferingHealth | None) -> str:
     always reads next to the exact Policy key to remove.
     """
     if record is None:
-        return "reason unknown (no Health State record)"
-    reason = record.reason or "unknown"
+        return "no reason recorded (no Health State record)"
+    reason = record.reason or "no reason recorded"
     if record.bucket == GONE:
         return f"{reason}, gone -- remove it from Policy"
     if record.reset_at is None:

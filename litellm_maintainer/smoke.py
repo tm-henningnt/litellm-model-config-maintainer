@@ -9,7 +9,7 @@ unregistered custom handler, a wrong base URL. See `docs/gotchas.md`,
 failing with an auth error through the proxy while a direct call
 succeeds is the exact symptom this check exists to catch.
 
-Follows the shape ticket 12 (`litellm_maintainer.prober`) set: a pure
+Follows the shape `litellm_maintainer.prober` set: a pure
 core plus one injected `transport` and one injected clock, so every
 rule is testable with an injected fake and no real network call.
 `litellm_maintainer.cli` is the only caller that ever supplies a
@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from litellm_maintainer.classify import ANSWERED, Outcome, classify
+from litellm_maintainer.classify import ANSWERED, INCONCLUSIVE, Outcome, classify
 from litellm_maintainer.feed import Feed, Offering
 from litellm_maintainer.naming import alias_for
 from litellm_maintainer.policy import Policy
@@ -83,6 +83,7 @@ _NEVER_SUCCEEDED = datetime.min.replace(tzinfo=timezone.utc)
 STATUS_ANSWERED = "answered"
 STATUS_FAILED = "failed"
 STATUS_UNVERIFIED = "unverified"
+STATUS_INCONCLUSIVE = "inconclusive"
 
 
 @dataclass(frozen=True)
@@ -106,14 +107,25 @@ class SmokeEntry:
 class RuleCheck:
     """One rule's smoke-check result.
 
-    `status` is one of `STATUS_ANSWERED`, `STATUS_FAILED` or
-    `STATUS_UNVERIFIED`. UNVERIFIED states that no healthy Offering
-    existed for this rule, so no call was made at all -- distinct from
-    FAILED, which states a call was made and it did not answer.
-    UNVERIFIED means the check learned nothing; FAILED means it learned
-    something bad. `key` and `alias` name the Offering actually called,
-    or `None` for UNVERIFIED. `detail` is a short description of a
-    non-answered result; pass the rendered line through
+    `status` is one of `STATUS_ANSWERED`, `STATUS_FAILED`,
+    `STATUS_UNVERIFIED` or `STATUS_INCONCLUSIVE`. These name four
+    different things (CONTEXT.md, "Inconclusive"); do not collapse any
+    two of them.
+
+    UNVERIFIED states that no healthy Offering existed for this rule, so
+    no call was made at all. FAILED states a call was made and
+    `classify` read a genuine failure. INCONCLUSIVE states a call was
+    made and `classify` could not read it as either a success or a
+    genuine failure — attributable to our own request rate, not to the
+    Offering. Printing INCONCLUSIVE as FAILED would claim a wiring fault
+    that was never measured; that is the exact distinction that stops
+    the tool evicting a healthy Offering.
+
+    UNVERIFIED and INCONCLUSIVE both mean the check learned nothing
+    useful about the wiring. FAILED means it learned something bad.
+    `key` and `alias` name the Offering actually called, or `None` for
+    UNVERIFIED. `detail` is a short description of a non-answered
+    result; pass the rendered line through
     `litellm_maintainer.redact.redact` before printing it.
     """
 
@@ -141,6 +153,10 @@ class SmokeCheckResult:
     @property
     def unverified(self) -> tuple[RuleCheck, ...]:
         return tuple(c for c in self.checks if c.status == STATUS_UNVERIFIED)
+
+    @property
+    def inconclusive(self) -> tuple[RuleCheck, ...]:
+        return tuple(c for c in self.checks if c.status == STATUS_INCONCLUSIVE)
 
 
 Transport = Callable[[SmokeEntry], TransportResponse]
@@ -242,7 +258,7 @@ def _is_healthy(record: OfferingHealth | None) -> bool:
     healthy: the smoke check must not need a Prober run first. A
     currently Excluded Offering is not healthy -- routing around
     exactly that Offering, in favour of a healthy sibling, is the whole
-    point of picking "the healthiest available" (ticket 14).
+    point of picking "the healthiest available".
     """
     return record is None or not record.excluded
 
@@ -291,14 +307,15 @@ def run_smoke_check(
     """Make one call per distinct translation rule, through `transport`.
 
     Never writes Health State, never refuses a write and never blocks
-    anything: a failure only ever appears in the returned
-    `SmokeCheckResult`. Every non-`answered` `classify` bucket --
-    including `inconclusive` -- reports as FAILED here: this check
-    makes one call with no retry (unlike the Prober, which retries a
-    rate-limit-shaped Inconclusive once), so it cannot itself tell a
-    genuine wiring failure from a transient rate limit on this one
-    call. Either is worth a human look, and neither may change Health
-    State or block a write -- that is `litellm_maintainer.reduce`'s and
+    anything: a result only ever appears in the returned
+    `SmokeCheckResult`. This check makes one call with no retry, unlike
+    the Prober, which retries a rate-limit-shaped Inconclusive once. So
+    a rate-limit-shaped `classify` result reports as INCONCLUSIVE here,
+    never as FAILED. The call measured nothing -- the same distinction
+    that stops the Prober evicting a healthy Offering. Every other
+    non-`answered` bucket reports as FAILED. Either FAILED or
+    INCONCLUSIVE is worth a human look. Neither may change Health State
+    or block a write. That is `litellm_maintainer.reduce`'s and
     `litellm_maintainer.safety`'s job, never this one's.
     """
     checks: list[RuleCheck] = []
@@ -323,7 +340,12 @@ def run_smoke_check(
             transport=response.transport,
             now=at,
         )
-        status = STATUS_ANSWERED if outcome.bucket == ANSWERED else STATUS_FAILED
+        if outcome.bucket == ANSWERED:
+            status = STATUS_ANSWERED
+        elif outcome.bucket == INCONCLUSIVE:
+            status = STATUS_INCONCLUSIVE
+        else:
+            status = STATUS_FAILED
         detail = "" if status == STATUS_ANSWERED else _detail_for(outcome)
         checks.append(
             RuleCheck(
@@ -345,6 +367,8 @@ def format_smoke_line(check: RuleCheck) -> str:
         return f"{check.rule}: UNVERIFIED ({check.detail})"
     if check.status == STATUS_ANSWERED:
         return f"{check.rule}: OK ({check.alias})"
+    if check.status == STATUS_INCONCLUSIVE:
+        return f"{check.rule}: INCONCLUSIVE ({check.alias}) -- {check.detail}"
     return f"{check.rule}: FAILED ({check.alias}) -- {check.detail}"
 
 
@@ -357,12 +381,12 @@ def live_smoke_transport(
     `base_url` (the proxy's own `/v1/chat/completions` endpoint) with
     `Authorization: Bearer <credential>` -- the proxy's own
     `LITELLM_MASTER_KEY`. `litellm_maintainer.cli` resolves `credential`
-    from the environment and passes it in; this function never reads
-    the environment and never hardcodes a credential. The proxy
-    resolves the Offering's own provider credential internally from its
-    own process environment; this function, and this whole check, never
-    sees it (docs/gotchas.md, "The proxy environment can differ from
-    your .env file" -- that gap is exactly what this call is for).
+    from the environment and passes it in. This function never reads
+    the environment and never hardcodes a credential. The proxy itself
+    resolves the Offering's own provider credential, internally, from
+    its own process environment. This function, and this whole check,
+    never see it (docs/gotchas.md, "The proxy environment can differ
+    from your .env file" -- that gap is exactly what this call is for).
     """
     import httpx
 

@@ -322,7 +322,7 @@ def test_generated_opencode_go_entries_match_the_frozen_config_with_one_differen
         assert generated_params["api_key"] == frozen_params["api_key"], model_name
 
 
-def test_the_two_502ing_offerings_stay_withheld(feed, policy, generated_entries):
+def test_the_two_offerings_that_return_gateway_errors_stay_withheld(feed, policy, generated_entries):
     """Both are Withheld in the operator's Policy after consistent 502
     gateway errors.
 

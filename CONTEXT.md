@@ -47,7 +47,7 @@ The name a client asks the proxy for; litellm's `model_name`. Ours are
 prefixed `claude-`. Distinct from the Offering's `provider_model_id`.
 _Avoid_: model name, alias name
 
-### The four files
+### The five files
 
 Each has exactly one writer. That rule is the point.
 
@@ -59,14 +59,15 @@ _Avoid_: config, settings, rules
 
 **Health State**:
 The machine's record of whether each Offering currently answers, and
-when to try again if it does not. Written only by the Prober.
+when to try again if it does not. Written only by the maintainer.
 _Avoid_: status, cache, availability (the Feed already uses
 `availability` for its own claim)
 
 **Observation Journal**:
 An append-only record of failures seen while serving real traffic,
-written by the proxy itself. The Prober reduces it into Health State, so
-real usage informs health without a second writer touching Health State.
+written by the proxy itself. The maintainer reduces it into Health
+State, so real usage informs health without a second writer touching
+Health State.
 _Avoid_: log, events, error log
 
 **Generated Config**:
@@ -75,13 +76,20 @@ Policy admits it and Health State does not exclude it. Written only by
 the Generator.
 _Avoid_: config.yaml (when the distinction from Policy matters)
 
+**Previous-run record**:
+The maintainer's own small record of what the last run offered and
+reported as Candidates, so a notification can tell "added" or "new"
+apart from "unchanged". Written only by the code that calls
+`notify.write_previous_run_state`, once, at the end of a run.
+_Avoid_: cache
+
 ### The tools
 
 **Prober**:
-Calls Offerings to find out whether they work, and writes Health State.
-Its worklist comes from Policy, not from Generated Config, so it can
-still reach an Offering that is currently Excluded. It skips Withheld
-Offerings, since only a human clears those.
+Calls Offerings to find out whether they work. The maintainer folds its
+results into Health State. Its worklist comes from Policy, not from
+Generated Config, so it can still reach an Offering that is currently
+Excluded. It skips Withheld Offerings, since only a human clears those.
 _Avoid_: tester, checker
 
 **Probe**:

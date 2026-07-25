@@ -105,31 +105,31 @@ def due(
     1. A disabled schedule never runs. Nothing overrides this.
     2. An interval that has not elapsed since `last_run_at` does not
        run (`last_run_at` of `None` counts as elapsed: the first run
-       ever has nothing to wait on). This check ALWAYS applies, first,
-       whatever Health State's age is: a launchd tick fires far more
-       often than `schedule.interval_minutes`, and staleness is a
-       reason to run despite a down proxy, never a reason to run
-       before the interval itself has elapsed. Skipping this check
-       would let a stale Health State (which starts stale on every
-       fresh install, since "never recorded" counts as stale) turn
-       every single tick into a full probe sweep — the exact tick
-       storm `docs/gotchas.md` records a provider punishing with
+       ever has nothing to wait on). This check ALWAYS applies first,
+       whatever Health State's age is. A launchd tick fires far more
+       often than `schedule.interval_minutes`. Staleness is a reason to
+       run despite a down proxy. It is never a reason to run before the
+       interval itself has elapsed. Skipping this check would let a
+       stale Health State turn every single tick into a full probe
+       sweep. Health State starts stale on every fresh install, since
+       "never recorded" counts as stale. `docs/gotchas.md` records the
+       exact tick storm this would cause: a provider punishing it with
        `Worker local total request limit reached`.
     3. Health State older than `schedule.maximum_staleness_hours` (or
        never recorded at all) forces a run when Policy requires a
-       running proxy and the proxy is down — the one case the spec
-       names as the staleness rule overriding the proxy requirement
-       (spec-corrections.md, correction 9's neighbour in the "Gate:
-       due" list). Staleness overrides the PROXY requirement only; it
-       never overrides the interval check above.
+       running proxy and the proxy is down. This is the one case the
+       spec names as the staleness rule overriding the proxy
+       requirement (spec-corrections.md, correction 9's neighbour in
+       the "Gate: due" list). Staleness overrides the PROXY requirement
+       only. It never overrides the interval check above.
     4. A down proxy does not run, when `schedule.require_proxy` is
        `True`. It has no effect on the decision when `require_proxy` is
        `False`.
     5. Otherwise the tick runs. It is marked `catch_up` only when
        `schedule.require_proxy` is `True` and the gap since
-       `last_run_at` is at least `CATCH_UP_MULTIPLIER` intervals — a
-       gap that size means the proxy blocked several ticks in a row,
-       not that this one tick merely arrived on time.
+       `last_run_at` is at least `CATCH_UP_MULTIPLIER` intervals. A gap
+       that size means the proxy blocked several ticks in a row. It
+       does not mean this one tick merely arrived on time.
 
     **Why "exactly one" catch-up needs no state of its own.** `due` is
     called fresh on every tick with no memory between calls. The catch-up

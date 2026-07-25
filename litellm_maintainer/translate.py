@@ -10,9 +10,9 @@ your traffic to the wrong vendor", before you add a rule. A wrong
 prefix does not error. It sends the call to a real vendor API under
 the wrong credential, silently.
 
-This module holds one rule table, keyed by provider id. Ticket 06 adds
-rules for more providers by adding table entries. It must not edit the
-rule already written here.
+This module holds one rule table, keyed by provider id. Add a rule for
+a new provider by adding a table entry. Do not edit a rule already
+written here.
 """
 
 from __future__ import annotations

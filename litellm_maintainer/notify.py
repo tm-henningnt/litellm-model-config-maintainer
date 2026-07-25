@@ -13,21 +13,24 @@ parameter), no network. Everything else here — `read_previous_run_state`,
 
 **Where the previous run's state lives, and its one-writer implication.**
 The notifier needs to know what the previous run offered and what it
-reported as Candidates, to tell "added" and "new" apart from
-"unchanged". Neither fact lives in Health State (CONTEXT.md: Health
-State records whether an Offering answers, not whether Policy admits
-it) or in the Generated Config alone (a Declared Offering's Alias
-never changes, so diffing Aliases cannot see a Discovered Offering
-swap places behind one). This module writes its own small file,
-`state/last_report.json`, holding only the previous `admitted` and
-`candidates` id sets. **This file has exactly one writer: the code
-that calls `write_previous_run_state` once, at the end of a run that
-has already computed its `PlanReport`.** Nothing else may write it,
-matching ADR 0001's one-writer rule for every state file this project
-keeps. Health State itself keeps its own one writer, `reduce`
-(`litellm_maintainer.health.write_health`); this module only reads
-Health State records a caller already has in hand, it never writes
-them.
+reported as Candidates. That is how it tells "added" and "new" apart
+from "unchanged". Neither fact lives in Health State: Health State
+records whether an Offering answers, not whether Policy admits it
+(CONTEXT.md). Neither fact lives in the Generated Config alone either.
+A Declared Offering's Alias never changes, so diffing Aliases cannot
+see a Discovered Offering swap places behind one.
+
+This module writes its own small file, `state/last_report.json`. It
+holds only the previous `admitted` and `candidates` id sets. **This
+file has exactly one writer.** That writer is the code that calls
+`write_previous_run_state` once, at the end of a run that has already
+computed its `PlanReport`. Nothing else may write it, matching ADR
+0001's one-writer rule for every state file this project keeps.
+
+The maintainer writes Health State itself, through
+`litellm_maintainer.health.write_health` (ADR 0001). This module only
+reads Health State records a caller already has in hand. It never
+writes them.
 """
 
 from __future__ import annotations
@@ -86,7 +89,7 @@ def detect_events(
     Candidate sets) and `previous_health` (Health State as it stood
     before this run's Probe or reduce) against this run's `admitted`,
     `candidates` and `health`, plus `proxy_ok` (the result of the
-    proxy check ticket 14 owns; pass `True` when this run made none).
+    proxy liveliness check; pass `True` when this run made none).
 
     Fires one message per:
 
@@ -207,7 +210,7 @@ def read_previous_run_state(path: Path) -> PreviousRunState:
 
     A missing or unreadable file reads as an empty `PreviousRunState`
     (the "first run ever" case), never an error: this file is a small
-    convenience cache for notification, not Policy or Health State, and
+    convenience record for notification, not Policy or Health State, and
     losing it only costs one run's worth of "what's new" precision.
     """
     try:

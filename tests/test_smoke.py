@@ -3,7 +3,8 @@
 No test makes a network call. Every test injects a fake transport (a
 callable that returns a recorded `TransportResponse`). Test names use
 the glossary vocabulary from CONTEXT.md and the rule an operator would
-recognise: UNVERIFIED and FAILED are two different things.
+recognise: UNVERIFIED, FAILED and INCONCLUSIVE are three different
+things.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from litellm_maintainer.smoke import (
     SmokeEntry,
     STATUS_ANSWERED,
     STATUS_FAILED,
+    STATUS_INCONCLUSIVE,
     STATUS_UNVERIFIED,
     build_smoke_entries,
     format_smoke_line,
@@ -305,17 +307,17 @@ def test_reversing_the_healthiest_preference_would_call_the_excluded_offering_an
 
 
 # ---------------------------------------------------------------------
-# A quota-dead provider does not fail the wiring check for its rule.
+# An Excluded Offering does not fail the wiring check for its rule.
 # ---------------------------------------------------------------------
 
 
-def test_a_quota_dead_offering_does_not_fail_the_wiring_check_when_a_healthy_sibling_exists():
+def test_an_excluded_offering_does_not_fail_the_wiring_check_when_a_healthy_sibling_exists():
     entries = (
-        SmokeEntry(key="qwen:quota-dead", alias="claude-qwen-dead", rule="qwencloud_token_plan_anthropic[qwencloud-token-plan]"),
+        SmokeEntry(key="qwen:excluded", alias="claude-qwen-excluded", rule="qwencloud_token_plan_anthropic[qwencloud-token-plan]"),
         SmokeEntry(key="qwen:healthy", alias="claude-qwen-healthy", rule="qwencloud_token_plan_anthropic[qwencloud-token-plan]"),
     )
     health = {
-        "qwen:quota-dead": OfferingHealth(excluded=True, reason="quota_exhausted"),
+        "qwen:excluded": OfferingHealth(excluded=True, reason="quota_exhausted"),
         "qwen:healthy": OfferingHealth(excluded=False, last_success_at=NOW),
     }
 
@@ -405,6 +407,41 @@ def test_unverified_and_failed_use_different_words_in_the_rendered_line():
     assert "FAILED" in format_smoke_line(failed)
     assert "UNVERIFIED" not in format_smoke_line(failed)
     assert "FAILED" not in format_smoke_line(unverified)
+
+
+# ---------------------------------------------------------------------
+# An Inconclusive result is not a FAILED result. Collapsing the two is
+# the exact standards violation this fix removes: Inconclusive states
+# the call measured nothing, attributable to our own request rate, not
+# to the Offering (CONTEXT.md, "Inconclusive").
+# ---------------------------------------------------------------------
+
+
+def test_a_rate_limit_with_no_reset_time_reports_inconclusive_not_failed():
+    entries = (SmokeEntry(key="groq:paced", alias="claude-groq-paced", rule="native_prefix[groq]"),)
+
+    def transport(entry: SmokeEntry) -> TransportResponse:
+        # No reset time in the body: `classify` reads this as
+        # `inconclusive`, attributable to our own request rate.
+        return TransportResponse(http_status=429, body={"error": {"message": "rate limit reached"}})
+
+    result = run_smoke_check(entries, health={}, transport=transport, now=lambda: NOW)
+
+    assert len(result.checks) == 1
+    check = result.checks[0]
+    assert check.status == STATUS_INCONCLUSIVE
+    assert check.status != STATUS_FAILED
+    assert result.failed == ()
+    assert result.inconclusive == (check,)
+
+
+def test_inconclusive_and_failed_use_different_words_in_the_rendered_line():
+    inconclusive = RuleCheck(rule="r", status=STATUS_INCONCLUSIVE, alias="claude-r", detail="rate_limited")
+    failed = RuleCheck(rule="r", status=STATUS_FAILED, alias="claude-r", detail="gone")
+    assert "INCONCLUSIVE" in format_smoke_line(inconclusive)
+    assert "FAILED" in format_smoke_line(failed)
+    assert "INCONCLUSIVE" not in format_smoke_line(failed)
+    assert "FAILED" not in format_smoke_line(inconclusive)
 
 
 # ---------------------------------------------------------------------

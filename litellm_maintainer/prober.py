@@ -1,4 +1,4 @@
-"""The Prober: calls Offerings directly and writes Health State.
+"""The Prober: calls Offerings directly to find out whether they work.
 
 See CONTEXT.md, "Prober", "Probe", "Inconclusive", "Withheld", "Excluded"
 and "Passthrough Auth". See `.scratch/maintainer-v1/spec.md`, sections
@@ -137,8 +137,10 @@ def _discovered_admitted(feed: Feed, policy: Policy) -> dict[OfferingKey, Offeri
 
     Mirrors the selection rule in `litellm_maintainer.plan`
     (per-provider mode and pricing, the quality gate, `withheld`). Kept
-    independent of `plan.py` on purpose: ticket 12 is blocked by
-    tickets 04 and 11 only, not by `plan`.
+    independent of `plan.py` on purpose: the Prober's worklist
+    deliberately differs from `plan`'s Selection, since the Prober must
+    still reach an Offering that is currently Excluded, which `plan`
+    leaves out of the Generated Config.
     """
     admitted: dict[OfferingKey, Offering] = {}
     for provider_id, rule in policy.providers.items():
@@ -409,25 +411,60 @@ def format_summary_line(key: OfferingKey, outcome: Outcome, body: Any = None) ->
     return line
 
 
+# Most Offerings speak the OpenAI chat-completions protocol, so a Probe
+# posts to `<base_url>/chat/completions`. The Qwen Token Plan speaks an
+# Anthropic-shaped protocol instead (see
+# `litellm_maintainer.translate.qwencloud_token_plan_anthropic`), so a
+# Probe against it posts to `<base_url>/messages`. Compare `smoke.py`,
+# which posts to `{proxy-base}/v1/chat/completions`.
+_ANTHROPIC_SHAPED_PROVIDERS = frozenset({"qwencloud-token-plan"})
+_OPENAI_COMPLETIONS_PATH = "/chat/completions"
+_ANTHROPIC_MESSAGES_PATH = "/messages"
+
+
+def completions_path_for(provider_id: str) -> str:
+    """Return the completions path a Probe appends, for `provider_id`.
+
+    Most providers speak the OpenAI chat-completions protocol. Return
+    `/chat/completions` for those. The Qwen Token Plan speaks an
+    Anthropic-shaped protocol. Return `/messages` for it.
+    """
+    if provider_id in _ANTHROPIC_SHAPED_PROVIDERS:
+        return _ANTHROPIC_MESSAGES_PATH
+    return _OPENAI_COMPLETIONS_PATH
+
+
+def build_probe_url(base_url: str, provider_id: str) -> str:
+    """Build the full URL a Probe posts to.
+
+    Append the completions path for `provider_id`'s protocol (see
+    `completions_path_for`) to `base_url`. This is pure string work: a
+    test can assert the built URL with no network call.
+    """
+    return base_url.rstrip("/") + completions_path_for(provider_id)
+
+
 def live_transport(
     target: ProbeTarget, *, credential: str | None = None, timeout: float = 15.0
 ) -> TransportResponse:
     """Call a real provider. The orchestrator decides when this runs.
 
-    This function is never invoked by a test and never invoked by
-    `--dry-run`. It builds the tiny probe request (see `PROBE_MESSAGES`,
+    `--dry-run` never calls this function. It builds the tiny probe request (see `PROBE_MESSAGES`,
     `PROBE_MAX_TOKENS`, and the warning at the top of this module about
-    `temperature`) and posts it to the Offering's base URL. `credential`
-    is the bearer token to send; the caller resolves it from the Feed
-    provider's credential hint. A transport-level failure, including a
-    timeout, returns a `TransportResponse` with `transport="timeout"`
-    rather than raising, so `classify` always has something to read.
+    `temperature`) and posts it to the Offering's completions URL (see
+    `build_probe_url`). `credential` is the bearer token to send; the
+    caller resolves it from the Feed provider's credential hint. A
+    transport-level failure, including a timeout, returns a
+    `TransportResponse` with `transport="timeout"` rather than raising,
+    so `classify` always has something to read.
     """
     import httpx
 
     base_url = target.base_url()
     if not base_url:
         return TransportResponse(http_status=None, body=None, transport="timeout")
+
+    url = build_probe_url(base_url, target.provider_id)
 
     headers = {"Content-Type": "application/json"}
     if credential:
@@ -440,7 +477,7 @@ def live_transport(
     }
 
     try:
-        response = httpx.post(base_url, json=payload, headers=headers, timeout=timeout)
+        response = httpx.post(url, json=payload, headers=headers, timeout=timeout)
     except httpx.HTTPError:
         return TransportResponse(http_status=None, body=None, transport="timeout")
 

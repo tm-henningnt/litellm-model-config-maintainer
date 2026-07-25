@@ -43,7 +43,15 @@ REASON_GATEWAY_ERROR = "gateway_error"
 REASON_TIMEOUT = "timeout"
 REASON_IDENTIFIER_GONE = "identifier_gone"
 REASON_MALFORMED_RESPONSE = "malformed_response"
-REASON_UNKNOWN = "unknown"
+# Two different conditions, never one. `REASON_UNMEASURED` names an
+# attempt that measured nothing -- always paired with `INCONCLUSIVE`
+# (CONTEXT.md, "Inconclusive": avoid the word "unknown" for this
+# concept). `REASON_UNRECOGNIZED_FAILURE` names a genuine failure whose
+# specific condition this module does not recognise -- always paired
+# with `NEEDS_OPERATOR`. Conflating the two would call a measurement
+# that never happened a failure, or a real failure a non-event.
+REASON_UNMEASURED = "unmeasured"
+REASON_UNRECOGNIZED_FAILURE = "unrecognized_failure"
 
 REASONS = (
     REASON_ANSWERED,
@@ -55,7 +63,8 @@ REASONS = (
     REASON_TIMEOUT,
     REASON_IDENTIFIER_GONE,
     REASON_MALFORMED_RESPONSE,
-    REASON_UNKNOWN,
+    REASON_UNMEASURED,
+    REASON_UNRECOGNIZED_FAILURE,
 )
 
 
@@ -72,7 +81,7 @@ class Outcome:
 
     bucket: Bucket
     reset_at: datetime | None
-    reason: Reason = REASON_UNKNOWN
+    reason: Reason = REASON_UNMEASURED
 
 
 # A relative delay: "Please retry in 32.368329668s."
@@ -91,7 +100,14 @@ _QUOTA_LIMIT_RE = re.compile(r"limit:\s*(\d+)")
 # `gone` makes the report advise removal from Policy. The bare word
 # "unavailable" was such a word: "temporarily unavailable" matched it.
 # Use the longer phrase that carries the permanence.
-_DEPRECATION_WORDS = ("no longer available", "deprecated", "retired")
+#
+# "deprecated" and "retired" appear here as literal words a real
+# provider message uses. CONTEXT.md reserves those two words for the
+# Feed's own catalogue status, never for a statement about whether a
+# call succeeds -- this list names the call-level outcome
+# `REASON_IDENTIFIER_GONE`, not a catalogue status, even though it
+# matches a message that happens to use the Feed's words.
+_CALL_PERMANENTLY_GONE_WORDS = ("no longer available", "deprecated", "retired")
 _REMOVAL_WORDS = ("unavailable for free", "use this slug instead", "model not found")
 _ENTITLEMENT_WORDS = ("not supported on", "model_not_supported", "invalid model format")
 _QUOTA_WORD = "quota"
@@ -153,7 +169,7 @@ def classify(
         if http_status is None:
             # No status, no body failure, no transport condition. The
             # attempt states nothing.
-            return Outcome(bucket=INCONCLUSIVE, reset_at=None, reason=REASON_UNKNOWN)
+            return Outcome(bucket=INCONCLUSIVE, reset_at=None, reason=REASON_UNMEASURED)
         if _is_malformed_success(http_status, body):
             return Outcome(
                 bucket=NEEDS_OPERATOR, reset_at=None, reason=REASON_MALFORMED_RESPONSE
@@ -163,7 +179,7 @@ def classify(
     message = _extract_message(body)
     lower = message.lower()
 
-    if any(word in lower for word in _DEPRECATION_WORDS) or any(
+    if any(word in lower for word in _CALL_PERMANENTLY_GONE_WORDS) or any(
         word in lower for word in _REMOVAL_WORDS
     ):
         return Outcome(bucket=GONE, reset_at=None, reason=REASON_IDENTIFIER_GONE)
@@ -194,23 +210,29 @@ def classify(
         return Outcome(bucket=SELF_HEALING, reset_at=None, reason=REASON_GATEWAY_ERROR)
 
     if any(word in lower for word in _RATE_LIMIT_WORDS):
-        reset_at = _parse_reset_time(message, now=now)
-        if reset_at is None:
-            # Attributable to our own request rate. The attempt
-            # measured nothing.
-            return Outcome(
-                bucket=INCONCLUSIVE, reset_at=None, reason=REASON_RATE_LIMITED
-            )
-        return Outcome(
-            bucket=SELF_HEALING, reset_at=reset_at, reason=REASON_RATE_LIMITED
-        )
+        return _rate_limit_outcome(message, now=now)
 
     by_status = _classify_by_status(http_status, message, now=now)
     if by_status is not None:
         return by_status
 
     # A failure we do not recognise. The operator must look.
-    return Outcome(bucket=NEEDS_OPERATOR, reset_at=None, reason=REASON_UNKNOWN)
+    return Outcome(bucket=NEEDS_OPERATOR, reset_at=None, reason=REASON_UNRECOGNIZED_FAILURE)
+
+
+def _rate_limit_outcome(message: str, *, now: datetime) -> Outcome:
+    """Build the Outcome for a rate-limit-shaped condition.
+
+    A stated reset time makes this `self_healing`. No stated reset time
+    is attributable to our own request rate; the attempt measured
+    nothing, so it is `inconclusive`. Shared by the message-text rule
+    and the bare-429-status rule in `_classify_by_status`, so the two
+    never drift apart.
+    """
+    reset_at = _parse_reset_time(message, now=now)
+    if reset_at is None:
+        return Outcome(bucket=INCONCLUSIVE, reset_at=None, reason=REASON_RATE_LIMITED)
+    return Outcome(bucket=SELF_HEALING, reset_at=reset_at, reason=REASON_RATE_LIMITED)
 
 
 def _classify_by_status(
@@ -226,16 +248,7 @@ def _classify_by_status(
     if http_status is None:
         return None
     if http_status == _RATE_LIMIT_STATUS:
-        reset_at = _parse_reset_time(message, now=now)
-        if reset_at is None:
-            # Attributable to our own request rate. The attempt
-            # measured nothing.
-            return Outcome(
-                bucket=INCONCLUSIVE, reset_at=None, reason=REASON_RATE_LIMITED
-            )
-        return Outcome(
-            bucket=SELF_HEALING, reset_at=reset_at, reason=REASON_RATE_LIMITED
-        )
+        return _rate_limit_outcome(message, now=now)
     if 500 <= http_status < 600:
         return Outcome(bucket=SELF_HEALING, reset_at=None, reason=REASON_GATEWAY_ERROR)
     if http_status in _OPERATOR_STATUSES:

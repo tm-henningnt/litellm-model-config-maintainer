@@ -36,8 +36,8 @@ Observation already carries a bucket:
 `confirm: Callable[[str], None]` argument instead — one Offering key
 in, and the call settles that Offering's health as a side effect
 (a real Probe, folded into Health State) before returning. The Prober
-must provide a function of that shape. Building it is out of this
-ticket's scope; ticket 12 owns `prober.py`.
+must provide a function of that shape; `cli.build_confirm_probe` is
+that function.
 """
 
 from __future__ import annotations
@@ -200,16 +200,15 @@ def run_watch_command(
 
 # --- CLI wiring -----------------------------------------------------
 #
-# `cli.py` belongs to another ticket's work in progress. The pieces
-# below are self-contained so that ticket can add the `watch`
+# The pieces below are self-contained, so `cli.py` can wire the `watch`
 # subcommand with a two-line change:
 #
 #   watch_parser = subparsers.add_parser("watch", help="Watch the Observation Journal")
 #   litellm_maintainer.watcher.add_watch_arguments(watch_parser)
 #   watch_parser.set_defaults(func=litellm_maintainer.watcher.cmd_watch)
 #
-# Nothing here imports `cli.py`, and `cli.py` need not import anything
-# here except at that one call site.
+# Nothing here imports `cli.py`, and `cli.py` imports this module only
+# at that one call site.
 
 
 def add_watch_arguments(parser: object) -> None:
@@ -226,13 +225,13 @@ def cmd_watch(args: object) -> int:
     """Run the `watch` subcommand: watch the Journal in the foreground.
 
     Build the `confirm` and `run_maintainer` callables and hand them to
-    `run_watch_command`. Defect 4 wired both in for real:
+    `run_watch_command`:
 
     - `confirm` runs one real, confirming Probe for the single Offering
       key and folds it into Health State, via
-      `litellm_maintainer.cli.build_confirm_probe` (ticket 12's
-      `prober.py` now exists; this is the seam it wires into --
-      `JournalWatcher` still never imports the Prober itself).
+      `litellm_maintainer.cli.build_confirm_probe` -- this is the seam
+      `prober.py` wires into; `JournalWatcher` still never imports the
+      Prober itself.
     - `run_maintainer` calls `litellm_maintainer.cli.cmd_run`, never
       `cmd_generate`. `cmd_generate` plans from Health State the
       observation this poll just saw never reached (`cmd_generate`

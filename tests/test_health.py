@@ -7,6 +7,7 @@ atomic write.
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timezone
 
@@ -51,6 +52,36 @@ def test_a_corrupt_health_state_file_reads_as_empty_rather_than_crashing_the_run
     state = read_health(path)
 
     assert state == HealthState(offerings={})
+
+
+def test_one_malformed_record_is_skipped_and_counted_the_rest_survive(tmp_path):
+    path = tmp_path / "health.json"
+    good = OfferingHealth(
+        excluded=False,
+        last_success_at=WHEN,
+        last_attempt_at=WHEN,
+        failure_count=0,
+    )
+    write_health(
+        path,
+        HealthState(
+            offerings={
+                "acme:model-a": good,
+                "acme:model-b": good,
+                "acme:model-c": good,
+            }
+        ),
+    )
+    document = json.loads(path.read_text())
+    document["offerings"]["acme:model-b"] = {"excluded": False}  # no failure_count: KeyError
+    path.write_text(json.dumps(document))
+
+    state = read_health(path)
+
+    assert set(state.offerings) == {"acme:model-a", "acme:model-c"}
+    assert state.offerings["acme:model-a"] == good
+    assert state.offerings["acme:model-c"] == good
+    assert state.skipped_records == 1
 
 
 def test_a_truncated_health_state_file_reads_as_empty(tmp_path):

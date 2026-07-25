@@ -18,6 +18,25 @@ _SK_TOKEN_RE = re.compile(r"sk-[A-Za-z0-9_\-]{10,}")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9_\-\.]{10,}")
 
 
+def parse_dotenv_file(env_path: Path) -> dict[str, str]:
+    """Parse a dotenv-style file into a `NAME -> value` mapping.
+
+    Read `NAME=value` lines. Ignore a blank line and a `#` comment.
+    Strip whitespace from both `NAME` and `value`. Shared by
+    `build_redaction_map` and `litellm_maintainer.cli._credential_resolver`,
+    the two places this project reads `.env.local`.
+    """
+    values: dict[str, str] = {}
+    with open(env_path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            name, value = line.split("=", 1)
+            values[name.strip()] = value.strip()
+    return values
+
+
 def build_redaction_map(env_path: Path | None = None) -> dict[str, str]:
     """Build a map from credential value to a placeholder.
 
@@ -29,17 +48,10 @@ def build_redaction_map(env_path: Path | None = None) -> dict[str, str]:
     mapping: dict[str, str] = {}
     if env_path is None:
         return mapping
-    with open(env_path) as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            name, value = line.split("=", 1)
-            name = name.strip()
-            value = value.strip()
-            if len(value) < MIN_VALUE_LENGTH:
-                continue
-            mapping[value] = f"<REDACTED:{name}>"
+    for name, value in parse_dotenv_file(env_path).items():
+        if len(value) < MIN_VALUE_LENGTH:
+            continue
+        mapping[value] = f"<REDACTED:{name}>"
     return mapping
 
 

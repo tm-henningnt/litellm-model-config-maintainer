@@ -32,11 +32,18 @@ def read_health(path: Path) -> HealthState:
     A missing file reads as an empty Health State, not an error. The
     first run has none.
 
-    A corrupt or truncated file also reads as an empty Health State.
-    Health State is a machine cache the Prober rebuilds every run: a
-    file broken by a killed process or a bad write teaches us nothing
-    a restart from empty does not, and refusing to run over it would be
-    worse than starting over. Never raise here.
+    A file that is not valid JSON at all, or that has no `offerings`
+    mapping, also reads as an empty Health State: `reduce` carries every
+    prior record forward each run, so a file broken this badly by a
+    killed process or a bad write teaches us nothing a restart from
+    empty does not.
+
+    A single bad RECORD inside an otherwise good file is different. Skip
+    it, count it, and keep every record that does parse. One bad record
+    must never discard every good one: it would drop every recorded
+    success and every reset time, force a full Probe sweep, and (since
+    Sunsetting now needs our own success record) drop every Sunsetting
+    Offering too. Never raise here.
     """
     try:
         raw_text = path.read_text()
@@ -45,13 +52,21 @@ def read_health(path: Path) -> HealthState:
 
     try:
         raw = json.loads(raw_text)
-        offerings = {
-            key: _record_from_json(value) for key, value in raw["offerings"].items()
-        }
+        raw_offerings = raw["offerings"]
+        if not isinstance(raw_offerings, dict):
+            raise TypeError("'offerings' is not a mapping")
     except Exception:
         return HealthState(offerings={})
 
-    return HealthState(offerings=offerings)
+    offerings: dict[str, OfferingHealth] = {}
+    skipped = 0
+    for key, value in raw_offerings.items():
+        try:
+            offerings[key] = _record_from_json(value)
+        except Exception:
+            skipped += 1
+
+    return HealthState(offerings=offerings, skipped_records=skipped)
 
 
 def write_health(path: Path, state: HealthState) -> None:

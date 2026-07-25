@@ -5,11 +5,11 @@ Generated Config.
 clock read and no environment read. `now` is a parameter, not a call to
 the clock. See the spec's "Three pure transforms and thin adapters".
 
-This ticket (05) implemented one slice: the baseline filter, Selection
-per the per-provider rule, the quality gate and Candidates, Alias
-naming, and the generic translation rule. Ticket 07 adds the ordinary
-Excluded check and Sunsetting. Later tickets extend this same
-function; they must not change the shape of `PlanResult`.
+`plan` implements the baseline filter, Selection per the per-provider
+rule, the quality gate and Candidates, Alias naming, the generic
+translation rule, the ordinary Excluded check, and Sunsetting. A future
+change may extend this same function; it must not change the shape of
+`PlanResult`.
 """
 
 from __future__ import annotations
@@ -89,10 +89,10 @@ class PlanReport:
     map — the operator wrote its Alias by hand, so it needs no
     derivation to report. This is what makes the Alias of a newly
     admitted Offering visible in the report, so the operator can pin it
-    with an `alias_overrides` entry if they care (ticket 08).
+    with an `alias_overrides` entry if they care.
 
     `pricing_contradictions` lists an Offering the Feed prices `free`
-    while stating a non-zero token rate (ticket 09). Each is treated as
+    while stating a non-zero token rate. Each is treated as
     paid in the Generated Config; the entry here is the report of the
     contradiction, not a refusal. `duplicate_provider_model_ids` lists
     a provider id and model identifier that two or more Offerings in
@@ -127,12 +127,11 @@ class PlanReport:
     and `reason` on the same `health[alias]` record for the detail.
 
     `withheld` lists a Discovered Offering id Policy's `withheld` map
-    names, reached in the Feed this run. Ticket 08's integration review
-    found this gap: `PlanReport` carried no field for it, so a Withheld
-    Offering was reported nowhere and the operator could not tell it
-    apart from a Candidate or an Exclusion. Ticket 13 (`report.py`)
-    reads this field, alongside `policy.withheld[offering_id]` for the
-    reason text, to print the "Withheld" section of `status`.
+    names, reached in the Feed this run. Without this field, a Withheld
+    Offering was reported nowhere; the operator could not tell it apart
+    from a Candidate or an Exclusion. `report.py` reads this field,
+    alongside `policy.withheld[offering_id]` for the reason text, to
+    print the "Withheld" section of `status`.
 
     Correction 10 (spec-corrections.md) found that `withheld` must not
     come from the Selection pipeline: Withheld is an operator decision,
@@ -210,8 +209,10 @@ class PlanResult:
     """The result of `plan`: a config document, a report, and a refusal.
 
     `refusal`, when not `None`, states why `plan` declined to produce a
-    config at all. Ticket 10 fills this in with the safety-gate check;
-    this ticket always returns `None`.
+    config at all: an Alias collision between two Offerings, for
+    example. `litellm_maintainer.safety` applies a separate set of
+    safety-gate refusals (a removal share too large, zero Aliases
+    offered); `plan` itself never raises those.
     """
 
     config: dict[str, Any]
@@ -450,9 +451,9 @@ def plan(
 
     for provider_id, rule in sorted(policy.providers.items()):
         if provider_id not in _translatable_providers():
-            # No translation rule registered for this provider yet.
-            # Ticket 06 adds the remaining rules; until then this
-            # provider contributes nothing rather than raising.
+            # No translation rule registered for this provider. It
+            # contributes nothing rather than raising; see
+            # `litellm_maintainer.translate.TRANSLATION_RULES`.
             continue
 
         provider = feed.providers.get(provider_id)

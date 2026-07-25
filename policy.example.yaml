@@ -15,7 +15,7 @@
 # ─────────────────────────────────────────────────────────────
 # providers
 #
-# One rule per provider. Each rule states a selection `mode`:
+# One entry per provider. Each entry states a selection `mode`:
 #
 #   all:   take every Offering the provider publishes, after the
 #          baseline filter (tool use required; image, audio, video,
@@ -139,7 +139,7 @@ naming:
 # Only a human clears one, by removing its entry here.
 # ─────────────────────────────────────────────────────────────
 withheld:
-  "example-mixed-provider:coder-experimental": "billing terms unclear, re-enable once confirmed"
+  "example-mixed-provider:coder-experimental": "billing terms unclear, clear this entry once confirmed"
 
 # ─────────────────────────────────────────────────────────────
 # declared

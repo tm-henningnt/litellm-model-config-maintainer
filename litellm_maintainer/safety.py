@@ -213,12 +213,12 @@ def detect_envelope_downgrades(
     Correction 5 (spec-corrections.md): a Feed revision can simply stop
     publishing `response_envelope_key` for an Offering that still wraps
     its successful responses. `translate_offering` then falls back to
-    the generic OpenAI-compatible rule on its own, which is correct when
-    the provider truly dropped the envelope and dangerous when the Feed
-    merely stopped saying so — every error still parses, and every
-    SUCCESS starts failing with "provider returned a response with no
-    'choices'" (`docs/gotchas.md`, "Some providers wrap successful
-    responses").
+    the generic OpenAI-compatible rule on its own. That fallback is
+    correct when the provider truly dropped the envelope. It is
+    dangerous when the Feed merely stopped saying so: every error still
+    parses, but every SUCCESS starts failing with "provider returned a
+    response with no 'choices'" (`docs/gotchas.md`, "Some providers wrap
+    successful responses").
 
     Compares the previous Generated Config (read from disk by the
     caller, `None` on a first run) against the config `plan` just

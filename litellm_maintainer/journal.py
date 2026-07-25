@@ -2,9 +2,9 @@
 
 The Observation Journal is an append-only JSON Lines file. The proxy's
 failure callback (`providers/journal_failure_callback.py`) appends one
-line per failed request. The maintainer reads the file, folds its
-entries into Health State through `reduce` (see `reduce.py`), and may
-then shorten the file so it does not grow without bound.
+line per failed request. The maintainer reads the file. It folds the
+file's entries into Health State through `reduce` (see `reduce.py`).
+It may then shorten the file, so the file does not grow without bound.
 
 **Why `.jsonl` outside the config directory is load-bearing.** The
 proxy runs with `--reload`, which watches `*.py`, `.env`, and the
@@ -102,29 +102,31 @@ def read_observations(path: Path) -> JournalRead:
 def truncate_processed(path: Path, upto: datetime) -> int:
     """Remove every Journal entry observed at or before `upto`.
 
-    Call this only after `reduce` has folded those entries into
-    Health State, passing the same `now` `reduce` received as `upto`.
+    Warning: a narrow race can lose one Journal entry. The proxy can
+    append a line at the exact instant this function reads the file. If
+    that write lands after this function's read but before its rename,
+    this function loses that one entry. ADR 0001 ("Considered options")
+    accepts this rare, small window as the price of never taking a lock
+    in the request path.
+
+    Call this only after `reduce` has folded those entries into Health
+    State. Pass the same `now` value `reduce` received as `upto`.
     `reduce` treats an entry timestamped at or before `now` as already
     applied (see `reduce.py`), so this cutoff agrees with that fold.
 
-    Read the file, keep only entries newer than `upto`, and write the
+    Read the file. Keep only entries newer than `upto`. Write the
     survivors back through a temporary file and an atomic rename. A
-    line that fails to parse carries no timestamp to compare, so it is
-    dropped here too; `read_observations` already excluded it from
-    whatever `reduce` folded in, so nothing `reduce` used is lost.
+    line that fails to parse carries no timestamp to compare, so this
+    drops it too. `read_observations` already excluded that line from
+    whatever `reduce` folded in, so this loses nothing `reduce` used.
 
     Return the number of entries removed.
 
     This is the one write the maintainer makes to the Journal, and the
-    only one: it never appends. `append_observation` never keeps a
-    file handle open between calls, so a rename here is safe against
-    the proxy's next append — that append opens the path fresh and
-    lands in whatever file the rename left behind. The narrow
-    remaining risk is a line the proxy is appending at the exact
-    instant this function reads the file: if that write lands after
-    this function's read but before its rename, that one entry is
-    lost. Trading that rare, small window is the price of never taking
-    a lock in the request path (ADR 0001, "Considered options").
+    only one: it never appends. `append_observation` never keeps a file
+    handle open between calls. A rename here is therefore safe against
+    the proxy's next append: that append opens the path fresh and lands
+    in whatever file the rename left behind.
     """
     read = read_observations(path)
     survivors = [obs for obs in read.observations if obs.observed_at > upto]

@@ -4,11 +4,10 @@ See CONTEXT.md, "Alias", and the spec's "Naming" section. `derive_alias`
 holds the mechanical rule. `alias_for` applies it to one Discovered
 Offering, honouring a Policy override first.
 
-Moved here from `litellm_maintainer.policy` by ticket 08. `policy.py`
-re-exports both names, so an existing `from litellm_maintainer.policy
-import derive_alias` still works. Import `Policy` only for type
-checking, to avoid a circular import: `policy.py` imports this module
-at run time.
+Moved here from `litellm_maintainer.policy`. `policy.py` re-exports both
+names, so an existing `from litellm_maintainer.policy import
+derive_alias` still works. Import `Policy` only for type checking, to
+avoid a circular import: `policy.py` imports this module at run time.
 """
 
 from __future__ import annotations

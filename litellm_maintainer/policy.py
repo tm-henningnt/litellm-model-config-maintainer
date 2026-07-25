@@ -24,8 +24,8 @@ import yaml
 
 from litellm_maintainer.naming import alias_for, derive_alias  # noqa: F401
 
-# Ticket 08 moved `derive_alias` and `alias_for` to
-# `litellm_maintainer.naming`. Re-exported here so an existing
+# `derive_alias` and `alias_for` live in `litellm_maintainer.naming`.
+# Re-exported here so an existing
 # `from litellm_maintainer.policy import derive_alias` (or `alias_for`)
 # keeps working. Prefer importing from `naming` in new code.
 

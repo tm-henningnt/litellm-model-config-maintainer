@@ -2,11 +2,13 @@
 
 The operator's intent, the machine's observations, and the litellm config
 all change on different schedules and for different reasons. We split
-them into four files and gave each exactly one writer: Policy is written
+them into five files and gave each exactly one writer: Policy is written
 only by a human, the Observation Journal only by the proxy, Health State
-only by the maintainer, and Generated Config only by the Generator. No
-process ever writes a file another process also writes, so no write can
-clobber another and no file needs locking.
+only by the maintainer, Generated Config only by the Generator, and the
+previous-run record only by the code that calls
+`notify.write_previous_run_state`. No process ever writes a file another
+process also writes, so no write can clobber another and no file needs
+locking.
 
 ## Considered options
 

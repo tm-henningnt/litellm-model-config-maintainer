@@ -38,7 +38,7 @@ from litellm_maintainer.prober import (
     probe_offering,
     probe_offerings,
 )
-from litellm_maintainer.redact import build_redaction_map, redact
+from litellm_maintainer.redact import build_redaction_map, parse_dotenv_file, redact
 from litellm_maintainer.reduce import reduce
 from litellm_maintainer.report import append_run_log, print_status
 from litellm_maintainer.schedule import (
@@ -89,18 +89,29 @@ def _credential_resolver(env_path: Path | None):
     """
     file_values: dict[str, str] = {}
     if env_path is not None and env_path.exists():
-        with open(env_path) as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                name, value = line.split("=", 1)
-                file_values[name.strip()] = value.strip()
+        file_values = parse_dotenv_file(env_path)
 
     def resolver(name: str) -> str | None:
         return os.environ.get(name) or file_values.get(name) or None
 
     return resolver
+
+
+def _report_skipped_health_records(health_state, mapping: dict[str, str]) -> None:
+    """Warn when `read_health` skipped a malformed Health State record.
+
+    Print nothing when `skipped_records` is zero. `read_health` already
+    keeps every good record; this only tells the operator that one
+    record did not parse, so a bad write is worth a look.
+    """
+    if health_state.skipped_records:
+        print(
+            redact(
+                f"Warning: skipped {health_state.skipped_records} malformed "
+                "Health State record(s). Every other record was kept.",
+                mapping,
+            )
+        )
 
 
 def _default_out_path() -> Path:
@@ -250,7 +261,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     no Offering can be Sunsetting yet (spec-corrections.md, correction
     9), so this command warns and names how many Aliases a probe run
     would restore. The real pipeline is probe, then reduce, then plan
-    (ticket 16); a scheduled run must never plan alone.
+    (`run`, below); a scheduled run must never plan alone.
     """
     from litellm_maintainer.paths import health_path
 
@@ -277,6 +288,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         return 1
 
     health_state = read_health(health_path(home))
+    _report_skipped_health_records(health_state, mapping)
     if not health_state.offerings:
         print(
             redact(
@@ -375,6 +387,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
     home = Path(args.home) if args.home else None
     h_path = health_path(home)
     prior_health = read_health(h_path)
+    _report_skipped_health_records(prior_health, mapping)
     j_path = journal_path(home)
 
     worklist = build_worklist(feed=feed, policy=policy, health=prior_health, now=now)
@@ -409,8 +422,8 @@ def cmd_probe(args: argparse.Namespace) -> int:
         now=lambda: datetime.now(timezone.utc),
     )
     # The Observation Journal never reaches Health State unless `reduce`
-    # sees it (ticket 15's whole purpose; ADR 0001: the proxy appends,
-    # the maintainer reads and rotates). Read it fresh every run, fold
+    # sees it (ADR 0001: the proxy appends, the maintainer reads and
+    # rotates). Read it fresh every run, fold
     # it in here, and only then rotate the file -- rotating before
     # `write_health` succeeds would lose an entry no Health State ever
     # recorded.
@@ -436,9 +449,9 @@ def cmd_probe(args: argparse.Namespace) -> int:
 def build_confirm_probe(*, policy, feed, home: Path | None, mapping: dict[str, str]):
     """Build the `confirm` callable `watcher.JournalWatcher` needs.
 
-    Ticket 15's "seam to the Prober": the watcher takes an injected
-    `Callable[[str], None]` and never imports the Prober itself. This is
-    that wiring (defect 4) -- one real, confirming Probe for a single
+    This is the watcher's "seam to the Prober": `watcher.JournalWatcher`
+    takes an injected `Callable[[str], None]` and never imports the
+    Prober itself. This is that wiring (defect 4) -- one real, confirming Probe for a single
     Offering key, folded into Health State before returning, so an
     ambiguous (Inconclusive) Journal entry never changes Health State on
     a Journal entry alone.
@@ -505,9 +518,9 @@ def build_confirm_probe(*, policy, feed, home: Path | None, mapping: dict[str, s
 def cmd_status(args: argparse.Namespace) -> int:
     """Print what is offered, Excluded, Withheld, Sunsetting, and awaiting approval.
 
-    Read-only: makes no network call, writes no file. Ticket 13
-    (`report.py`). Exit 0 on success. Exit 1 when the Policy is
-    invalid or the Feed could not be read, printing why.
+    Read-only: makes no network call, writes no file. See `report.py`.
+    Exit 0 on success. Exit 1 when the Policy is invalid or the Feed
+    could not be read, printing why.
 
     `status` runs `plan` itself, over the Feed and Policy given and the
     Health State already on disk, so the picture it prints is the same
@@ -534,6 +547,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     from litellm_maintainer.paths import health_path
 
     health_state = read_health(health_path(home))
+    _report_skipped_health_records(health_state, mapping)
     now = datetime.now(timezone.utc)
     result = plan(feed=feed, policy=policy, health=health_state.offerings, now=now)
 
@@ -559,10 +573,10 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     real HTTP call per distinct rule to the running proxy, using
     `LITELLM_MASTER_KEY` from the environment.
 
-    Exit 0 whether or not a rule reports FAILED or UNVERIFIED: the
-    smoke check reports loudly, it never refuses a write and never
-    changes Health State (ticket 14). Exit 1 only when the Policy is
-    invalid, printing a message that names the offending key.
+    Exit 0 whether a rule reports FAILED, UNVERIFIED or INCONCLUSIVE:
+    the smoke check reports loudly, it never refuses a write and never
+    changes Health State. Exit 1 only when the Policy is invalid,
+    printing a message that names the offending key.
     """
     env_path = Path(args.env) if args.env else _default_env_path()
     mapping = build_redaction_map(env_path)
@@ -580,6 +594,7 @@ def cmd_smoke(args: argparse.Namespace) -> int:
 
     home = Path(args.home) if args.home else None
     health_state = read_health(health_path(home))
+    _report_skipped_health_records(health_state, mapping)
 
     print(redact(f"{len(grouped)} distinct translation rule(s) to check", mapping))
     for rule in sorted(grouped):
@@ -627,7 +642,7 @@ def cmd_smoke(args: argparse.Namespace) -> int:
 
 # --- run: the scheduled tick ------------------------------------------------
 #
-# Ticket 16. See `litellm_maintainer.schedule` for the pure `due` gate and
+# See `litellm_maintainer.schedule` for the pure `due` gate and
 # `.scratch/maintainer-v1/spec-corrections.md`, correction 9: this command
 # chains probe, reduce, then plan, in that order, and never plans alone.
 # `generate` (above) is a convenience command only; a scheduled run must
@@ -720,7 +735,7 @@ def cmd_run(
     same shared sequence (`_implausible_feed_refusal`,
     `_apply_safety_rail_and_write`), so `generate` and `run` cannot
     drift apart again. The smoke check reports loudly and never blocks
-    the write and never changes Health State (ticket 14); a smoke
+    the write and never changes Health State; a smoke
     failure still surfaces as a notification, through the same
     `proxy_ok` gate `detect_events` already fires on for a failed proxy
     check.
@@ -762,6 +777,7 @@ def cmd_run(
     ensure_instance_dirs(home)
     h_path = health_path(home)
     prior_health = read_health(h_path)
+    _report_skipped_health_records(prior_health, mapping)
     log_path = run_log_path(home)
     last_run_at = _read_last_run_at(log_path)
     age = health_state_age(prior_health.offerings, now=now)
@@ -836,10 +852,10 @@ def cmd_run(
     outcomes = probe_offerings(worklist.targets, pacing=policy.pacing, transport=transport, now=now_fn)
 
     # 2. Reduce the outcomes into Health State, and write it. Fold in
-    # the Observation Journal too (defect 2 / ticket 15's whole
-    # purpose): a failure the proxy recorded must reach Health State,
-    # not just what this tick itself probed. Rotate the Journal only
-    # after `reduce`'s result is safely written, per ADR 0001.
+    # the Observation Journal too: a failure the proxy recorded must
+    # reach Health State, not just what this tick itself probed. Rotate
+    # the Journal only after `reduce`'s result is safely written, per
+    # ADR 0001.
     j_path = journal_path(home)
     journal_read = read_observations(j_path)
     next_health = reduce(
@@ -854,8 +870,12 @@ def cmd_run(
     if journal_read.observations:
         truncate_processed(j_path, now)
 
-    # 3. Plan with the REAL Health State this run just wrote. Never plan
-    # against the empty dict `generate` uses on its own (correction 9).
+    # 3. Plan with the REAL Health State this run just wrote, never a
+    # stale one: `cmd_generate` also reads real Health State from disk,
+    # but reading a run BEFORE probing means Sunsetting cannot yet see
+    # a success this run's own Probe just recorded (correction 9). This
+    # command chains probe, reduce, then plan, so `plan` always sees
+    # this run's Probe results.
     result = plan(feed=feed, policy=policy, health=next_health.offerings, now=now)
 
     # 4. The safety rail, then write, snapshot and prune -- the exact
@@ -880,9 +900,8 @@ def cmd_run(
     # 5. The proxy smoke check: one call per distinct translation rule,
     # through the running proxy, using the Health State this run just
     # wrote to pick the healthiest Offering per rule. Reports loudly,
-    # changes nothing, blocks nothing (ticket 14; defect 5 -- this was
-    # the second safety step `cmd_run` skipped that `cmd_smoke` alone
-    # applied).
+    # changes nothing, blocks nothing (defect 5 -- this was the second
+    # safety step `cmd_run` skipped that `cmd_smoke` alone applied).
     smoke_entries = build_smoke_entries(feed=feed, policy=policy)
     smoke_transport_fn = smoke_transport or functools.partial(
         live_smoke_transport,

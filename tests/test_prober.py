@@ -21,6 +21,7 @@ from litellm_maintainer.policy import Pacing, parse_policy
 from litellm_maintainer.prober import (
     ProbeTarget,
     TransportResponse,
+    build_probe_url,
     build_worklist,
     format_summary_line,
     probe_offering,
@@ -359,3 +360,29 @@ def test_the_printed_summary_redacts_a_credential():
 
     assert "sk-fake1234567890abcdefFAKE" not in printed
     assert "<REDACTED:sk-token>" in printed
+
+
+# ---------------------------------------------------------------------------
+# The live transport builds the completions URL, per protocol. No test here
+# makes a network call: `build_probe_url` is pure string work, asserted
+# directly (defect 1a, spec-corrections.md #12).
+
+
+def test_an_openai_shaped_offering_probes_the_chat_completions_path():
+    url = build_probe_url("https://opencode.ai/zen/go/v1", "opencode-go")
+
+    assert url == "https://opencode.ai/zen/go/v1/chat/completions"
+
+
+def test_a_base_url_with_a_trailing_slash_is_not_doubled():
+    url = build_probe_url("https://opencode.ai/zen/go/v1/", "opencode-go")
+
+    assert url == "https://opencode.ai/zen/go/v1/chat/completions"
+
+
+def test_the_qwen_token_plan_probes_the_anthropic_shaped_messages_path():
+    url = build_probe_url(
+        "https://token-plan.example.invalid/anthropic", "qwencloud-token-plan"
+    )
+
+    assert url == "https://token-plan.example.invalid/anthropic/messages"

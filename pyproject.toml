@@ -19,7 +19,7 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["litellm_maintainer*"]
+include = ["litellm_maintainer*", "providers*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

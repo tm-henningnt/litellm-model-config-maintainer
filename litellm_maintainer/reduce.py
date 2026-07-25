@@ -9,9 +9,10 @@ environment read. The current time is always the `now` parameter.
 See CONTEXT.md for Health State, Excluded, Withheld and Passthrough
 Auth. See `.scratch/maintainer-v1/spec.md`, sections "Failure
 classification", "Recovery does not need a probe" and "Seam 2: reduce".
-Health State is written only by `litellm_maintainer.health.write_health`,
-which is the only writer that ever calls `reduce` and persists its
-result. Nothing else may write that file.
+Health State is written only by the maintainer (ADR 0001), through
+`litellm_maintainer.health.write_health`, the only function that ever
+calls `reduce` and persists its result. Nothing else may write that
+file.
 """
 
 from __future__ import annotations
@@ -88,9 +89,17 @@ class HealthState:
 
     `offerings` maps an Offering key to its `OfferingHealth`. An
     Offering with no entry has never been probed or observed.
+
+    `skipped_records` counts a record `read_health` could not parse.
+    `read_health` (`litellm_maintainer.health`) keeps every record that
+    does parse and only skips the bad one; it never discards the whole
+    file for one bad record. A caller reports a non-zero count to the
+    operator. `reduce`'s own result always carries `0` here: this field
+    is `read_health`'s to set, never `reduce`'s.
     """
 
     offerings: dict[OfferingKey, OfferingHealth] = field(default_factory=dict)
+    skipped_records: int = 0
 
 
 @dataclass(frozen=True)
@@ -102,7 +111,8 @@ class Observation:
     `observed_at` is when the proxy served the request. `outcome` is
     the `classify.Outcome` the proxy's failure callback computed.
 
-    Ticket 15 writes these. This is where it finds the type.
+    `providers/journal_failure_callback.py` writes these. This is where
+    it finds the type.
     """
 
     offering_id: OfferingKey
@@ -124,13 +134,13 @@ def reduce(
     Precedence rule, for an Offering that has both a Probe outcome and
     one or more Journal observations this run: apply every event in
     chronological order, oldest first, with the Probe outcome always
-    last. A Probe outcome carries the timestamp `now`, which is never
-    earlier than a Journal observation's `observed_at`, because a
+    last. A Probe outcome carries the timestamp `now`. That timestamp is
+    never earlier than a Journal observation's `observed_at`, because a
     Journal entry reports something that already happened. The last
-    event applied wins. This lets a Probe, a deliberate and current
-    measurement, confirm or override the Journal entries that made the
-    Prober decide to measure in the first place, while every event
-    still updates `failure_count` and `last_attempt_at` on its way
+    event applied wins. A Probe is a deliberate, current measurement.
+    This order lets a Probe confirm or override the very Journal entries
+    that made the Prober decide to measure in the first place. Every
+    event still updates `failure_count` and `last_attempt_at` on its way
     through.
 
     An Inconclusive outcome leaves the prior record untouched, not even
@@ -141,17 +151,17 @@ def reduce(
     to zero.
 
     A failing outcome (`self_healing`, `needs_operator`, `gone`)
-    Excludes the Offering, unless the Offering is Passthrough Auth and
-    `outcome.reason` is a quota exhaustion or an authentication
-    failure, whatever the bucket. A quota exhaustion carries
-    `self_healing` when the message states a non-zero limit and
-    `needs_operator` when the limit is zero; an authentication failure
-    always carries `needs_operator`. Either belongs to the caller whose
-    credentials failed, not to the Offering, so it is recorded
-    (`reason`, `bucket`, `failure_count`, `last_attempt_at` all update)
-    but `excluded` does not become `True`. Every other reason still
-    Excludes a Passthrough Auth Offering, including a gateway error, a
-    timeout and a rate limit, because those conditions describe the
+    Excludes the Offering. The one exception: the Offering is
+    Passthrough Auth and `outcome.reason` is a quota exhaustion or an
+    authentication failure, whatever the bucket. A quota exhaustion
+    carries `self_healing` when the message states a non-zero limit,
+    and `needs_operator` when the limit is zero. An authentication
+    failure always carries `needs_operator`. Either belongs to the
+    caller whose credentials failed, not to the Offering. So it is
+    recorded (`reason`, `bucket`, `failure_count`, `last_attempt_at` all
+    update), but `excluded` does not become `True`. Every other reason
+    still Excludes a Passthrough Auth Offering, including a gateway
+    error, a timeout and a rate limit. Those conditions describe the
     Offering itself, not one caller's credentials.
 
     An Offering with no event this run, whose prior record is Excluded
