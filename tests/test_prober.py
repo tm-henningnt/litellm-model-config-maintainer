@@ -250,16 +250,27 @@ def test_control_the_same_offering_is_probed_once_its_baseline_fault_is_removed(
 
 def test_the_worklist_for_the_operators_real_policy_is_pinned():
     # A future change to the baseline, or to any other filter, must not
-    # move this count silently. 72 was read from the code, not guessed
-    # (`build_worklist` against `feed-current.json` and the operator's
-    # real Policy, empty Health State).
+    # move these counts silently. Both were read from the code, not
+    # guessed (`build_worklist` against `feed-current.json` and the
+    # operator's real Policy, empty Health State).
+    #
+    # 68, not the earlier 72. On 2026-07-26 the four direct Claude
+    # Declared Offerings were marked Passthrough Auth: the operator
+    # routes a Claude subscription from the client through the proxy,
+    # so the CALLER holds the credential. The Prober must not probe
+    # them — it would measure litellm's fallback to ANTHROPIC_API_KEY,
+    # which is not the credential real traffic uses.
     feed = load_feed(FEED_CURRENT_PATH)
     policy = load_policy(OPERATOR_POLICY_PATH)
     health = HealthState(offerings={})
 
     worklist = build_worklist(feed=feed, policy=policy, health=health, now=NOW)
 
-    assert len(worklist.targets) == 72
+    assert len(worklist.targets) == 68
+    assert len(worklist.skipped_passthrough) == 10
+    assert not [t for t in worklist.targets if t.offering is None], (
+        "every Declared Offering the operator runs is Passthrough Auth"
+    )
 
 
 # ---------------------------------------------------------------------------

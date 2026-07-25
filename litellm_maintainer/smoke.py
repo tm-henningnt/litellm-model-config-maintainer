@@ -105,6 +105,11 @@ class SmokeEntry:
     key: OfferingKey
     alias: str
     rule: str
+    # False when the proxy cannot supply this Offering's credential, so
+    # a call here would measure the wrong thing. Such an entry still
+    # joins its rule's group, so the rule reports UNVERIFIED with the
+    # reason instead of vanishing from the report entirely.
+    callable_by_proxy: bool = True
 
 
 @dataclass(frozen=True)
@@ -246,14 +251,28 @@ def build_smoke_entries(*, feed: Feed, policy: Policy) -> tuple[SmokeEntry, ...]
         rule = f"{_DECLARED_RULE_PREFIX}:{_declared_provider_id(declared)}"
         entries.append(SmokeEntry(key=alias, alias=alias, rule=rule))
 
-    proxy_authenticated = {
-        declared.alias: declared
-        for declared in policy.declared
-        if declared.passthrough_auth and declared.proxy_authenticated
-    }
-    for alias, declared in sorted(proxy_authenticated.items()):
+    # A Passthrough Auth Declared Offering. The proxy can call it only
+    # when it holds the credential itself (`proxy_authenticated`).
+    # Otherwise the caller holds it, and a call under the proxy's own
+    # credential measures the wrong thing.
+    #
+    # Add it EITHER WAY, marking whether the proxy can call it. An entry
+    # the proxy cannot call still puts its rule in the report, as
+    # UNVERIFIED with the reason. Dropping it instead would delete a
+    # whole translation rule from the report, and the operator would
+    # read a clean run while that rule went unchecked.
+    for declared in sorted(policy.declared, key=lambda d: d.alias):
+        if not declared.passthrough_auth:
+            continue
         rule = f"{_DECLARED_RULE_PREFIX}:{_declared_provider_id(declared)}"
-        entries.append(SmokeEntry(key=alias, alias=alias, rule=rule))
+        entries.append(
+            SmokeEntry(
+                key=declared.alias,
+                alias=declared.alias,
+                rule=rule,
+                callable_by_proxy=declared.proxy_authenticated,
+            )
+        )
 
     return tuple(entries)
 
@@ -298,7 +317,8 @@ def pick_healthiest(
     rather than FAILED, so a quota-dead provider never fails a wiring
     check when a healthy sibling exists.
     """
-    healthy = [entry for entry in entries if _is_healthy(health.get(entry.key))]
+    callable_entries = [entry for entry in entries if entry.callable_by_proxy]
+    healthy = [entry for entry in callable_entries if _is_healthy(health.get(entry.key))]
     if not healthy:
         return None
 
@@ -343,12 +363,16 @@ def run_smoke_check(
     for rule, group in sorted(group_by_rule(entries).items()):
         chosen = pick_healthiest(group, health=health)
         if chosen is None:
-            checks.append(
-                RuleCheck(
-                    rule=rule,
-                    status=STATUS_UNVERIFIED,
-                    detail="no healthy Offering available for this rule",
+            if not any(entry.callable_by_proxy for entry in group):
+                detail = (
+                    "every Offering behind this rule is Passthrough Auth: the "
+                    "caller supplies the credential, so a call under the "
+                    "proxy's own credential would measure the wrong thing"
                 )
+            else:
+                detail = "no healthy Offering available for this rule"
+            checks.append(
+                RuleCheck(rule=rule, status=STATUS_UNVERIFIED, detail=detail)
             )
             continue
 

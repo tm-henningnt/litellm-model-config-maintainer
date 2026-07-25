@@ -35,6 +35,10 @@ from litellm_maintainer.smoke import (
 
 NOW = datetime(2026, 7, 25, 12, 0, 0, tzinfo=timezone.utc)
 
+
+def _never_called_transport(entry):
+    raise AssertionError(f"the proxy must not call {entry.alias}")
+
 FEED_CURRENT_PATH = Path(__file__).parent / "fixtures" / "feed-current.json"
 OPERATOR_POLICY_PATH = Path("/Users/hentol/.config/litellm-maintainer/policy.yaml")
 
@@ -569,7 +573,41 @@ def test_a_passthrough_auth_declared_offering_is_never_called():
         ],
     )
     entries = build_smoke_entries(feed=feed, policy=policy)
-    assert entries == ()
+    # It appears, so its rule still reaches the report, but the proxy
+    # must never call it: the caller holds the credential.
+    assert len(entries) == 1
+    assert entries[0].callable_by_proxy is False
+    assert pick_healthiest(entries, health={}) is None
+
+
+def test_a_rule_whose_offerings_are_all_passthrough_reports_unverified_not_missing():
+    """A rule must never vanish from the report.
+
+    Dropping an uncallable entry would delete a whole translation rule,
+    and the operator would read a clean run while that rule went
+    unchecked. The operator's four direct Claude Aliases are exactly
+    this case: the caller supplies the subscription credential.
+    """
+    feed = _feed()
+    policy = _policy(
+        providers={},
+        declared=[
+            {
+                "alias": "claude-passthrough",
+                "litellm_params": {"model": "anthropic/whatever"},
+                "passthrough_auth": True,
+            }
+        ],
+    )
+    entries = build_smoke_entries(feed=feed, policy=policy)
+    result = run_smoke_check(
+        entries, health={}, transport=_never_called_transport, now=lambda: NOW
+    )
+    assert len(result.checks) == 1
+    check = result.checks[0]
+    assert check.status == STATUS_UNVERIFIED
+    assert "Passthrough Auth" in check.detail
+    assert check.status != STATUS_FAILED, "uncallable is not a failure"
 
 
 def test_a_passthrough_auth_declared_offering_with_proxy_authenticated_is_included():
@@ -744,10 +782,11 @@ def test_the_operator_policy_gains_one_smoke_rule_for_the_chatgpt_route():
     assert all(e.alias.startswith("claude-gpt-") for e in chatgpt_entries)
 
 
-def test_removing_proxy_authenticated_from_the_operator_policy_drops_the_rule_count_to_seven():
+def test_removing_proxy_authenticated_from_the_operator_policy_makes_the_rule_uncallable():
     """Mutation check: strip `proxy_authenticated` from every Declared
-    Offering in the operator's real Policy and the ChatGPT rule must
-    disappear, taking the count back to 7.
+    Offering in the operator's real Policy. The ChatGPT rule must stay
+    in the report, because a rule must never vanish, but nothing behind
+    it may be callable any more.
     """
     from dataclasses import replace
 
@@ -759,8 +798,11 @@ def test_removing_proxy_authenticated_from_the_operator_policy_drops_the_rule_co
     entries = build_smoke_entries(feed=feed, policy=policy)
     grouped = group_by_rule(entries)
 
-    assert len(grouped) == 7
-    assert "declared:chatgpt" not in grouped
+    assert "declared:chatgpt" in grouped, "a rule must never vanish from the report"
+    assert not any(e.callable_by_proxy for e in grouped["declared:chatgpt"]), (
+        "without the flag the proxy must not call a Passthrough Auth Offering"
+    )
+    assert pick_healthiest(grouped["declared:chatgpt"], health={}) is None
 
 
 def test_a_reasoning_model_that_emits_no_text_still_reads_as_answered():

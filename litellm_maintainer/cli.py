@@ -747,7 +747,11 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     for rule in sorted(grouped):
         chosen = pick_healthiest(grouped[rule], health=health_state.offerings)
         if chosen is None:
-            print(redact(f"  {rule}: UNVERIFIED (no healthy Offering)", mapping))
+            if not any(entry.callable_by_proxy for entry in grouped[rule]):
+                why = "every Offering is Passthrough Auth, the caller holds the credential"
+            else:
+                why = "no healthy Offering"
+            print(redact(f"  {rule}: UNVERIFIED ({why})", mapping))
         else:
             print(redact(f"  {rule}: would call {chosen.alias}", mapping))
 
