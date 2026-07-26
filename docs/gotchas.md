@@ -188,6 +188,25 @@ verbatim. It also defeats the cost-map lookup: `claude-opus-5[1m]`
 resolves to 200000/64000 through the regex rule above, while
 `claude-opus-5` resolves to 1000000/128000.
 
+### A Stated Limit does not reach this client
+
+Measured 2026-07-26 in Claude Code, against this proxy. One session, two
+Aliases, `/context` read after each:
+
+| Alias asked for | `/context` reports | auto-compact window |
+| --- | --- | --- |
+| `claude-opus-5` | 6.5k / 200k | 200k |
+| `claude-opus-5[1m]` | 21.4k / 1m | none shown |
+
+At both readings the proxy reported `max_input_tokens: 1000000` for
+**both** Aliases. So this client ignores the figure. It reads the Alias
+name and nothing else.
+
+Do not expect a Stated Limit to fix a client's budget. The two are
+independent: a Stated Limit corrects what a listing reports, and a
+Client-Facing Variant corrects what a name-reading client believes. Fix
+both, and test the client itself — the listing proves nothing about it.
+
 ## The proxy environment can differ from your .env file
 
 `load_dotenv()` does not overwrite a variable that already exists in the

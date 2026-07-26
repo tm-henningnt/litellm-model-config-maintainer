@@ -38,22 +38,36 @@ The proxy cannot correct a client's arithmetic. It can only offer a name
 the client reads the way the operator intends. So a Client-Facing
 Variant records the client's reading. It changes nothing about the call.
 
-## The assumption, stated plainly
+## The claim, now measured
 
-This decision rests on one claim. **Claude Code derives its context
-budget from the Alias name, not from an internal table of first-party
-model IDs.** We did not verify that claim before we wrote the Aliases.
+This decision rested on one claim: **Claude Code derives its context
+budget from the Alias name.** We wrote the Aliases before we verified it.
 
-The operator chose to build first and verify at the end. The check is to
-point Claude Code at the proxy with model `claude-opus-5[1m]` and read
-`/context`.
+Measured 2026-07-26, in Claude Code against this proxy. One session, two
+Aliases, `/context` read after each:
 
-If that reading is 1M, this record stands. If it is 200k, the claim is
-false and this record is wrong. Retract it. Remove the three
-Client-Facing Variants and the CONTEXT.md term. Nothing else in the
-Stated Limit work depends on it: ADR 0006 rests only on measured facts.
+| Alias asked for | `/context` reports | auto-compact window |
+| --- | --- | --- |
+| `claude-opus-5` | 6.5k / 200k | 200k |
+| `claude-opus-5[1m]` | 21.4k / 1m | none shown |
+
+The claim holds. The record stands.
+
+The measurement says more than the claim did. At the moment of both
+readings the proxy reported `max_input_tokens: 1000000` for **both**
+Aliases, as `/v1/models` confirmed. Claude Code still budgeted 200k for
+the plain Alias. So it does not read the proxy's Stated Limit at all. It
+reads the Alias name and nothing else.
 
 ## Consequences
+
+The Client-Facing Variant is load-bearing, not a precaution. Without it
+this client cannot be told the window, by any means this proxy has.
+
+A Stated Limit and a Client-Facing Variant fix different things, and
+neither substitutes for the other. ADR 0006 fixes what the proxy reports
+to a caller that reads a listing. This record fixes what a caller that
+reads only names believes. A future client may do either.
 
 Two Aliases that differ only this way must state the same Stated Limit.
 litellm holds one cost-map entry per `litellm_params.model`, so whichever
