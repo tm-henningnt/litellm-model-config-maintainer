@@ -14,7 +14,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "providers"))
 
-from cline_provider import unwrap_or_raise, unwrap_text_or_raise  # noqa: E402
+from cline_provider import (  # noqa: E402
+    _build_payload,
+    _iter_sse_payloads,
+    _stream_chunk,
+    unwrap_or_raise,
+    unwrap_text_or_raise,
+)
 from litellm.llms.custom_llm import CustomLLMError  # noqa: E402
 
 # The audit saw this page from Cloudflare in front of the provider.
@@ -135,3 +141,81 @@ def test_a_success_body_with_no_choices_raises_instead_of_an_empty_response():
         unwrap_or_raise(200, {"data": {"id": "gen-1"}, "success": True})
 
     assert "no 'choices'" in excinfo.value.message
+
+
+# --- Streaming ---------------------------------------------------------
+#
+# Cline wraps a non-streaming body but not a streaming one: with
+# `stream: true` it answers with ordinary OpenAI chunks. These tests
+# assert the translation to litellm's streaming chunk, and the guards
+# that keep a stream terminating.
+
+
+def test_a_content_delta_becomes_text():
+    chunk = _stream_chunk(
+        {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]}
+    )
+    assert chunk["text"] == "ok"
+    assert chunk["is_finished"] is False
+
+
+def test_a_finish_reason_marks_the_chunk_finished():
+    chunk = _stream_chunk(
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+    )
+    assert chunk["is_finished"] is True
+    assert chunk["finish_reason"] == "stop"
+
+
+def test_a_usage_only_chunk_with_no_choices_does_not_raise():
+    """A bare choices[0] ends the stream with no final chunk.
+
+    litellm's own Anthropic adapter carried this defect: the IndexError
+    killed the SSE generator, and the client waited for a message_stop
+    that never arrived.
+    """
+    chunk = _stream_chunk(
+        {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+    )
+    assert chunk["text"] == ""
+    assert chunk["is_finished"] is False
+    assert chunk["usage"] == {"prompt_tokens": 5, "completion_tokens": 2}
+
+
+def test_reasoning_content_is_not_emitted_as_text():
+    """Reasoning is not the answer; emitting it would corrupt the reply."""
+    chunk = _stream_chunk(
+        {"choices": [{"index": 0, "delta": {"reasoning_content": "thinking"}}]}
+    )
+    assert chunk["text"] == ""
+
+
+def test_sse_payloads_stop_at_done():
+    lines = [
+        'data: {"choices": [{"delta": {"content": "a"}}]}',
+        'data: {"choices": [{"delta": {"content": "b"}}]}',
+        "data: [DONE]",
+        'data: {"choices": [{"delta": {"content": "never"}}]}',
+    ]
+    texts = [_stream_chunk(p)["text"] for p in _iter_sse_payloads(lines)]
+    assert texts == ["a", "b"]
+
+
+def test_sse_skips_blank_lines_and_keepalive_comments():
+    lines = ["", ": keep-alive", 'data: {"choices": [{"delta": {"content": "a"}}]}', ""]
+    assert [_stream_chunk(p)["text"] for p in _iter_sse_payloads(lines)] == ["a"]
+
+
+def test_sse_skips_a_data_line_that_is_not_json():
+    lines = ["data: not json at all", 'data: {"choices": [{"delta": {"content": "a"}}]}']
+    assert [_stream_chunk(p)["text"] for p in _iter_sse_payloads(lines)] == ["a"]
+
+
+def test_the_payload_requests_streaming_only_when_asked():
+    assert _build_payload("m", [], {})["stream"] is False
+    assert _build_payload("m", [], {}, stream=True)["stream"] is True
+
+
+def test_a_caller_supplied_stream_flag_never_overrides_the_payload():
+    """`optional_params` can carry litellm's own stream flag; ignore it."""
+    assert _build_payload("m", [], {"stream": True})["stream"] is False

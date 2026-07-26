@@ -38,12 +38,56 @@ from litellm.utils import ModelResponse
 DEFAULT_API_BASE = "https://api.cline.bot/api/v1"
 
 
-def _build_payload(model: str, messages: list, optional_params: dict) -> dict:
-    payload: dict[str, Any] = {"model": model, "messages": messages, "stream": False}
+def _build_payload(model: str, messages: list, optional_params: dict, *, stream: bool = False) -> dict:
+    payload: dict[str, Any] = {"model": model, "messages": messages, "stream": stream}
     for key, value in optional_params.items():
         if value is not None and key != "stream":
             payload[key] = value
     return payload
+
+
+def _stream_chunk(parsed: dict) -> dict[str, Any]:
+    """Translate one upstream SSE chunk into a litellm streaming chunk.
+
+    Cline wraps a non-streaming body but not a streaming one: with
+    `stream: true` it answers with ordinary OpenAI chunks. So this reads
+    the standard shape and never unwraps.
+
+    A chunk may carry usage and no choices. Guard the index: a bare
+    `choices[0]` raises IndexError and ends the stream with no final
+    chunk, which leaves a client waiting.
+    """
+    choices = parsed.get("choices") or []
+    delta = (choices[0].get("delta") or {}) if choices else {}
+    finish_reason = choices[0].get("finish_reason") if choices else None
+    usage = parsed.get("usage")
+    return {
+        # `reasoning_content` is dropped on purpose. It is not the answer,
+        # and litellm's streaming chunk has no field for it.
+        "text": delta.get("content") or "",
+        "tool_use": None,
+        "is_finished": bool(finish_reason),
+        "finish_reason": finish_reason or "",
+        "usage": usage,
+    }
+
+
+def _iter_sse_payloads(lines: Any) -> Any:
+    """Yield each parsed `data:` payload from an SSE body, in order.
+
+    Stops at `[DONE]`. Skips a line that is not JSON: a keep-alive
+    comment is legal in SSE and carries no chunk.
+    """
+    for line in lines:
+        if not line or not line.startswith("data:"):
+            continue
+        body = line[5:].strip()
+        if body == "[DONE]":
+            return
+        try:
+            yield json.loads(body)
+        except json.JSONDecodeError:
+            continue
 
 
 def _error_message(error: Any) -> str:
@@ -222,6 +266,90 @@ class ClineLLM(CustomLLM):
             )
         data = unwrap_text_or_raise(response.status_code, response.text)
         return ModelResponse(**data)
+
+    def streaming(
+        self,
+        model: str,
+        messages: list,
+        api_base: str,
+        custom_prompt_dict: dict,
+        model_response: ModelResponse,
+        print_verbose,
+        encoding,
+        api_key,
+        logging_obj,
+        optional_params: dict,
+        acompletion=None,
+        litellm_params=None,
+        logger_fn=None,
+        headers=None,
+        timeout=None,
+        client=None,
+    ):
+        base = (api_base or DEFAULT_API_BASE).rstrip("/")
+        payload = _build_payload(model, messages, optional_params, stream=True)
+        with httpx.stream(
+            "POST",
+            f"{base}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                **(headers or {}),
+            },
+            json=payload,
+            timeout=timeout or 60,
+        ) as response:
+            if response.status_code >= 400:
+                response.read()
+                raise CustomLLMError(
+                    status_code=_failure_status(response.status_code),
+                    message=_shorten(response.text),
+                )
+            for parsed in _iter_sse_payloads(response.iter_lines()):
+                yield _stream_chunk(parsed)
+
+    async def astreaming(
+        self,
+        model: str,
+        messages: list,
+        api_base: str,
+        custom_prompt_dict: dict,
+        model_response: ModelResponse,
+        print_verbose,
+        encoding,
+        api_key,
+        logging_obj,
+        optional_params: dict,
+        acompletion=None,
+        litellm_params=None,
+        logger_fn=None,
+        headers=None,
+        timeout=None,
+        client=None,
+    ):
+        base = (api_base or DEFAULT_API_BASE).rstrip("/")
+        payload = _build_payload(model, messages, optional_params, stream=True)
+        async with httpx.AsyncClient() as async_client:
+            async with async_client.stream(
+                "POST",
+                f"{base}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                    **(headers or {}),
+                },
+                json=payload,
+                timeout=timeout or 60,
+            ) as response:
+                if response.status_code >= 400:
+                    await response.aread()
+                    raise CustomLLMError(
+                        status_code=_failure_status(response.status_code),
+                        message=_shorten(response.text),
+                    )
+                async for line in response.aiter_lines():
+                    for parsed in _iter_sse_payloads([line]):
+                        yield _stream_chunk(parsed)
 
 
 cline_llm = ClineLLM()
