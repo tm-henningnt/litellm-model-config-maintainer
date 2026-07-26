@@ -207,6 +207,51 @@ independent: a Stated Limit corrects what a listing reports, and a
 Client-Facing Variant corrects what a name-reading client believes. Fix
 both, and test the client itself — the listing proves nothing about it.
 
+## A list-shaped system prompt fails on the ChatGPT backend
+
+Warning: the error names the role, and the role is not the cause. The
+shape of the content is.
+
+Measured 2026-07-27 against a live worker. Four requests, differing only
+in the system message:
+
+| message | result |
+| --- | --- |
+| `{"role": "system", "content": "be terse"}` | 200 |
+| `{"role": "developer", "content": "be terse"}` | 200 |
+| `{"role": "system", "content": [{"type": "text", ...}]}` | 400 |
+| `{"role": "developer", "content": [{"type": "text", ...}]}` | 400 |
+
+Both 400s read `{"detail":"System messages are not allowed"}`. Renaming
+the role does not help, so a role-only fix looks correct and changes
+nothing.
+
+The cause sits in litellm's Responses bridge,
+`completion_extras/litellm_responses_transformation/transformation.py`:
+
+```python
+if role == "system":
+    if isinstance(content, str):
+        instructions = content       # hoisted; no system message is sent
+    else:
+        input_items.append(...)      # stays a message the backend refuses
+```
+
+A string becomes the top-level `instructions` field, so no system message
+reaches the backend at all. A list stays an input message.
+
+Flatten the instruction to a string. Read the `text` of each block and
+join the blocks. Drop a `cache_control` marker, because this backend does
+not read one.
+
+Flatten an instruction role only. A user or assistant turn with
+list-shaped content works, and flattening one would discard an image.
+
+This hides behind a client. Claude Code sends its system prompt as a list
+of content blocks on every request, so every Claude Code call failed while
+a `curl` with a string system prompt succeeded. Test with the shape your
+client sends, not with the simplest shape that works.
+
 ## A hook that discovers its targets from a config file can read the wrong one
 
 Warning: a worker proxy does not serve `config.yaml`. A hook that looks

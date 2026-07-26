@@ -185,3 +185,103 @@ def test_the_top_level_anthropic_system_field_becomes_a_developer_message(
     assert "system" not in data
     assert result["messages"][0] == {"role": "developer", "content": "you are terse"}
     assert result["messages"][1]["role"] == "user"
+
+
+def test_a_list_shaped_system_prompt_is_flattened_to_a_string(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Measured 2026-07-27: the role alone is not enough.
+
+    litellm's Responses bridge turns a string-content system message into
+    the top-level `instructions` field, so no system message reaches the
+    backend. A list-content one stays an input message, and the backend
+    refuses it with `{"detail":"System messages are not allowed"}` — an
+    error that names the role and hides the shape.
+    """
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(CONFIG_YAML)
+    hook = _make_hook(config_path, monkeypatch)
+
+    data = {
+        "model": "claude-gpt-5.6-sol",
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": "and correct"},
+                ],
+            },
+            {"role": "user", "content": "hi"},
+        ],
+    }
+    result = asyncio.run(hook.async_pre_call_hook(None, None, data, "completion"))
+
+    assert result["messages"][0] == {"role": "developer", "content": "be terse\n\nand correct"}
+
+
+def test_a_list_shaped_top_level_system_is_flattened_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Claude Code sends its system prompt this way on every request."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(CONFIG_YAML)
+    hook = _make_hook(config_path, monkeypatch)
+
+    data = {
+        "model": "claude-gpt-5.6-sol",
+        "system": [{"type": "text", "text": "be terse"}],
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    result = asyncio.run(hook.async_pre_call_hook(None, None, data, "completion"))
+
+    assert result["messages"][0] == {"role": "developer", "content": "be terse"}
+
+
+def test_a_user_turn_keeps_its_content_blocks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Flattening a user turn would discard an image. Only an instruction
+    role is flattened, and a list-shaped user turn already works."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(CONFIG_YAML)
+    hook = _make_hook(config_path, monkeypatch)
+
+    blocks = [
+        {"type": "text", "text": "what is this"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+    ]
+    data = {
+        "model": "claude-gpt-5.6-sol",
+        "messages": [{"role": "user", "content": list(blocks)}],
+    }
+    result = asyncio.run(hook.async_pre_call_hook(None, None, data, "completion"))
+
+    assert result["messages"][0]["content"] == blocks
+
+
+def test_an_already_flat_system_prompt_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(CONFIG_YAML)
+    hook = _make_hook(config_path, monkeypatch)
+
+    data = {
+        "model": "claude-gpt-5.6-sol",
+        "messages": [{"role": "system", "content": "be terse"}],
+    }
+    result = asyncio.run(hook.async_pre_call_hook(None, None, data, "completion"))
+
+    assert result["messages"][0] == {"role": "developer", "content": "be terse"}
+
+
+def test_a_block_carrying_no_text_is_skipped_rather_than_stringified():
+    import chatgpt_role_fix
+
+    flatten = chatgpt_role_fix.flatten_instruction_content
+    assert flatten([{"type": "text", "text": "keep"}, {"type": "image_url"}]) == "keep"
+    assert flatten([]) == ""
+    assert flatten(None) == ""
+    assert flatten("plain") == "plain"
+    assert flatten({"type": "text", "text": "one"}) == "one"

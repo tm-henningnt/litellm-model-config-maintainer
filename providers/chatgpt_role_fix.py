@@ -5,13 +5,42 @@ The ChatGPT subscription backend needs the `developer` role. It does not
 accept the `system` role, and litellm does not convert the role for this
 provider. Add this hook to convert it.
 
-The hook does two things to a request for a `chatgpt/` model:
+The hook does three things to a request for a `chatgpt/` model:
 
 1. It moves a top-level Anthropic `system` field into the messages list.
 2. It changes every `system` role to `developer`.
+3. It flattens the content of that instruction to a plain string.
 
 litellm converts between the Anthropic and OpenAI request shapes on its
-own, so no other provider needs this hook. Only the role name is special.
+own, so no other provider needs this hook.
+
+## Warning: the role is not enough. Flatten the content too
+
+Measured 2026-07-27 against a live worker. A system prompt with
+list-shaped content fails, whatever role it carries:
+
+| message | result |
+| --- | --- |
+| `{"role": "system", "content": "be terse"}` | 200 |
+| `{"role": "developer", "content": "be terse"}` | 200 |
+| `{"role": "system", "content": [{"type": "text", ...}]}` | 400 |
+| `{"role": "developer", "content": [{"type": "text", ...}]}` | 400 |
+
+Both 400s read `{"detail":"System messages are not allowed"}`, which names
+the role and hides the real cause.
+
+The cause is in litellm's Responses bridge,
+`completion_extras/litellm_responses_transformation/transformation.py`.
+A `system` message with string content becomes the top-level
+`instructions` field, so no system message reaches the backend at all. A
+`system` message with list content takes the other branch and stays an
+input message, which this backend refuses.
+
+Claude Code always sends its system prompt as a list of content blocks,
+so every Claude Code request failed. A user or assistant turn with
+list-shaped content is fine, so this hook flattens an instruction role
+only. Flattening a user turn would discard an image.
+
 
 ## Why the hook reads the config file
 
@@ -70,6 +99,39 @@ from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 
 PROVIDER_PREFIX = "chatgpt/"
+
+# The roles whose content this hook flattens to a plain string. Only an
+# instruction role: a user or assistant turn keeps its content blocks,
+# because flattening one would discard an image.
+_INSTRUCTION_ROLES = ("system", "developer")
+
+
+def flatten_instruction_content(content: Any) -> str:
+    """One plain string from a system prompt in any shape litellm accepts.
+
+    Reads the `text` of each block and joins them with a blank line. Skips
+    a block that carries no text, because a system prompt carries text and
+    nothing else this backend can use. A `cache_control` marker is
+    dropped: it is an Anthropic concept, and this backend does not read it.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        text = content.get("text")
+        return text if isinstance(text, str) else ""
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n\n".join(part for part in parts if part)
+    return str(content)
 
 
 def _loaded_config_path() -> Optional[str]:
@@ -220,15 +282,21 @@ class ChatGPTSystemRoleFix(CustomLogger):
 
         rewritten: list[Any] = []
         if top_level_system:
-            rewritten.append({"role": "developer", "content": top_level_system})
+            flattened = flatten_instruction_content(top_level_system)
+            if flattened:
+                rewritten.append({"role": "developer", "content": flattened})
 
         for message in messages:
             if not isinstance(message, dict):
                 rewritten.append(message)
                 continue
             updated = dict(message)
-            if updated.get("role") == "system":
+            if updated.get("role") in _INSTRUCTION_ROLES:
                 updated["role"] = "developer"
+                # Flatten the content too. litellm's Responses bridge keeps
+                # a list-shaped instruction as an input message, and this
+                # backend refuses one. A string reaches it intact.
+                updated["content"] = flatten_instruction_content(updated.get("content"))
             rewritten.append(updated)
 
         data["messages"] = rewritten
