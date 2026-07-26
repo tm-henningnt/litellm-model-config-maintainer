@@ -87,6 +87,48 @@ providers:
     translation:
       strip_model_prefix: true
 
+  # A provider selling one roster per subscription edition. The Feed
+  # lists each Offering's editions at
+  # `pricing.subscription.plan_editions`; `plan_edition` names the one
+  # the operator holds, and only an Offering on that roster is admitted.
+  # Selection and the Prober both apply it, so a model the edition
+  # excludes is never written to the config and never probed.
+  #
+  # Ask the operator which edition they hold. It can never be inferred
+  # from the provider id: the Feed publishes ONE provider holding every
+  # edition's models, so filtering by provider alone hands a
+  # narrower-edition subscriber models that answer HTTP 403.
+  #
+  # Warning: an Offering no plan covers publishes no `plan_editions`, so
+  # this filter excludes it. Never set `plan_edition` for a provider
+  # whose catalogue mixes subscription and pay-as-you-go Offerings, or
+  # the pay-as-you-go ones disappear.
+  #
+  # Prefer this to a Withheld list. A hand-written list of the models
+  # your edition lacks goes stale the moment the provider moves one
+  # between editions, and the only symptom is a 403.
+  example-tiered-subscription-provider:
+    mode: all
+    plan_edition: "personal"
+
+  # A provider that wraps a successful response, where the Feed does not
+  # say so. `response_envelope_key` names the wrapper key. The Generator
+  # then routes every Offering of this provider through the
+  # envelope-unwrapping handler, and emits the matching
+  # `custom_provider_map` entry.
+  #
+  # The Feed's own `endpoint.protocol_options.response_envelope_key`
+  # always wins. Set this only for what the Feed omits, and only after a
+  # call measured the wrapper: read the raw body and look for the real
+  # payload under one key, with no top-level `choices`.
+  #
+  # Warning: leave it unset and every SUCCESS on the provider fails with
+  # "provider returned a response with no 'choices'". Errors still look
+  # normal, so the fault hides until a call succeeds.
+  example-wrapping-provider:
+    mode: all
+    response_envelope_key: "data"
+
 # ─────────────────────────────────────────────────────────────
 # quality
 #

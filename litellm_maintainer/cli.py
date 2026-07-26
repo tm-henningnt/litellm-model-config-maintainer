@@ -19,6 +19,7 @@ from litellm_maintainer.deploy import deploy_provider_modules
 from litellm_maintainer.feed import load_feed
 from litellm_maintainer.generate import read_previous_config, write_config
 from litellm_maintainer.health import read_health, write_health
+from litellm_maintainer.litellm_patches import inspect_patches, litellm_source_root
 from litellm_maintainer.lock import LockBusy, maintainer_lock
 from litellm_maintainer.journal import (
     observation_key_map,
@@ -342,7 +343,7 @@ def _apply_safety_rail_and_write(
         )
 
     snapshot_config(out_path, snapshots_dir(home), keep=policy.safety.snapshot_count, now=now)
-    write_config(result.config, out_path)
+    write_config(result.config, out_path, result.annotations)
 
     return 0, new_count, dropped_aliases
 
@@ -1113,6 +1114,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         environ=_credential_environment(env_path),
         proxy_ok=checker(),
         now=datetime.now(timezone.utc),
+        # The proxy usually runs a different litellm from this package's
+        # own, so locate the tree the proxy's own interpreter imports
+        # rather than reading the imported module. `--litellm-path` names
+        # it directly when the automatic lookup cannot.
+        litellm_patches=inspect_patches(
+            Path(args.litellm_path) if args.litellm_path else litellm_source_root()
+        ),
     )
 
     if getattr(args, "json", False):
@@ -2091,6 +2099,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     doctor_parser.add_argument(
         "--home", default=None, help="Instance directory (default: $LITELLM_MAINTAINER_HOME)"
+    )
+    doctor_parser.add_argument(
+        "--litellm-path",
+        default=None,
+        help=(
+            "Path to the litellm package directory the proxy runs, checked for "
+            "the local patches. Found from the 'litellm' executable by default. "
+            "The patch checks pass with a note when it cannot be read."
+        ),
     )
     doctor_parser.add_argument(
         "--proxy-base",

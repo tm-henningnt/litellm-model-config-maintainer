@@ -213,6 +213,23 @@ def _compute_withheld(
 
 
 @dataclass(frozen=True)
+class AliasAnnotation:
+    """What the Generated Config prints above and beside one Alias.
+
+    `group` is the heading this Alias sits under; consecutive Aliases
+    sharing one are printed under a single heading. `note` is the short
+    line beside the Alias, holding what a human scrolling the file wants
+    and YAML does not carry: quality scores, context size, and how the
+    call authenticates.
+
+    Comments carry no meaning to litellm. Nothing reads these back.
+    """
+
+    group: str
+    note: str | None = None
+
+
+@dataclass(frozen=True)
 class PlanResult:
     """The result of `plan`: a config document, a report, and a refusal.
 
@@ -226,6 +243,31 @@ class PlanResult:
     config: dict[str, Any]
     report: PlanReport
     refusal: str | None = None
+    # Per-Alias heading and note for the writer. Comments only: nothing
+    # reads them back, and `render_config` works without them.
+    annotations: dict[str, "AliasAnnotation"] = field(default_factory=dict)
+
+
+def _plan_editions(offering: Offering) -> tuple[str, ...]:
+    """The subscription editions the Feed says include this Offering.
+
+    Read from `pricing.subscription.plan_editions`. An Offering no plan
+    covers publishes none, so this returns an empty tuple and a
+    `plan_edition` filter excludes it: a pay-as-you-go Offering is not on
+    any subscription roster.
+    """
+    subscription = (offering.pricing or {}).get("subscription") or {}
+    editions = subscription.get("plan_editions")
+    if not isinstance(editions, list):
+        return ()
+    return tuple(str(edition) for edition in editions)
+
+
+def _passes_plan_edition(offering: Offering, edition: str | None) -> bool:
+    """Whether `offering` is on the roster of the edition the operator holds."""
+    if edition is None:
+        return True
+    return edition in _plan_editions(offering)
 
 
 def _passes_baseline(offering: Offering) -> bool:
@@ -276,6 +318,7 @@ def _would_pass_selection_ignoring_visibility(
     *,
     allowed_ids: set[str] | None,
     allowed_pricing: set[str] | None,
+    plan_edition: str | None,
     policy: Policy,
 ) -> bool:
     """Whether `offering` would clear every Selection filter but visibility.
@@ -293,6 +336,8 @@ def _would_pass_selection_ignoring_visibility(
     if allowed_ids is not None and offering.id not in allowed_ids:
         return False
     if allowed_pricing is not None and offering.pricing_kind not in allowed_pricing:
+        return False
+    if not _passes_plan_edition(offering, plan_edition):
         return False
     if offering.id in policy.withheld:
         return False
@@ -372,6 +417,7 @@ def plan(
     del now  # not read by this slice; kept for a stable signature
 
     entries: list[dict[str, Any]] = []
+    annotations: dict[str, AliasAnnotation] = {}
     admitted: list[str] = []
     candidates: list[str] = []
     sunsetting: list[str] = []
@@ -446,6 +492,10 @@ def plan(
         if declared.model_info is not None:
             entry["model_info"] = dict(declared.model_info)
         entries.append(entry)
+        annotations[declared.alias] = AliasAnnotation(
+            group=declared.group or "Declared",
+            note=_declared_note(declared),
+        )
         # A Declared Offering IS offered: it reaches the Generated
         # Config verbatim (correction 10). `report.py` prints
         # "(Declared)" for an admitted id absent from `aliases` — see
@@ -515,6 +565,7 @@ def plan(
                         offering,
                         allowed_ids=allowed_ids,
                         allowed_pricing=allowed_pricing,
+                        plan_edition=rule.plan_edition,
                         policy=policy,
                     )
                 ):
@@ -525,6 +576,14 @@ def plan(
             if allowed_ids is not None and offering.id not in allowed_ids:
                 continue
             if allowed_pricing is not None and offering.pricing_kind not in allowed_pricing:
+                continue
+            if not _passes_plan_edition(offering, rule.plan_edition):
+                # The operator's subscription edition does not include
+                # this Offering, so a call on it cannot succeed. Filtered
+                # by Selection, from the Feed's own
+                # `pricing.subscription.plan_editions`, rather than by a
+                # hand-written Withheld line that goes stale when the
+                # roster changes.
                 continue
             if offering.id in policy.withheld:
                 # Reported separately by `_compute_withheld`, read
@@ -588,7 +647,10 @@ def plan(
             override.update(policy.translation_overrides.get(offering.id, {}))
             try:
                 litellm_params = translate_offering(
-                    offering, provider, override=override or None
+                    offering,
+                    provider,
+                    override=override or None,
+                    policy_envelope_key=rule.response_envelope_key,
                 )
             except UnknownProviderError:
                 continue
@@ -601,6 +663,10 @@ def plan(
             if model_info:
                 entry["model_info"] = model_info
             entries.append(entry)
+            annotations[alias] = AliasAnnotation(
+                group=_provider_heading(offering.provider_id, provider),
+                note=_offering_note(offering),
+            )
             admitted.append(offering.id)
             alias_owner[alias] = offering.id
             aliases_by_id[offering.id] = alias
@@ -659,8 +725,71 @@ def plan(
         restorable_by_probe=tuple(restorable_by_probe),
         custom_provider_map_conflict=custom_provider_map_conflict,
     )
-    return PlanResult(config=config, report=report, refusal=None)
+    return PlanResult(config=config, report=report, refusal=None, annotations=annotations)
 
+
+
+def _provider_heading(provider_id: str, provider: Any) -> str:
+    """The heading a Discovered Offering sits under.
+
+    The Feed's own provider name when it publishes one, because that is
+    what a human recognises ("OpenCode Go", not "opencode-go"). Falls
+    back to the provider id, which every Offering has.
+    """
+    name = getattr(provider, "name", None) if provider is not None else None
+    return name or provider_id
+
+
+def _format_context(tokens: Any) -> str | None:
+    """A context window as a human reads it: 1M, 262K, 8192."""
+    if not isinstance(tokens, int) or tokens <= 0:
+        return None
+    if tokens >= 1_000_000 and tokens % 1_000_000 == 0:
+        return f"{tokens // 1_000_000}M ctx"
+    if tokens >= 1000:
+        return f"{round(tokens / 1000)}K ctx"
+    return f"{tokens} ctx"
+
+
+def _offering_note(offering: Offering) -> str | None:
+    """The note beside a Discovered Offering.
+
+    Holds what YAML does not carry and a human scanning the file wants:
+    the three quality scores, then the context window. Returns `None`
+    when the Feed states none of them, so no empty comment is written.
+    """
+    quality = offering.quality or {}
+    scores = [
+        quality.get("coding_score"),
+        quality.get("reasoning_score"),
+        quality.get("agentic_score"),
+    ]
+    parts: list[str] = []
+    if any(isinstance(s, (int, float)) for s in scores):
+        rendered = " / ".join(
+            f"{s:g}" if isinstance(s, (int, float)) else "-" for s in scores
+        )
+        parts.append(f"{rendered} coding/reasoning/agentic")
+    # `Offering` names no `limits` field, so read the Feed record.
+    limits = offering.raw.get("limits") or {}
+    context = _format_context(limits.get("context_tokens"))
+    if context:
+        parts.append(context)
+    return " — ".join(parts) or None
+
+
+def _declared_note(declared: Any) -> str | None:
+    """The note beside a Declared Offering.
+
+    Notes the exception, never the norm. Auth mode is uniform within a
+    group, so the operator's `group` heading carries it once; repeating
+    it per entry only adds noise. `proxy_authenticated` is the unusual
+    case — a Passthrough Auth Offering the proxy authenticates itself —
+    and that is worth naming on the entry it applies to.
+    """
+    if declared.proxy_authenticated:
+        return "the proxy holds this credential itself, not the caller"
+    return None
 
 def _any_entry_uses_envelope_handler(entries: list[dict[str, Any]]) -> bool:
     """Whether any entry's `model` was routed through the envelope handler.

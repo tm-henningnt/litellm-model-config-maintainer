@@ -32,7 +32,8 @@ from litellm_maintainer.reduce import OfferingHealth
 # has no `__init__.py`, so pytest's rootdir import mode makes this a
 # top-level module import, not a package import.
 from test_translate import (
-    CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA,
+    DIRECT_CHATGPT_ALIASES_RETIRED,
+    UNWITHHELD_OPENROUTER_ALIAS,
     HY3_PREVIEW_ALIAS,
     OPENCODE_GO_MOVED_ALIASES,
     RENAMED_ALIASES,
@@ -115,10 +116,10 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
 
     generated = {e["model_name"]: e for e in result.config["model_list"]}
     frozen = _frozen_entries_by_renamed_alias(frozen_config)
-    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS}
+    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
     denied_aliases = personal_plan_denied_aliases(operator_policy)
 
-    assert len(new_aliases) == 13
+    assert len(new_aliases) == 14
     assert len(denied_aliases) == 9
     assert denied_aliases <= set(frozen)
     assert denied_aliases.isdisjoint(new_aliases)
@@ -126,9 +127,17 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
         "a Withheld Alias must never reach the Generated Config"
     )
 
-    assert len(generated) == 78 + 13 - 9
+    # 6 retired (DIRECT_CHATGPT_ALIASES_RETIRED), 1 re-admitted when its
+    # stale Withheld line was pruned (UNWITHHELD_OPENROUTER_ALIAS).
+    assert len(generated) == 78 + 13 - 9 - 6 + 1
     assert new_aliases <= set(generated)
-    assert set(generated) - new_aliases == set(frozen) - denied_aliases, (
+    assert DIRECT_CHATGPT_ALIASES_RETIRED.isdisjoint(set(generated)), (
+        "a retired direct chatgpt/ Alias must never reach the Generated Config"
+    )
+    assert (
+        set(generated) - new_aliases
+        == set(frozen) - denied_aliases - DIRECT_CHATGPT_ALIASES_RETIRED
+    ), (
         "the Alias set itself differs — that would hide a wrong base URL "
         "even if this assertion alone passed, which is why the entry-by-"
         "entry comparison below still runs on every shared Alias"
@@ -150,6 +159,14 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
             assert generated_entry["litellm_params"]["model"] == "openai/hy3-preview"
             continue
 
+        # Re-admitted when its stale Withheld line was pruned, so it is
+        # absent from the frozen config too.
+        if alias == UNWITHHELD_OPENROUTER_ALIAS:
+            assert generated_entry["litellm_params"]["model"] == (
+                "openrouter/qwen/qwen3-coder:free"
+            )
+            continue
+
         frozen_entry = frozen[alias]
 
         # Difference 1: the seven OpenCode Go Aliases move from the
@@ -158,12 +175,12 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
             assert generated_entry["litellm_params"]["model"].startswith("openai/")
             continue
 
-        # Difference 4: the nine Cline Aliases lack the `cline/` handler
-        # prefix because the audited snapshot carries the envelope key
-        # on zero of its 1164 Offerings (correction 5).
-        if alias in CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA:
-            assert not generated_entry["litellm_params"]["model"].startswith("cline/")
-            continue
+        # The nine Cline Aliases were difference 4: they lacked the
+        # `cline/` handler prefix, because the audited snapshot carries
+        # the envelope key on zero of its 1164 Offerings (correction 5).
+        # The operator's `providers.cline.response_envelope_key` supplies
+        # what the snapshot omits, so they now reach the frozen prefix and
+        # fall through to the comparison below like any other Alias.
 
         generated_info = generated_entry.get("model_info", {})
         frozen_info = frozen_entry.get("model_info", {})
@@ -192,12 +209,18 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
     )
 
 
-def test_the_audited_snapshot_has_exactly_four_documented_differences_no_fifth(
+def test_the_audited_snapshot_has_exactly_three_documented_differences_no_fourth(
     feed_audited, operator_policy, frozen_config
 ):
-    """Pin the four difference categories down by name and by count, so
+    """Pin the three difference categories down by name and by count, so
     a future change that widens or narrows any of them fails here
     first, loudly, rather than inside the entry-by-entry test above.
+
+    A fourth category existed: nine Cline Aliases fell back to the
+    generic prefix because the audited snapshot declares no response
+    envelope key. The operator's Policy now declares it, so the Generator
+    reproduces the frozen prefix for those nine. Check 4 below asserts
+    that closure rather than the old gap.
     """
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     generated = {e["model_name"]: e for e in result.config["model_list"]}
@@ -216,7 +239,7 @@ def test_the_audited_snapshot_has_exactly_four_documented_differences_no_fifth(
     cost_injected = {
         alias
         for alias, entry in generated.items()
-        if entry.get("model_info") and not frozen[alias].get("model_info")
+        if alias in frozen and entry.get("model_info") and not frozen[alias].get("model_info")
     }
     assert cost_injected, "expected at least one cost-metadata injection"
     for alias in cost_injected:
@@ -231,16 +254,19 @@ def test_the_audited_snapshot_has_exactly_four_documented_differences_no_fifth(
     for old_name in RENAMED_ALIASES:
         assert old_name not in generated
 
-    # 4. Exactly the nine claude-cline-free-* Aliases lack the handler,
-    # no more and no fewer.
-    assert len(CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA) == 9
+    # 4. Every claude-cline-free-* Alias routes to the unwrapping handler.
+    # The audited snapshot declares the envelope key on no Offering, so
+    # this holds only because the operator's Policy declares it instead
+    # (`providers.cline.response_envelope_key`). Nine Aliases carried the
+    # generic prefix before that declaration existed; none does now.
+    cline_aliases = {a for a in generated if a.startswith("claude-cline-free-")}
+    assert len(cline_aliases) == 9
     cline_gap = {
         alias
-        for alias in generated
-        if alias.startswith("claude-cline-free-")
-        and not generated[alias]["litellm_params"]["model"].startswith("cline/")
+        for alias in cline_aliases
+        if not generated[alias]["litellm_params"]["model"].startswith("cline/")
     }
-    assert cline_gap == CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA
+    assert cline_gap == set()
 
 
 # --- Test 2: the current Feed revision ----------------------------------

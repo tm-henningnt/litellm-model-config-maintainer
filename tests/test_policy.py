@@ -413,6 +413,13 @@ def test_the_operator_policy_reproduces_every_alias_in_the_frozen_config():
             continue
         if offering["id"] in policy.withheld:
             continue
+        # The same subscription-edition filter `plan` applies: only an
+        # Offering whose Feed roster names the operator's edition.
+        if rule.plan_edition is not None:
+            subscription = (offering.get("pricing") or {}).get("subscription") or {}
+            editions = subscription.get("plan_editions")
+            if not isinstance(editions, list) or rule.plan_edition not in editions:
+                continue
         score = offering["quality"]["coding_score"]
         if score is None:
             if offering["id"] not in policy.approved_candidates:
@@ -422,12 +429,29 @@ def test_the_operator_policy_reproduces_every_alias_in_the_frozen_config():
         admitted.append(offering["id"])
 
     declared_aliases = {d.alias for d in policy.declared}
-    discovered_aliases = [a for a in _expected_aliases() if a not in declared_aliases]
-    # 10 direct-Claude/ChatGPT-subscription entries plus the 12 ChatGPT
-    # worker seats added 2026-07-26. None of the 12 is in the frozen
-    # config, so `discovered_aliases` (drawn from the frozen file) is
-    # unaffected by the larger `declared_aliases` set.
-    assert len(declared_aliases) == 22
+    # The 6 retired direct `chatgpt/` Aliases are in the frozen config
+    # and are no longer declared. They were never Discovered either: the
+    # Feed publishes no ChatGPT provider, so no rule can derive them.
+    # Drop them here or they read as Aliases the derivation should have
+    # produced.
+    retired_direct_chatgpt = {
+        "claude-gpt-5.6-sol",
+        "claude-gpt-5.6-terra",
+        "claude-gpt-5.6-luna",
+        "claude-gpt-5.5",
+        "claude-gpt-5.4",
+        "claude-gpt-5.4-mini",
+    }
+    discovered_aliases = [
+        a
+        for a in _expected_aliases()
+        if a not in declared_aliases and a not in retired_direct_chatgpt
+    ]
+    # 4 direct-Claude entries plus the 12 ChatGPT worker seats. The 6
+    # direct `chatgpt/` entries were retired on 2026-07-26; they are in
+    # the frozen config, so `discovered_aliases` (drawn from the frozen
+    # file) must not expect them either.
+    assert len(declared_aliases) == 16
     assert len(discovered_aliases) == 68
 
     # The operator renamed seven Aliases on 2026-07-25, to get one
@@ -457,6 +481,9 @@ def test_the_operator_policy_reproduces_every_alias_in_the_frozen_config():
     # continue` line already drops them from `admitted`; remove them
     # from `expected` too, by name, so the guarantee stays closed rather
     # than an open-ended "and the count moved".
+    # The nine Team-only Offerings the Personal edition denies. They are
+    # in the frozen config (they once worked) and the edition filter now
+    # excludes them, so the expected set must not hold them.
     denied_aliases = personal_plan_denied_aliases(policy)
     assert len(denied_aliases) == 9
     assert denied_aliases <= expected
@@ -468,8 +495,11 @@ def test_the_operator_policy_reproduces_every_alias_in_the_frozen_config():
     # `plan` does. It is unrelated to the ChatGPT-seat change — see its
     # docstring (`HY3_PREVIEW_ALIAS`) in test_translate.py.
     assert "opencode-go:hy3-preview" in admitted
-    assert len(admitted) == 69 - 9
-    expected = expected | {HY3_PREVIEW_ALIAS}
+    # 69 - 9 denied by the Personal edition, + 1 re-admitted when its
+    # stale Withheld line was pruned (openrouter:qwen/qwen3-coder:free,
+    # dropped by the Feed on 2026-07-26 but still in this fixture).
+    assert len(admitted) == 69 - 9 + 1
+    expected = expected | {HY3_PREVIEW_ALIAS, "claude-openrouter-qwen3-coder-free"}
 
     produced = {alias_for(policy, offering_id) for offering_id in admitted}
     assert produced == expected
@@ -479,5 +509,5 @@ def test_the_operator_policy_reproduces_every_alias_in_the_frozen_config():
 
     # Every Alias derives. The override map is empty on purpose.
     assert policy.naming.alias_overrides == {}
-    assert len(admitted) == 69 - 9
-    assert len(produced) == 69 - 9  # no two Offerings share an Alias
+    assert len(admitted) == 69 - 9 + 1
+    assert len(produced) == 69 - 9 + 1  # no two Offerings share an Alias

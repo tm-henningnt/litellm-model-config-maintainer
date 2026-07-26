@@ -15,6 +15,7 @@ import pytest
 
 from litellm_maintainer.doctor import Check, Diagnosis, diagnose, render_text
 from litellm_maintainer.feed import parse_feed
+from litellm_maintainer.litellm_patches import REQUIRED_PATCHES, inspect_patches
 from litellm_maintainer.policy import parse_policy
 from litellm_maintainer.reduce import OfferingHealth
 
@@ -216,3 +217,75 @@ def test_render_text_runs_on_an_empty_and_a_full_diagnosis(policy, feed):
 def test_as_dict_output_is_json_serialisable(policy, feed):
     diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
     json.dumps(diagnosis.as_dict())
+
+
+# --- Local litellm patches ---------------------------------------------
+#
+# Two litellm defects have a local patch, applied to the installed
+# litellm rather than to this repository. `uv tool upgrade litellm`
+# removes both with no other symptom, so `doctor` reads a marker per
+# patch. See `litellm_maintainer.litellm_patches` and `docs/gotchas.md`.
+
+
+def _patched_tree(tmp_path, *, present=(True, True)):
+    """Write a litellm tree carrying each marker, or not."""
+    for (name, relative_path, marker, _remedy), carry in zip(REQUIRED_PATCHES, present):
+        target = tmp_path / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"# stock line\n{marker if carry else '# stock line only'}\n")
+    return tmp_path
+
+
+def test_a_patched_tree_reports_every_patch_present(tmp_path):
+    results = inspect_patches(_patched_tree(tmp_path))
+    assert [r.present for r in results] == [True, True]
+    assert all("carries the patch" in r.detail for r in results)
+
+
+def test_a_stock_tree_reports_every_patch_absent(tmp_path):
+    results = inspect_patches(_patched_tree(tmp_path, present=(False, False)))
+    assert [r.present for r in results] == [False, False]
+
+
+def test_a_tree_missing_the_files_reports_unknown_not_absent(tmp_path):
+    """Unknown must not read as absent; only a read file can say absent."""
+    results = inspect_patches(tmp_path)
+    assert [r.present for r in results] == [None, None]
+
+
+def test_no_located_tree_reports_unknown_for_every_patch():
+    results = inspect_patches(None)
+    assert [r.present for r in results] == [None, None]
+    assert all("not located" in r.detail for r in results)
+
+
+def test_an_absent_patch_fails_the_diagnosis_and_names_a_remedy(policy, feed, tmp_path):
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["litellm_patches"] = inspect_patches(
+        _patched_tree(tmp_path, present=(False, True))
+    )
+    diagnosis = diagnose(**kwargs)
+
+    failed = next(c for c in diagnosis.checks if c.name == "litellm_patch.chatgpt_stream")
+    assert failed.ok is False
+    assert failed.remedy and "gotchas" in failed.remedy
+    assert diagnosis.ok is False
+
+    passed = next(c for c in diagnosis.checks if c.name == "litellm_patch.usage_only_chunk")
+    assert passed.ok is True
+
+
+def test_an_unreadable_tree_does_not_fail_the_diagnosis(policy, feed, tmp_path):
+    """An operator running the proxy elsewhere must not see a failure."""
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["litellm_patches"] = inspect_patches(tmp_path)
+    diagnosis = diagnose(**kwargs)
+    assert diagnosis.ok is True
+    names = {c.name for c in diagnosis.checks}
+    assert "litellm_patch.chatgpt_stream" in names
+
+
+def test_patch_checks_are_absent_when_the_caller_passes_none(policy, feed):
+    """The parameter defaults to (), so existing callers gain no checks."""
+    diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
+    assert not [c for c in diagnosis.checks if c.name.startswith("litellm_patch.")]

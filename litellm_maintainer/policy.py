@@ -64,7 +64,15 @@ REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {
     "feed",
 }
 
-PROVIDER_RULE_KEYS = {"mode", "pricing", "models", "translation", "entitlement"}
+PROVIDER_RULE_KEYS = {
+    "mode",
+    "pricing",
+    "models",
+    "translation",
+    "entitlement",
+    "response_envelope_key",
+    "plan_edition",
+}
 FEED_KEYS = {"url", "credential_env", "maximum_age_hours"}
 
 # The two Entitlement kinds. `per_model` is the default for a provider
@@ -84,6 +92,7 @@ DECLARED_KEYS = {
     "proxy_authenticated",
     "supersedes",
     "model_info",
+    "group",
 }
 PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
 SCHEDULE_KEYS = {"enabled", "interval_minutes", "require_proxy", "maximum_staleness_hours"}
@@ -154,6 +163,24 @@ class ProviderRule:
     or from per-model limits. It changes how the Entitlement view reads a
     set of failures, and nothing else: it never writes Health State and
     never removes an Offering from the Generated Config. See ADR 0004.
+
+    `response_envelope_key` names the key this provider wraps a
+    successful response under, for a provider whose Feed entry declares
+    no `endpoint.protocol_options.response_envelope_key`. The Feed's own
+    declaration always wins; this states what the Feed omits. Leave it
+    unset unless a Probe measured the wrapper. See `docs/gotchas.md`,
+    section "Some providers wrap successful responses".
+
+    `plan_edition` names the subscription edition the operator holds, for
+    a provider that sells one roster per edition. The Feed lists each
+    Offering's editions at `pricing.subscription.plan_editions`, and only
+    an Offering naming this edition is admitted.
+
+    Warning: an Offering no plan covers publishes no `plan_editions`, so
+    this filter excludes it. Never set `plan_edition` for a provider
+    whose catalogue mixes subscription and pay-as-you-go Offerings, or
+    the pay-as-you-go ones disappear. Only the operator knows which
+    edition they hold; it can never be inferred from the provider id.
     """
 
     mode: str
@@ -161,6 +188,8 @@ class ProviderRule:
     models: tuple[str, ...] | None = None
     translation: dict[str, Any] | None = None
     entitlement: str = PER_MODEL
+    response_envelope_key: str | None = None
+    plan_edition: str | None = None
 
 
 @dataclass(frozen=True)
@@ -224,6 +253,13 @@ class DeclaredOffering:
     and the Passthrough Auth exemption in `reduce` still stands.
     Defaults to `False`, so a Policy that never sets it behaves exactly
     as before.
+
+    `group` is the heading the Generated Config prints this Offering
+    under, so a reader scrolling the file can see where one set of
+    Offerings ends and the next begins. It names nothing the code acts
+    on. A Discovered Offering takes its heading from the Feed's provider
+    name instead; only a Declared Offering needs this, because the Feed
+    names no provider for one.
     """
 
     alias: str
@@ -232,6 +268,7 @@ class DeclaredOffering:
     proxy_authenticated: bool = False
     supersedes: str | None = None
     model_info: dict[str, Any] | None = None
+    group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -358,12 +395,24 @@ def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
             f"{sorted(VALID_ENTITLEMENTS)}, got {entitlement!r}"
         )
 
+    plan_edition = raw.get("plan_edition")
+    if plan_edition is not None:
+        plan_edition = _require_str(plan_edition, f"{prefix}.plan_edition")
+
+    envelope_key = raw.get("response_envelope_key")
+    if envelope_key is not None:
+        envelope_key = _require_str(envelope_key, f"{prefix}.response_envelope_key")
+        if not envelope_key:
+            raise PolicyError(f"'{prefix}.response_envelope_key' must not be empty")
+
     return ProviderRule(
         mode=mode,
         pricing=pricing,
         models=models,
         translation=translation,
         entitlement=entitlement,
+        response_envelope_key=envelope_key,
+        plan_edition=plan_edition,
     )
 
 
@@ -467,6 +516,9 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
     model_info = raw.get("model_info")
     if model_info is not None:
         model_info = dict(_require_dict(model_info, f"{prefix}.model_info"))
+    group = raw.get("group")
+    if group is not None:
+        group = _require_str(group, f"{prefix}.group")
     return DeclaredOffering(
         alias=alias,
         litellm_params=dict(litellm_params),
@@ -474,6 +526,7 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
         proxy_authenticated=proxy_authenticated,
         supersedes=supersedes,
         model_info=model_info,
+        group=group,
     )
 
 
@@ -626,6 +679,10 @@ def describe_policy(policy: Policy) -> str:
             detail += f" models={len(rule.models)}"
         if rule.translation:
             detail += " translation=overridden"
+        if rule.response_envelope_key:
+            detail += f" response_envelope_key={rule.response_envelope_key}"
+        if rule.plan_edition:
+            detail += f" plan_edition={rule.plan_edition}"
         lines.append(f"  {provider_id}: {detail}")
 
     lines.append(f"Quality: minimum_coding_score={policy.quality.minimum_coding_score}")

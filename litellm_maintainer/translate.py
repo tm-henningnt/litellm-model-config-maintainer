@@ -188,9 +188,18 @@ def generic_openai_compatible(offering: Offering, provider: Provider | None) -> 
 ENVELOPE_HANDLER_PREFIX = "cline"
 
 
-def _envelope_key(offering: Offering) -> str | None:
+def _envelope_key(offering: Offering, policy_key: str | None = None) -> str | None:
+    """The wrapper key for this Offering, from the Feed or the operator.
+
+    The Feed's own declaration wins. `policy_key` is the operator's
+    `providers.<id>.response_envelope_key`, which states what the Feed
+    omits: a provider can wrap its responses without saying so, and then
+    every SUCCESS on it fails with "no 'choices'". This still never reads
+    `offering.provider_id` — the operator names the provider in Policy,
+    not this module.
+    """
     protocol_options = offering.endpoint.get("protocol_options") or {}
-    return protocol_options.get("response_envelope_key")
+    return protocol_options.get("response_envelope_key") or policy_key
 
 
 def envelope_unwrapping(offering: Offering, provider: Provider | None) -> dict[str, Any]:
@@ -238,18 +247,21 @@ def translate_offering(
     provider: Provider | None,
     *,
     override: dict[str, Any] | None = None,
+    policy_envelope_key: str | None = None,
 ) -> dict[str, Any]:
     """Translate one Offering into litellm `litellm_params`.
 
-    Check `_envelope_key(offering)` first. When it is set, route through
-    `envelope_unwrapping`, regardless of `offering.provider_id`.
-    Otherwise look up the rule for `offering.provider_id` in
-    `TRANSLATION_RULES`. Raise `UnknownProviderError` when no rule is
-    registered. `override`, when given, is Policy's translation
-    override (per-provider, per-Offering, or both merged by the
-    caller): its keys replace the rule's output, key by key.
+    Check `_envelope_key(offering, policy_envelope_key)` first. When it is
+    set, route through `envelope_unwrapping`, regardless of
+    `offering.provider_id`. Otherwise look up the rule for
+    `offering.provider_id` in `TRANSLATION_RULES`. Raise
+    `UnknownProviderError` when no rule is registered. `override`, when
+    given, is Policy's translation override (per-provider, per-Offering,
+    or both merged by the caller): its keys replace the rule's output,
+    key by key. `policy_envelope_key` is the operator's declaration for a
+    provider whose Feed entry omits the wrapper key.
     """
-    if _envelope_key(offering):
+    if _envelope_key(offering, policy_envelope_key):
         params = envelope_unwrapping(offering, provider)
     else:
         rule = TRANSLATION_RULES.get(offering.provider_id)

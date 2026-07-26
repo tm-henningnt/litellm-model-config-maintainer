@@ -131,3 +131,37 @@ it: set a named credential variable, run `fetch` to refresh a stale Feed
 Document, run `probe` to populate an empty Health State, or remove a
 Withheld entry the Feed no longer publishes. Fix the checks in the order
 `doctor` prints them; a later check can depend on an earlier one.
+
+### The local litellm patches
+
+Two checks read the litellm the proxy runs, not this package's own:
+
+```
+[OK] litellm_patch.chatgpt_stream: ... carries the patch.
+[OK] litellm_patch.usage_only_chunk: ... carries the patch.
+```
+
+Both name a defect in litellm's own transform layer. No config setting
+or callback reaches either one, so each is a patch to the installed
+litellm. `docs/gotchas.md` records the reasoning and the exact edit.
+
+Warning: `uv tool upgrade litellm` replaces that tree and removes both
+edits. Nothing else reports the loss. The Generated Config does not
+change, the proxy starts, and `/v1/models` still lists every Alias; the
+models stop answering. Run `doctor` after every litellm upgrade.
+
+`doctor` finds the tree from the `litellm` executable on `PATH`. Name it
+directly when the proxy runs from somewhere else:
+
+```
+litellm-maintainer doctor --litellm-path /path/to/site-packages/litellm
+```
+
+A check that cannot read its file passes, and says so. Only a file read
+without the marker fails.
+
+One false alarm is possible. litellm fixing a defect upstream also
+removes the marker, so a `[FAIL]` means "the patched behaviour is not
+proven present", not "litellm is broken". Read `docs/gotchas.md`, decide
+which case you are in, then either re-apply the patch or remove the
+entry from `REQUIRED_PATCHES` in `litellm_maintainer/litellm_patches.py`.

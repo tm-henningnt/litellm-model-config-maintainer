@@ -449,3 +449,82 @@ def test_editing_one_result_does_not_change_the_next_run(feed, policy):
     assert all(
         declared.litellm_params.get("model") != "poisoned/model" for declared in policy.declared
     )
+
+
+# --- The Generated Config reads as a document, not a dump -------------
+#
+# `render_config` groups `model_list` under a heading per group and puts
+# a note beside each Alias. Comments carry no meaning to litellm, so
+# every test here also asserts the parsed document is unchanged.
+
+
+def _annotated_config():
+    from litellm_maintainer.plan import AliasAnnotation
+
+    config = {
+        "model_list": [
+            {"model_name": "a-one", "litellm_params": {"model": "p/one"}},
+            {"model_name": "a-two", "litellm_params": {"model": "p/two"}},
+            {"model_name": "b-one", "litellm_params": {"model": "q/one"}},
+        ],
+        "general_settings": {"forward_client_headers_to_llm_api": True},
+    }
+    annotations = {
+        "a-one": AliasAnnotation(group="Provider A", note="70.1 / 50.2 / 37.4 — 1M ctx"),
+        "a-two": AliasAnnotation(group="Provider A", note=None),
+        "b-one": AliasAnnotation(group="Provider B", note="256K ctx"),
+    }
+    return config, annotations
+
+
+def test_an_annotated_render_parses_to_the_same_document():
+    config, annotations = _annotated_config()
+    assert yaml.safe_load(render_config(config, annotations)) == config
+
+
+def test_a_heading_is_written_once_per_group_not_once_per_alias():
+    config, annotations = _annotated_config()
+    text = render_config(config, annotations)
+    assert text.count("# Provider A") == 1
+    assert text.count("# Provider B") == 1
+    assert text.index("# Provider A") < text.index("# Provider B")
+
+
+def test_a_note_is_written_beside_its_own_alias():
+    config, annotations = _annotated_config()
+    lines = render_config(config, annotations).splitlines()
+    at = lines.index("  - model_name: a-one")
+    assert lines[at + 1].strip() == "# 70.1 / 50.2 / 37.4 — 1M ctx"
+    # `a-two` carries no note, so its next line is already the params.
+    at_two = lines.index("  - model_name: a-two")
+    assert lines[at_two + 1].strip() == "litellm_params:"
+
+
+def test_every_other_top_level_key_still_renders():
+    config, annotations = _annotated_config()
+    parsed = yaml.safe_load(render_config(config, annotations))
+    assert parsed["general_settings"] == {"forward_client_headers_to_llm_api": True}
+
+
+def test_no_annotations_renders_the_plain_dump():
+    config, _ = _annotated_config()
+    assert render_config(config) == render_config(config, {})
+    assert yaml.safe_load(render_config(config)) == config
+
+
+def test_an_alias_with_no_annotation_still_renders():
+    """A missing annotation must not drop the entry or raise."""
+    config, annotations = _annotated_config()
+    annotations.pop("a-two")
+    parsed = yaml.safe_load(render_config(config, annotations))
+    assert parsed == config
+
+
+def test_write_config_writes_the_annotated_form(tmp_path):
+    config, annotations = _annotated_config()
+    path = tmp_path / "config.yaml"
+    write_config(config, path, annotations)
+    text = path.read_text()
+    assert text.startswith(HEADER)
+    assert "# Provider A" in text
+    assert yaml.safe_load(text) == config

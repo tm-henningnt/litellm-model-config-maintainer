@@ -12,6 +12,7 @@ test writes nothing to either.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,26 +61,6 @@ OPENCODE_GO_MOVED_ALIASES = {
     "claude-opencode-go-qwen3.5-plus",
 }
 
-# The nine `claude-cline-free-*` Aliases. `feed-audited.json` is the
-# audited snapshot: the amendment note in spec.md records that it
-# carries a response envelope key on zero Offerings (356 appear only in
-# the Feed's second revision, `feed-current.json`). Cline's Offerings
-# in the audited snapshot therefore fall back to the generic
-# OpenAI-compatible rule, one `openai/` prefix instead of `cline/`.
-# This is a real, honestly-reported gap in the audited snapshot's data,
-# not a bug: see the "Envelope routing against the audited snapshot"
-# test below, and the ticket 06 report.
-CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA = {
-    "claude-cline-free-nemotron-3-ultra-550b-a55b",
-    "claude-cline-free-gemma-4-31b-it",
-    "claude-cline-free-gemma-4-26b-a4b-it",
-    "claude-cline-free-nemotron-3-super-120b-a12b",
-    "claude-cline-free-north-mini-code",
-    "claude-cline-free-gpt-oss-20b",
-    "claude-cline-free-laguna-m.1",
-    "claude-cline-free-laguna-s-2.1",
-    "claude-cline-free-laguna-xs-2.1",
-}
 
 # The 12 ChatGPT worker-seat Aliases. The operator added these to
 # `policy.yaml` on 2026-07-26, as ordinary Declared Offerings: two local
@@ -101,6 +82,21 @@ SEAT_ALIASES = {
     f"claude-chatgpt{seat}-{model}" for seat in (1, 2) for model in SEAT_MODELS
 }
 
+# The six direct `chatgpt/` Declared Offerings the frozen config held.
+# The operator retired them on 2026-07-26: every ChatGPT model is now
+# reached through a worker seat, so the Policy declares no `chatgpt/`
+# entry at all. They are named here, not folded into "anything else is
+# fine", so re-adding one has to change this set.
+DIRECT_CHATGPT_ALIASES_RETIRED = {f"claude-{model}" for model in SEAT_MODELS}
+
+# `openrouter:qwen/qwen3-coder:free` was a Withheld line: the vendor
+# retired the free slug and a direct call returns 404. The Feed dropped
+# the Offering on 2026-07-26, so `doctor` reported the line as stale and
+# the operator pruned it. Both pinned fixtures still publish the
+# Offering, so planning against either now admits it.
+UNWITHHELD_OPENROUTER_ID = "openrouter:qwen/qwen3-coder:free"
+UNWITHHELD_OPENROUTER_ALIAS = "claude-openrouter-qwen3-coder-free"
+
 # A second, unrelated fact, discovered while measuring the seat change
 # rather than caused by it: the operator's Policy sets
 # `opencode-go: mode: all`. Against `feed-audited.json`,
@@ -117,14 +113,17 @@ HY3_PREVIEW_ALIAS = "claude-opencode-go-hy3-preview"
 # The nine Qwen Token Plan Offerings on the TEAM tier, denied to the
 # operator's PERSONAL plan. Measured 2026-07-26: each returns HTTP 403
 # "Access to model denied. Please make sure you are eligible for using
-# the model." They have never worked and never will on this plan, so
-# the operator's Policy Withholds all nine and states the reason
-# (`policy.yaml`, `withheld`, the "Qwen Token Plan, the PERSONAL tier"
-# comment). Withheld rather than left to Health State, so the Prober
-# does not call all nine on every sweep forever. A CLOSED, named list —
-# never "and anything else denied is fine". The six other Qwen
-# Offerings the operator does have access to are NOT here: they are
-# only out of quota until 2026-07-29T21:45Z and must still be admitted.
+# the model." They have never worked and never will on this plan.
+#
+# The operator Withheld all nine by hand until 2026-07-26. The Feed now
+# publishes each Offering's editions at
+# `pricing.subscription.plan_editions`, so
+# `providers.qwencloud-token-plan.plan_edition: personal` filters them by
+# Selection instead, and no Withheld line names one. These nine are the
+# Team-only roster: still a CLOSED, named list, never "and anything else
+# denied is fine". The six other Qwen Offerings the operator does have
+# access to are NOT here: they are only out of quota until
+# 2026-07-29T21:45Z and must still be admitted.
 PERSONAL_PLAN_DENIED_OFFERING_IDS = (
     "qwencloud-token-plan:MiniMax-M2.5",
     "qwencloud-token-plan:deepseek-v3.2",
@@ -514,13 +513,28 @@ def test_the_custom_provider_map_entry_appears_only_when_an_entry_uses_the_handl
         {"provider": ENVELOPE_HANDLER_PREFIX, "custom_handler": "cline_provider.cline_llm"}
     ]
 
+    # The audited snapshot declares the key on no Offering, but the
+    # operator's Policy declares it for Cline, so the handler is still in
+    # use and the map is still emitted.
     audited_result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
-    # `operator_policy` now carries `proxy_settings.litellm_settings`
-    # (master_key, drop_params, callbacks — the scope-change fixtures),
-    # so `litellm_settings` itself is always present. The rule under
-    # test is narrower: `custom_provider_map` appears only when an entry
-    # uses the envelope handler.
-    assert "custom_provider_map" not in audited_result.config["litellm_settings"]
+    assert audited_result.config["litellm_settings"]["custom_provider_map"] == [
+        {"provider": ENVELOPE_HANDLER_PREFIX, "custom_handler": "cline_provider.cline_llm"}
+    ]
+
+    # Take the operator's declaration away and nothing uses the handler,
+    # so the map disappears. `operator_policy` carries
+    # `proxy_settings.litellm_settings` (master_key, drop_params,
+    # callbacks), so `litellm_settings` itself is always present: the rule
+    # under test is narrower than its presence.
+    no_envelope = dataclasses.replace(
+        operator_policy,
+        providers={
+            provider_id: dataclasses.replace(rule, response_envelope_key=None)
+            for provider_id, rule in operator_policy.providers.items()
+        },
+    )
+    bare_result = plan(feed=feed_audited, policy=no_envelope, health={}, now=NOW)
+    assert "custom_provider_map" not in bare_result.config["litellm_settings"]
 
 
 # --- A Policy translation override -------------------------------------
@@ -576,9 +590,11 @@ def test_declared_offerings_pass_through_verbatim(operator_policy, feed_audited)
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     entries = {e["model_name"]: e for e in result.config["model_list"]}
 
-    # 10 direct-Claude/ChatGPT-subscription entries plus the 12 ChatGPT
-    # worker seats added 2026-07-26 (SEAT_ALIASES).
-    assert len(operator_policy.declared) == 22
+    # 4 direct-Claude entries plus the 12 ChatGPT worker seats
+    # (SEAT_ALIASES). The 6 direct `chatgpt/` entries were retired: see
+    # DIRECT_CHATGPT_ALIASES_RETIRED.
+    assert len(operator_policy.declared) == 16
+    assert not [d for d in operator_policy.declared if d.litellm_params["model"].startswith("chatgpt/")]
     for declared in operator_policy.declared:
         entry = entries[declared.alias]
         # The whole `litellm_params` mapping, not only `model`: a
@@ -642,22 +658,20 @@ def test_the_operator_policy_reproduces_78_aliases_with_four_differences_and_fou
        removals, named explicitly here — never an open-ended "and
        anything else is fine".
 
-    A fifth, honestly-reported gap remains, tracked separately by
-    `test_envelope_routing_against_the_audited_snapshot_has_no_data_to_act_on`
-    above and excluded from this test's field comparison: the nine
-    `claude-cline-free-*` Aliases in
-    `CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA` generate with an
-    `openai/` prefix instead of `cline/`, because the audited snapshot
-    carries no response envelope key for any Offering at all (see that
-    test). This is a property of the pinned fixture's data, not of the
-    translation rule — the rule is proven correct against
-    `feed-current.json` above.
+    A fifth gap used to remain and no longer does: the nine
+    `claude-cline-free-*` Aliases generated an `openai/` prefix instead of
+    `cline/`, because the audited snapshot carries no response envelope
+    key for any Offering at all. The operator's
+    `providers.cline.response_envelope_key` supplies what the snapshot
+    omits, so those nine now reproduce the frozen prefix and this test
+    compares them like any other Alias.
 
     On top of the 78, 13 new Aliases appear (the 12 ChatGPT worker-seat
     Declared Offerings in `SEAT_ALIASES`, added 2026-07-26, and one
-    newly-admitted Discovered Offering, `HY3_PREVIEW_ALIAS`) and 9 are
-    withdrawn (the nine Withheld Qwen Token Plan Aliases), for a net
-    count of 78 + 13 - 9 = 82.
+    newly-admitted Discovered Offering, `HY3_PREVIEW_ALIAS`), 9 are
+    withdrawn (the nine Withheld Qwen Token Plan Aliases) and 6 are
+    retired (`DIRECT_CHATGPT_ALIASES_RETIRED`), for a net count of
+    78 + 13 - 9 - 6 = 76.
     """
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     generated = {e["model_name"]: e["litellm_params"] for e in result.config["model_list"]}
@@ -666,39 +680,46 @@ def test_the_operator_policy_reproduces_78_aliases_with_four_differences_and_fou
     for old_name, new_name in RENAMED_ALIASES.items():
         frozen[new_name] = frozen.pop(old_name)
 
-    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS}
+    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
     denied_aliases = personal_plan_denied_aliases(operator_policy)
-    assert len(new_aliases) == 13
+    retired = DIRECT_CHATGPT_ALIASES_RETIRED
+    assert len(new_aliases) == 14
     assert len(denied_aliases) == 9
-    # The nine denied Aliases were reproduced in the frozen config (they
-    # once worked); the entry-by-entry comparison below must not expect
-    # them any more.
+    assert len(retired) == 6
+    # The denied and the retired Aliases were both reproduced in the
+    # frozen config (they once worked, and the operator once declared
+    # them); the entry-by-entry comparison below must not expect either.
     assert denied_aliases <= set(frozen)
+    assert retired <= set(frozen)
     assert denied_aliases.isdisjoint(new_aliases)
+    assert retired.isdisjoint(new_aliases)
 
-    assert len(generated) == 78 + 13 - 9
+    assert len(generated) == 78 + 13 - 9 - 6 + 1  # +1: UNWITHHELD_OPENROUTER_ALIAS
     assert new_aliases <= set(generated)
     assert denied_aliases.isdisjoint(set(generated))
-    assert set(generated) - new_aliases == set(frozen) - denied_aliases
+    assert retired.isdisjoint(set(generated))
+    assert set(generated) - new_aliases == set(frozen) - denied_aliases - retired
 
     for model_name, generated_params in generated.items():
         if model_name in new_aliases:
             continue
         if model_name in OPENCODE_GO_MOVED_ALIASES:
             continue
-        if model_name in CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA:
-            continue
         frozen_params = frozen[model_name]
         assert generated_params.get("model") == frozen_params.get("model"), model_name
         assert generated_params.get("api_base") == frozen_params.get("api_base"), model_name
 
 
-def test_the_cline_gap_is_exactly_the_nine_affected_aliases_no_more_no_fewer(
+def test_no_alias_translates_to_a_different_model_than_the_frozen_config(
     feed_audited, operator_policy, frozen_config
 ):
-    """Pin down the fourth gap precisely, so a future change to
-    `translate.py` cannot silently widen or narrow it without failing a
-    test.
+    """No Alias may differ from the frozen config in its `model`.
+
+    Nine Cline Aliases used to differ: the audited snapshot declares no
+    response envelope key, so they fell back to the generic prefix. The
+    operator's `providers.cline.response_envelope_key` closes that, and
+    this asserts the closure — a regression in either the Policy key or
+    the translation now fails here.
     """
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     generated = {e["model_name"]: e["litellm_params"] for e in result.config["model_list"]}
@@ -706,7 +727,7 @@ def test_the_cline_gap_is_exactly_the_nine_affected_aliases_no_more_no_fewer(
     for old_name, new_name in RENAMED_ALIASES.items():
         frozen[new_name] = frozen.pop(old_name)
 
-    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS}
+    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
     mismatched_model_prefix = {
         name
         for name, params in generated.items()
@@ -714,4 +735,96 @@ def test_the_cline_gap_is_exactly_the_nine_affected_aliases_no_more_no_fewer(
         and name not in new_aliases
         and params.get("model") != frozen[name].get("model")
     }
-    assert mismatched_model_prefix == CLINE_ALIASES_AFFECTED_BY_MISSING_ENVELOPE_DATA
+    assert mismatched_model_prefix == set()
+
+
+# --- Envelope routing: the operator declares what the Feed omits -------
+
+
+def test_a_policy_declared_envelope_key_routes_an_offering_the_feed_says_nothing_about():
+    """A provider can wrap responses without the Feed declaring it.
+
+    The audited snapshot carries `response_envelope_key` on no Offering,
+    so a Cline Offering there translates as generic openai-compatible and
+    every SUCCESS on it fails with "no 'choices'". The operator's
+    `providers.cline.response_envelope_key` states the wrapper, and the
+    same Offering then routes to the unwrapping handler.
+    """
+    raw_offering = _raw_model(FEED_AUDITED_PATH, "cline:nvidia/nemotron-3-ultra-550b-a55b:free")
+    assert "protocol_options" not in raw_offering["endpoint"]
+
+    feed = parse_feed(
+        {
+            "schema_version": "test",
+            "providers": [_raw_provider(FEED_AUDITED_PATH, "cline")],
+            "models": [raw_offering],
+        }
+    )
+    offering = feed.offering("cline:nvidia/nemotron-3-ultra-550b-a55b:free")
+    provider = feed.providers["cline"]
+
+    without = translate_offering(offering, provider)
+    assert without["model"].startswith("openai/")
+
+    with_key = translate_offering(offering, provider, policy_envelope_key="data")
+    assert with_key["model"] == f"{ENVELOPE_HANDLER_PREFIX}/nvidia/nemotron-3-ultra-550b-a55b:free"
+    assert with_key["api_base"] == "https://api.cline.bot/api/v1"
+
+
+def test_the_feeds_own_envelope_key_wins_over_the_operators(feed_current):
+    """The Feed is the authority; Policy states only what it omits."""
+    offering = _offering(feed_current, "cline:nvidia/nemotron-3-ultra-550b-a55b:free")
+    assert offering.endpoint["protocol_options"]["response_envelope_key"] == "data"
+
+    provider = feed_current.providers["cline"]
+    params = translate_offering(offering, provider, policy_envelope_key="somethingelse")
+    assert params["model"].startswith(f"{ENVELOPE_HANDLER_PREFIX}/")
+
+
+def test_a_policy_envelope_key_for_one_provider_does_not_route_another(feed_current):
+    """The key is passed per provider, so it cannot leak across them."""
+    offering = _offering(feed_current, "groq:qwen/qwen3.6-27b")
+    provider = feed_current.providers["groq"]
+    params = translate_offering(offering, provider, policy_envelope_key=None)
+    assert params["model"].startswith("groq/")
+
+
+def _policy_with_providers(providers: dict) -> dict:
+    """A valid Policy dict naming every required top-level key."""
+    return {
+        "providers": providers,
+        "quality": {"minimum_coding_score": 20},
+        "approved_candidates": [],
+        "naming": {"alias_prefix": "claude-", "provider_labels": {}, "alias_overrides": {}},
+        "withheld": {},
+        "declared": [],
+        "pacing": {"default": {"concurrency": 2, "minimum_interval_seconds": 5}},
+        "schedule": {
+            "enabled": True,
+            "interval_minutes": 60,
+            "require_proxy": True,
+            "maximum_staleness_hours": 24,
+        },
+        "safety": {"maximum_removal_share": 0.25, "snapshot_count": 10},
+    }
+
+
+def test_policy_parses_and_reports_a_response_envelope_key():
+    policy = parse_policy(
+        _policy_with_providers({"cline": {"mode": "all", "response_envelope_key": "data"}})
+    )
+    assert policy.providers["cline"].response_envelope_key == "data"
+
+
+def test_policy_defaults_the_response_envelope_key_to_none():
+    policy = parse_policy(_policy_with_providers({"groq": {"mode": "all"}}))
+    assert policy.providers["groq"].response_envelope_key is None
+
+
+def test_an_empty_response_envelope_key_is_rejected():
+    from litellm_maintainer.policy import PolicyError
+
+    with pytest.raises(PolicyError, match="response_envelope_key"):
+        parse_policy(
+            _policy_with_providers({"cline": {"mode": "all", "response_envelope_key": ""}})
+        )

@@ -16,12 +16,14 @@ and "Withheld". A `Check` names one thing that can go wrong; a
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 from litellm_maintainer.feed import Feed
 from litellm_maintainer.fetch import staleness_warning
+from litellm_maintainer.litellm_patches import PatchStatus
 from litellm_maintainer.policy import Policy
 from litellm_maintainer.reduce import OfferingHealth
 
@@ -206,6 +208,26 @@ def _probed_checks(policy: Policy, feed: Feed, health: dict[str, OfferingHealth]
     return checks
 
 
+def _litellm_patch_checks(patches: Sequence[PatchStatus]) -> list[Check]:
+    """One check per local litellm patch.
+
+    A patch whose marker was not read at all (`present is None`) passes:
+    an operator who runs the proxy on another host has nothing here to
+    read, and a check that cannot measure must not fail. The detail still
+    states that nothing was read.
+    """
+    checks: list[Check] = []
+    for patch in patches:
+        name = f"litellm_patch.{patch.name}"
+        if patch.present is False:
+            checks.append(
+                Check(name=name, ok=False, detail=patch.detail, remedy=patch.remedy)
+            )
+        else:
+            checks.append(Check(name=name, ok=True, detail=patch.detail))
+    return checks
+
+
 def _withheld_checks(policy: Policy, feed: Feed) -> list[Check]:
     checks: list[Check] = []
     for offering_id in sorted(policy.withheld):
@@ -239,6 +261,7 @@ def diagnose(
     environ: dict[str, str],
     proxy_ok: bool,
     now: datetime,
+    litellm_patches: Sequence[PatchStatus] = (),
 ) -> Diagnosis:
     """Run every check and return the `Diagnosis`.
 
@@ -263,6 +286,10 @@ def diagnose(
        Health State record for any of its Offerings.
     7. One check per `policy.withheld` entry naming an Offering the
        Feed no longer publishes.
+    8. One check per local litellm patch in `litellm_patches`, as
+       `litellm_patches.inspect_patches` reports it. Pass `()` to skip
+       them; a patch the caller could not read passes with a detail
+       saying so.
 
     Every failed check carries a non-`None` `remedy`.
     """
@@ -273,6 +300,7 @@ def diagnose(
     checks.append(_health_state_populated_check(health))
     checks.extend(_probed_checks(policy, feed, health))
     checks.extend(_withheld_checks(policy, feed))
+    checks.extend(_litellm_patch_checks(litellm_patches))
     return Diagnosis(checks=tuple(checks))
 
 

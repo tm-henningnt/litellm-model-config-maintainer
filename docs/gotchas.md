@@ -37,19 +37,47 @@ the errors correctly and fails only on success, with a message such as
 `provider returned a response with no 'choices'`. The integration looks
 half-working when it is actually zero-working.
 
-To fix it, write a `CustomLLM` subclass that unwraps the envelope. Then
-register it in `config.yaml`:
-
-```yaml
-litellm_settings:
-  custom_provider_map:
-    - provider: myprovider
-      custom_handler: my_provider.handler
-```
+To fix it, write a `CustomLLM` subclass that unwraps the envelope. The
+Generator registers it under `litellm_settings.custom_provider_map`
+whenever an Alias routes through it. Never write that map by hand.
 
 Check the provider's *model listing* endpoint for the same pattern. A
 provider that nests its model list under `data` often nests completions
 too.
+
+### Only the non-streaming body is wrapped
+
+Measured 2026-07-26 against `https://api.cline.bot/api/v1`. With
+`stream: true` the same provider answers with ordinary OpenAI chunks and
+no envelope. So the handler must implement all four `CustomLLM` methods.
+Implement only `completion` and `acompletion`, and every streaming call
+dies on the base class's `Not implemented yet!` — after the client has
+already received `message_start`, which leaves it waiting.
+
+### The Feed may not declare the wrapper
+
+Routing is data-driven: an Offering declares the wrapper at
+`endpoint.protocol_options.response_envelope_key`, and `translate.py`
+never reads a provider id. A Feed revision that stops publishing the key
+therefore silently drops the handler, and every SUCCESS breaks again.
+
+Declare it in the Policy when the Feed omits it:
+
+```yaml
+providers:
+  cline:
+    mode: all
+    response_envelope_key: "data"
+```
+
+The Feed's own declaration always wins. Confirm the wrapper before you
+write this: call the provider directly and read the raw body. A body with
+the payload under one key and no top-level `choices` is wrapped.
+
+Watch for the symptom that hides. `generate` prints a warning naming
+every Alias that loses the handler on this run. Read it: the aliases still
+resolve, and errors still look normal, so nothing else reports the fault
+until a call succeeds.
 
 ## The proxy environment can differ from your .env file
 
@@ -170,3 +198,121 @@ Parse the message to get the reset time. Store it. Then skip the model
 until that time passes, and restore it afterwards without a call. A
 recovery on the clock costs nothing, so it also works for a model you
 cannot check directly.
+
+## A stream-only provider makes litellm break non-streaming callers
+
+The ChatGPT subscription backend accepts streaming requests only. The
+litellm `chatgpt` provider therefore sets `stream = True` in
+`llms/chatgpt/responses/transformation.py`, whatever the caller asked for.
+
+`llms/custom_httpx/llm_http_handler.py` then reads that flag back:
+
+```python
+stream = bool(stream or data.get("stream"))   # data is the transformed request
+...
+is_stream_request = bool(stream)
+```
+
+The flag now hides the caller's intent. The handler takes the streaming
+branch, so a caller that asked for one JSON object receives an SSE body
+with `content-type: text/event-stream`. The caller then fails on
+`raw_response.json()`.
+
+The symptom points at the wrong layer. A client reports a missing field,
+such as `usage.input_tokens`, because it parsed an error body. The model
+answered correctly, and the text sits inside the error message.
+
+The provider already holds the repair. Its
+`transform_response_api_response` detects SSE and folds it into one
+Responses object. That code sits on the non-streaming branch, so the
+forced flag makes it unreachable.
+
+Test both directions per Alias. A stream-only provider can pass every
+streaming check and still fail every non-streaming one.
+
+Beware: the fix is a patch to installed litellm, so `uv tool upgrade
+litellm` removes it. Keep the caller's intent in its own variable, and
+gate the branch on that variable:
+
+```python
+client_requested_stream = bool(stream)   # before the transform runs
+...
+is_stream_request = client_requested_stream
+```
+
+Patch the sync `response_api_handler` and the async
+`async_response_api_handler`. Both carry the same two lines. Restart every
+proxy that loads the `chatgpt` provider afterwards; a proxy that only
+forwards to such a worker needs no patch.
+
+## An OpenCode Go assistant turn must be a plain string
+
+The OpenCode Go gateway accepts a structured content array on a `user`
+turn. It rejects one on an `assistant` turn. Measured 2026-07-26 against
+`deepseek-v4-flash`:
+
+| Assistant turn `content` | Result |
+| --- | --- |
+| `"Hello!"` | 200 |
+| `[{"type": "output_text", ...}]` | 400 |
+| `[{"type": "input_text", ...}]` | 400 |
+| `[{"type": "text", ...}]` | 400 |
+| `{"type": "message", "role": "assistant", ...}` | 400 |
+
+The error text is `Error from provider (Console Go): Upstream request
+failed`. It names no field.
+
+litellm's Anthropic-to-Responses adapter always writes an array, so the
+first turn answers and every later turn fails. Request size is not the
+cause: a 300 KB single-turn request answers.
+
+Route `/v1/messages` through chat/completions instead. Set this under
+`proxy_settings.litellm_settings` in your Policy:
+
+```yaml
+use_chat_completions_url_for_anthropic_messages: true
+```
+
+The flag applies to every `openai/` provider, and litellm offers no
+per-deployment override. Check each Alias that uses that prefix after you
+set it.
+
+## litellm requires created_at, and some providers omit it
+
+The OpenAI Responses specification includes `created_at`. Not every
+provider that answers with `"object": "response"` sends the field. OpenCode
+Go returns `id`, `object`, `model`, `output`, `stop_reason` and `usage`,
+and nothing else.
+
+`llms/openai/responses/transformation.py` reads the field by subscript, so
+a missing field raises `KeyError`. A bare `except Exception` then reports
+the provider body as an `OpenAIError`. The log shows a correct provider
+response next to a stack trace. The model answered.
+
+The flag above avoids this on `/v1/messages`, because chat/completions
+never reads `created_at`. A direct call to `/v1/responses` still fails.
+Read the field with `.get("created_at")` if you need that endpoint: the
+helper already substitutes the current time for `None`.
+
+## A usage-only final chunk can truncate a stream
+
+A provider may end a chat/completions stream with a chunk whose `choices`
+list is empty, carrying only `usage`. This is legal. litellm's
+Anthropic streaming adapter indexes `chunk.choices[0]` before it checks the
+merge path, so the chunk raises `IndexError`.
+
+The generator dies inside the SSE body. Status 200 was already sent, so the
+client receives a stream with no `message_delta` and no `message_stop`, and
+waits for an end that never arrives.
+
+Two symptoms follow, and the second looks unrelated: the stream never
+terminates, and reported usage is `0/0` because the usage chunk crashed
+instead of merging.
+
+Fix the order, not the index. The adapter discards the translated chunk on
+the merge path, so merge first and translate second. Patch the sync and the
+async iterator; both carry the same block.
+
+Do not read a well-formed body as a well-formed stream. Count the events
+per Alias: one `message_start`, balanced `content_block_start` and
+`content_block_stop`, then `message_delta` and `message_stop`.

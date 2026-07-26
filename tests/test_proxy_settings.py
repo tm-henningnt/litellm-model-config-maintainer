@@ -120,9 +120,11 @@ def test_litellm_settings_is_emitted_verbatim_alongside_the_derived_custom_provi
     feed_current, operator_policy
 ):
     """The operator's real Policy carries `proxy_settings.litellm_settings`
-    (`master_key`, `drop_params`, `callbacks`) and its `cline` provider
-    rule admits envelope-routed Offerings, so both the hand-written
-    keys and the derived `custom_provider_map` must appear together.
+    (`master_key`, `drop_params`,
+    `use_chat_completions_url_for_anthropic_messages`) and its `cline`
+    provider rule admits envelope-routed Offerings, so both the
+    hand-written keys and the derived `custom_provider_map` must appear
+    together.
 
     Mutation-tested: merging Policy's `litellm_settings` only when no
     envelope handler is used (an `elif` instead of always merging first)
@@ -133,7 +135,11 @@ def test_litellm_settings_is_emitted_verbatim_alongside_the_derived_custom_provi
     litellm_settings = result.config["litellm_settings"]
     assert litellm_settings["master_key"] == "os.environ/LITELLM_MASTER_KEY"
     assert litellm_settings["drop_params"] is True
-    assert litellm_settings["callbacks"] == ["chatgpt_role_fix.chatgpt_system_role_fix"]
+    assert litellm_settings["use_chat_completions_url_for_anthropic_messages"] is True
+    # `callbacks` is deliberately absent: the role fix served the direct
+    # `chatgpt/` entries, retired on 2026-07-26. Only the worker proxies
+    # load it now, from their own config.
+    assert "callbacks" not in litellm_settings
     assert litellm_settings["custom_provider_map"] == [
         {"provider": ENVELOPE_HANDLER_PREFIX, "custom_handler": "cline_provider.cline_llm"}
     ]

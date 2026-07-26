@@ -767,30 +767,28 @@ def test_a_blank_line_and_a_keep_alive_comment_are_ignored():
 
 def test_the_operator_policy_gains_a_smoke_rule_for_the_chatgpt_worker_seats():
     """Determined by running the code, not by guessing: against
-    `feed-current.json`, the operator's real Policy now produces 9 smoke
-    rules, not 8.
+    `feed-current.json`, the operator's real Policy produces 8 smoke
+    rules.
 
-    The new one is `declared:openai`, naming the 12 `claude-chatgpt{1,2}-*`
-    worker-seat Aliases added 2026-07-26 (`SEAT_ALIASES` in
-    test_translate.py). It is distinct from `declared:chatgpt`, the rule
-    for the 6 direct ChatGPT-subscription Aliases: the seats route
-    through the generic `openai/` prefix to a local worker, not through
-    litellm's own `chatgpt/` provider, so they group under a different
-    rule label. Both rules coexist; neither replaces the other.
+    One is `declared:openai`, naming the 12 `claude-chatgpt{1,2}-*`
+    worker-seat Aliases (`SEAT_ALIASES` in test_translate.py). The seats
+    route through the generic `openai/` prefix to a local worker, so they
+    group under that label rather than litellm's own `chatgpt/` provider.
 
-    Before `proxy_authenticated` existed (an earlier change, not this
-    one), the same Policy and Feed produced 7 rules.
+    `declared:chatgpt` is deliberately absent. It existed only for the 6
+    direct ChatGPT Aliases the operator retired on 2026-07-26
+    (`DIRECT_CHATGPT_ALIASES_RETIRED`); every ChatGPT model now goes
+    through a seat. A rule with no Offering behind it must not appear.
     """
     policy = load_policy(OPERATOR_POLICY_PATH)
     feed = load_feed(FEED_CURRENT_PATH)
     entries = build_smoke_entries(feed=feed, policy=policy)
     grouped = group_by_rule(entries)
 
-    assert len(grouped) == 9
+    assert len(grouped) == 8
 
-    assert "declared:chatgpt" in grouped
-    chatgpt_entries = grouped["declared:chatgpt"]
-    assert all(e.alias.startswith("claude-gpt-") for e in chatgpt_entries)
+    assert "declared:chatgpt" not in grouped
+    assert not [e for e in entries if e.alias.startswith("claude-gpt-")]
 
     assert "declared:openai" in grouped
     seat_entries = grouped["declared:openai"]
@@ -800,18 +798,33 @@ def test_the_operator_policy_gains_a_smoke_rule_for_the_chatgpt_worker_seats():
     )
 
 
-def test_removing_proxy_authenticated_from_the_operator_policy_makes_the_rule_uncallable():
-    """Mutation check: strip `proxy_authenticated` from every Declared
-    Offering in the operator's real Policy. The ChatGPT rule must stay
-    in the report, because a rule must never vanish, but nothing behind
-    it may be callable any more.
+def test_removing_proxy_authenticated_makes_the_rule_uncallable():
+    """Mutation check on the flag, not on the operator's Policy.
+
+    Strip `proxy_authenticated` from a Passthrough Auth Declared
+    Offering. Its rule must stay in the report, because a rule must
+    never vanish, but nothing behind it may be callable any more.
+
+    Synthetic on purpose: the operator retired every direct `chatgpt/`
+    entry, so their Policy now sets the flag nowhere. The flag is still
+    in the code, so it is still tested here.
     """
     from dataclasses import replace
 
-    policy = load_policy(OPERATOR_POLICY_PATH)
+    feed = _feed()
+    policy = _policy(
+        providers={},
+        declared=[
+            {
+                "alias": "claude-gpt-proxy-authenticated",
+                "litellm_params": {"model": "chatgpt/gpt-5.6-luna"},
+                "passthrough_auth": True,
+                "proxy_authenticated": True,
+            }
+        ],
+    )
     stripped_declared = tuple(replace(d, proxy_authenticated=False) for d in policy.declared)
     policy = replace(policy, declared=stripped_declared)
-    feed = load_feed(FEED_CURRENT_PATH)
 
     entries = build_smoke_entries(feed=feed, policy=policy)
     grouped = group_by_rule(entries)

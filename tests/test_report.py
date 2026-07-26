@@ -478,8 +478,9 @@ def test_offered_counts_and_names_declared_offerings_alongside_discovered(
 
     assert len(result.report.admitted) == entry_count
     # the operator's pinned number: 74 + 12 ChatGPT worker seats - 9
-    # personal-plan-denied Qwen Token Plan Offerings
-    assert entry_count == 74 + 12 - 9
+    # personal-plan-denied Qwen Token Plan Offerings - 6 retired direct
+    # ChatGPT Aliases (DIRECT_CHATGPT_ALIASES_RETIRED)
+    assert entry_count == 74 + 12 - 9 - 6
 
     lines = status_lines(policy=operator_policy, health={}, report=result.report, now=NOW)
     assert lines[0] == f"Offered: {entry_count}"
@@ -517,9 +518,15 @@ def test_withheld_names_every_feed_published_entry_even_one_an_earlier_gate_woul
 
     assert "opencode-go:mimo-v2-omni" in result.report.withheld
     assert "opencode-go:mimo-v2-pro" in result.report.withheld
+    # The nine Team-only Qwen ids were Withheld lines until 2026-07-26.
+    # `plan_edition` filters them by Selection now, so they are correctly
+    # absent from the Withheld report: nothing in Policy withholds them.
     for offering_id in PERSONAL_PLAN_DENIED_OFFERING_IDS:
-        assert offering_id in result.report.withheld
-    assert len(result.report.withheld) == 15 + 9
+        assert offering_id not in result.report.withheld
+        assert offering_id not in operator_policy.withheld
+    # 15 Feed-published Withheld ids. The nine Qwen Token Plan ids left
+    # on 2026-07-26; `plan_edition` filters them by Selection now.
+    assert len(result.report.withheld) == 15
 
     withheld_section = _section(
         status_lines(policy=operator_policy, health={}, report=result.report, now=NOW),
@@ -528,57 +535,84 @@ def test_withheld_names_every_feed_published_entry_even_one_an_earlier_gate_woul
     )
     assert "opencode-go:mimo-v2-omni" in withheld_section
     assert "opencode-go:mimo-v2-pro" in withheld_section
+    # Selection filters the nine Team-only Qwen ids now, so the Withheld
+    # section must not claim the operator withheld them.
     for offering_id in PERSONAL_PLAN_DENIED_OFFERING_IDS:
-        assert offering_id in withheld_section
+        assert offering_id not in withheld_section
 
 
 def test_a_withheld_entry_naming_an_offering_absent_from_the_feed_is_reported_separately(
     feed_current, operator_policy
 ):
-    """Three Withheld Policy lines name Offerings `feed-current.json`
-    does not publish at all: `openrouter:qwen/qwen3-coder:free`,
-    `gdm:gemma4-31b-it` and `gdm:gpt-oss-120b`. These are stale Policy
-    lines worth pruning (correction 10); the report names them in their
-    own group rather than silently dropping them, and never in the
+    """One Withheld Policy line names an Offering `feed-current.json`
+    does not publish at all: `openrouter:qwen/qwen3-coder:free`. It is a
+    stale Policy line worth pruning (correction 10); the report names it
+    in its own group rather than silently dropping it, and never in the
     ordinary Withheld count.
+
+    The operator's Policy holds no such line any more: the two GDM lines
+    moved to `declared` (commented out) and the
+    `openrouter:qwen/qwen3-coder:free` line was pruned once the Feed
+    dropped that Offering, both on 2026-07-26. So this test adds one, to
+    assert the grouping rather than a Policy state that keeps changing.
     """
-    result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
+    from dataclasses import replace
+
+    clean = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
+    assert clean.report.withheld_stale == (), (
+        "the operator's Policy should carry no stale Withheld line"
+    )
+
+    policy = replace(
+        operator_policy,
+        withheld={**operator_policy.withheld, "openrouter:gone/model": "dropped by the Feed"},
+    )
+    result = plan(feed=feed_current, policy=policy, health={}, now=NOW)
 
     stale_ids = {entry.offering_id for entry in result.report.withheld_stale}
-    assert stale_ids == {
-        "openrouter:qwen/qwen3-coder:free",
-        "gdm:gemma4-31b-it",
-        "gdm:gpt-oss-120b",
-    }
+    assert stale_ids == {"openrouter:gone/model"}
     assert stale_ids.isdisjoint(result.report.withheld)
 
     all_lines = status_lines(policy=operator_policy, health={}, report=result.report, now=NOW)
     withheld_section = _section(all_lines, "Withheld:", "Stale Withheld")
     stale_section = _section(all_lines, "Stale Withheld", "Sunsetting:")
-    assert "openrouter:qwen/qwen3-coder:free" not in withheld_section
-    assert "openrouter:qwen/qwen3-coder:free" in stale_section
-    assert "gdm:gemma4-31b-it" in stale_section
+    assert "openrouter:gone/model" not in withheld_section
+    assert "openrouter:gone/model" in stale_section
 
 
 def test_a_stale_withheld_entry_names_an_unknown_provider_differently_from_a_known_one(
     feed_current, operator_policy
 ):
-    """`gdm` is not a Feed provider at all; `openrouter` is a Feed
-    provider that simply no longer publishes this one Offering. Both
-    are stale, worth pruning, but they are two different shades of
-    stale, and the report keeps that distinction rather than flattening
-    it: an unknown provider likely means the whole line is obsolete, a
-    known provider missing one model may just need the id refreshed.
-    """
-    assert "gdm" not in feed_current.providers
-    assert "openrouter" in feed_current.providers
+    """Two shades of stale, kept apart rather than flattened.
 
-    result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
+    A Withheld line can name a provider the Feed does not carry at all,
+    or a Feed provider that simply no longer publishes that one
+    Offering. An unknown provider likely means the whole line is
+    obsolete; a known provider missing one model may just need the id
+    refreshed.
+
+    The unknown-provider case is synthetic here. The operator's Policy
+    held two (`gdm:*`) until 2026-07-26 and now holds none, and the
+    distinction is a property of the code either way.
+    """
+    from dataclasses import replace
+
+    assert "openrouter" in feed_current.providers
+    assert "no-such-provider" not in feed_current.providers
+
+    policy = replace(
+        operator_policy,
+        withheld={
+            **operator_policy.withheld,
+            "no-such-provider:some-model": "provider is not in the Feed at all",
+            "openrouter:gone/model": "a Feed provider that no longer lists this model",
+        },
+    )
+    result = plan(feed=feed_current, policy=policy, health={}, now=NOW)
     by_id = {entry.offering_id: entry for entry in result.report.withheld_stale}
 
-    assert by_id["gdm:gemma4-31b-it"].unknown_provider is True
-    assert by_id["gdm:gpt-oss-120b"].unknown_provider is True
-    assert by_id["openrouter:qwen/qwen3-coder:free"].unknown_provider is False
+    assert by_id["no-such-provider:some-model"].unknown_provider is True
+    assert by_id["openrouter:gone/model"].unknown_provider is False
 
 
 def test_withheld_and_stale_withheld_together_account_for_every_policy_line(
@@ -588,9 +622,11 @@ def test_withheld_and_stale_withheld_together_account_for_every_policy_line(
     Policy's `withheld` map names — the operator's full "what have I
     withheld" answer, with no entry silently lost between the two
     groups (correction 10: "Withheld is an operator DECISION"). The
-    Policy now holds 27 Withheld lines: the earlier 18 plus the nine
-    Qwen Token Plan Offerings the personal plan denies (see
-    `PERSONAL_PLAN_DENIED_OFFERING_IDS` in test_translate.py).
+    Policy now holds 15 Withheld lines. On 2026-07-26 the nine Qwen Token
+    Plan Offerings the Personal edition denies left (filtered by
+    `plan_edition` instead), the two GDM lines moved to `declared`
+    commented out, and the `openrouter:qwen/qwen3-coder:free` line was
+    pruned once the Feed dropped that Offering.
     """
     result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
 
@@ -598,8 +634,8 @@ def test_withheld_and_stale_withheld_together_account_for_every_policy_line(
         entry.offering_id for entry in result.report.withheld_stale
     }
     assert accounted == set(operator_policy.withheld)
-    assert set(PERSONAL_PLAN_DENIED_OFFERING_IDS) <= set(operator_policy.withheld)
-    assert len(operator_policy.withheld) == 18 + 9
+    assert set(PERSONAL_PLAN_DENIED_OFFERING_IDS).isdisjoint(operator_policy.withheld)
+    assert len(operator_policy.withheld) == 15
 
 
 def test_withheld_report_is_computed_independent_of_the_selection_pipeline():

@@ -36,7 +36,7 @@ from litellm_maintainer.classify import (
     classify,
 )
 from litellm_maintainer.feed import Feed, Offering
-from litellm_maintainer.plan import _passes_baseline
+from litellm_maintainer.plan import _passes_baseline, _passes_plan_edition
 from litellm_maintainer.policy import DeclaredOffering, Pacing, Policy
 from litellm_maintainer.sse import read_stream
 from litellm_maintainer.reduce import HealthState, OfferingHealth
@@ -171,8 +171,9 @@ def _discovered_admitted(feed: Feed, policy: Policy) -> dict[OfferingKey, Offeri
     """Return the Discovered Offerings Policy currently admits.
 
     Mirrors the selection rule in `litellm_maintainer.plan` (the
-    baseline capability filter, per-provider mode and pricing, the
-    quality gate, `withheld`), reusing `plan._passes_baseline` rather
+    baseline capability filter, per-provider mode, pricing and
+    subscription edition, the quality gate, `withheld`), reusing
+    `plan._passes_baseline` and `plan._passes_plan_edition` rather
     than a second copy of that rule. Otherwise kept independent of
     `plan.py` on purpose: the Prober's worklist deliberately differs
     from `plan`'s Selection, since the Prober must still reach an
@@ -193,6 +194,11 @@ def _discovered_admitted(feed: Feed, policy: Policy) -> dict[OfferingKey, Offeri
             offerings = [o for o in offerings if o.pricing_kind in allowed_pricing]
         for offering in offerings:
             if not _passes_baseline(offering):
+                continue
+            if not _passes_plan_edition(offering, rule.plan_edition):
+                # The operator's subscription edition does not include
+                # this Offering. Probing it spends a request to be told
+                # so, on every sweep, forever.
                 continue
             if offering.id in policy.withheld:
                 continue
