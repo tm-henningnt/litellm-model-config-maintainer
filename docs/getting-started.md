@@ -17,6 +17,18 @@ below uses that script. If your shell cannot find it, run
 `.venv/bin/python -m litellm_maintainer.cli` instead, from the repository
 root.
 
+The tool needs `pyyaml` and `httpx`, and nothing else. It reads JSON and
+YAML and writes files; it never calls a model. To run the tests as well,
+install the dev extra:
+
+```
+pip install -e '.[dev]'
+```
+
+That adds `pytest` and `litellm`. The tests need litellm to import the
+three modules under `providers/`, which run inside the proxy. The tool
+never imports them: `deploy` copies them as bytes.
+
 ## 2. Install the litellm proxy
 
 The maintainer writes a config; it does not run a proxy. Install litellm
