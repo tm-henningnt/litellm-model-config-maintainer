@@ -207,6 +207,49 @@ independent: a Stated Limit corrects what a listing reports, and a
 Client-Facing Variant corrects what a name-reading client believes. Fix
 both, and test the client itself — the listing proves nothing about it.
 
+## A hook that discovers its targets from a config file can read the wrong one
+
+Warning: a worker proxy does not serve `config.yaml`. A hook that looks
+for that name reads a config the worker does not serve, and it fails
+silently.
+
+`chatgpt_role_fix` must know which Aliases target the `chatgpt/` provider,
+because litellm calls the hook before it resolves an Alias to a
+deployment. It reads that set from a config file.
+
+Measured 2026-07-26. A worker runs with
+`--config chatgpt-worker.yaml`. Every path candidate the hook tried —
+the working directory, then its own directory — resolved to `config.yaml`
+beside that file instead. The hook read the main proxy's config.
+
+The fault hid for one release, because the wrong file held the right
+names. The main Policy once declared six direct `chatgpt/` Offerings under
+the same Aliases the worker uses. The operator retired those six. The
+alias set became empty, the hook rewrote nothing, and every worker request
+failed:
+
+```
+litellm.BadRequestError: ChatgptException -
+{"detail":"System messages are not allowed"}
+```
+
+Nothing warned, because reading the file succeeded. It simply held no
+`chatgpt/` entry.
+
+Ask litellm for the path it loaded. `litellm.proxy.proxy_server.
+user_config_file_path` holds the `--config` value, so it cannot name the
+wrong file. Import it inside a function and guard it, because an error at
+import time stops the proxy from starting. Fall back to
+`LITELLM_CONFIG_PATH` and `CONFIG_FILE_PATH` before any directory guess.
+
+Then warn on an empty target set. A registered hook that matches nothing
+is a misconfiguration, never a valid state. That warning is what turns
+this class of fault from silent into obvious.
+
+The same shape applies to any hook keyed on a provider prefix. Two proxies
+sharing one directory is the trap; the file name is not the identity of
+the config.
+
 ## The proxy environment can differ from your .env file
 
 `load_dotenv()` does not overwrite a variable that already exists in the

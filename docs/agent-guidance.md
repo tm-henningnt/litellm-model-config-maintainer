@@ -155,6 +155,12 @@ An Alias may exist only so your client budgets the right window. A
 plain Alias. It exists because some clients read their context budget out
 of the model name. See CONTEXT.md, "Client-Facing Variant".
 
+Do not assume your client reads this figure. Claude Code does not: it
+budgets from the Alias name alone. Claude Code also takes an explicit
+number, `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, which applies to a whole
+session rather than to one model. Pick the Alias when a session mixes
+models, and the variable when a session serves one.
+
 ## What can I spend through right now
 
 ```

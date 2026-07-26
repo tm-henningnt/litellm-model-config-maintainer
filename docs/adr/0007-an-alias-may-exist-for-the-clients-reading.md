@@ -59,10 +59,32 @@ Aliases, as `/v1/models` confirmed. Claude Code still budgeted 200k for
 the plain Alias. So it does not read the proxy's Stated Limit at all. It
 reads the Alias name and nothing else.
 
+## The client has an explicit override too
+
+Alibaba Cloud's own Claude Code setup for the Qwen models sets
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS=983616` beside `ANTHROPIC_BASE_URL`. So
+the budget is not only inferred from a name. The client also takes a
+number directly.
+
+That does not replace a Client-Facing Variant, for two reasons.
+
+The variable is one value for the whole session. A caller that switches
+model with `/model` keeps the same budget. One session therefore cannot
+hold a 200k model and a 1M model at their true sizes. An Alias carries
+its own budget, and the operator measured the switch working.
+
+The variable lives in the caller's environment, which the proxy does not
+own. Policy reaches every caller; a shell profile reaches one.
+
+Recommend it to a caller that dedicates a session to one model. Note also
+that Alibaba sets 983,616 rather than 1,048,576. A client budget is the
+caller's to choose. It need not equal the Stated Limit.
+
 ## Consequences
 
 The Client-Facing Variant is load-bearing, not a precaution. Without it
-this client cannot be told the window, by any means this proxy has.
+this client cannot be told the window per Alias, by any means this proxy
+has.
 
 A Stated Limit and a Client-Facing Variant fix different things, and
 neither substitutes for the other. ADR 0006 fixes what the proxy reports

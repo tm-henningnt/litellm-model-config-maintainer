@@ -35,11 +35,30 @@ litellm_settings:
     - chatgpt_role_fix.chatgpt_system_role_fix
 ```
 
-The hook finds the config file from `LITELLM_CONFIG_PATH`, then
-`LITELLM_CONFIG_DIR`, then the working directory, then its own directory.
-If it finds no config file, it falls back to a prefix test and writes a
-warning. It never raises an error while it loads, because an error there
-stops the proxy from starting.
+The hook asks litellm for the config path it actually loaded, then falls
+back to `LITELLM_CONFIG_PATH`, `CONFIG_FILE_PATH`, `LITELLM_CONFIG_DIR`,
+the working directory, and its own directory. If it finds no config file,
+it falls back to a prefix test and writes a warning. It never raises an
+error while it loads, because an error there stops the proxy from
+starting.
+
+## Warning: ask litellm first, or a worker reads the wrong file
+
+Measured 2026-07-26. A proxy started with
+`--config chatgpt-worker.yaml` loads that file, but every fallback
+candidate above resolves to `config.yaml` in the same directory instead.
+The hook then reads a config it does not serve.
+
+That failed silently for one release. The main proxy once declared the
+same six Aliases with a `chatgpt/` target. So the hook read the wrong
+file and still found the right names. The operator retired those six. The
+alias set became empty, and every worker request began to fail with
+`{"detail":"System messages are not allowed"}`. Nothing warned, because
+reading the file succeeded. It simply held no `chatgpt/` entry.
+
+So the hook now warns when the config it resolved holds no `chatgpt/`
+Alias at all. A registered hook that matches nothing is a
+misconfiguration, not a valid state.
 """
 
 import os
@@ -53,11 +72,35 @@ from litellm.integrations.custom_logger import CustomLogger
 PROVIDER_PREFIX = "chatgpt/"
 
 
+def _loaded_config_path() -> Optional[str]:
+    """The config path litellm itself loaded, when it knows one.
+
+    This is the only candidate that cannot name the wrong file. litellm
+    sets it from its own `--config` argument. A worker started with
+    `--config chatgpt-worker.yaml` therefore resolves to that file, not to
+    the `config.yaml` beside it.
+
+    Imported inside the function, and guarded. At import time this module
+    may run before the proxy module is importable, and an error here would
+    stop the proxy from starting.
+    """
+    try:
+        from litellm.proxy.proxy_server import user_config_file_path
+
+        return user_config_file_path
+    except Exception:  # noqa: BLE001 - a missing attribute must not break a request
+        return None
+
+
 def _candidate_config_paths() -> list[Path]:
     paths: list[Path] = []
-    explicit = os.environ.get("LITELLM_CONFIG_PATH")
-    if explicit:
-        paths.append(Path(explicit))
+    loaded = _loaded_config_path()
+    if loaded:
+        paths.append(Path(loaded))
+    for name in ("LITELLM_CONFIG_PATH", "CONFIG_FILE_PATH"):
+        explicit = os.environ.get(name)
+        if explicit:
+            paths.append(Path(explicit))
     config_dir = os.environ.get("LITELLM_CONFIG_DIR")
     if config_dir:
         paths.append(Path(config_dir) / "config.yaml")
@@ -126,11 +169,26 @@ class ChatGPTSystemRoleFix(CustomLogger):
         try:
             self._aliases = _read_aliases(path)
             self._signature = signature
-            verbose_logger.debug(
-                "chatgpt_role_fix: matched %d chatgpt aliases from %s",
-                len(self._aliases),
-                path,
-            )
+            if self._aliases:
+                verbose_logger.debug(
+                    "chatgpt_role_fix: matched %d chatgpt aliases from %s",
+                    len(self._aliases),
+                    path,
+                )
+            else:
+                # A registered hook that matches nothing is a
+                # misconfiguration, not a valid state. Reading the wrong
+                # config file looks exactly like this, and it used to fail
+                # silently: see this module's docstring.
+                verbose_logger.warning(
+                    "chatgpt_role_fix: %s declares no %s model, so this hook "
+                    "rewrites nothing. Every chatgpt request will fail with "
+                    "'System messages are not allowed'. Check that this is "
+                    "the config this proxy serves; set LITELLM_CONFIG_PATH "
+                    "when it is not.",
+                    path,
+                    PROVIDER_PREFIX,
+                )
         except Exception as exc:  # a broken config must not stop the proxy
             verbose_logger.warning("chatgpt_role_fix: cannot read %s: %s", path, exc)
 
