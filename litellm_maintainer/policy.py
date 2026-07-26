@@ -48,6 +48,12 @@ TOP_LEVEL_KEYS = {
     "translation_overrides",
     "proxy_settings",
     "feed",
+    "client_facing_variants",
+}
+CLIENT_FACING_VARIANT_KEYS = {
+    "suffix",
+    "minimum_context_tokens",
+    "operator_stated",
 }
 
 # `translation_overrides` and `proxy_settings` are optional. Neither is
@@ -62,6 +68,7 @@ REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {
     "translation_overrides",
     "proxy_settings",
     "feed",
+    "client_facing_variants",
 }
 
 PROVIDER_RULE_KEYS = {
@@ -340,6 +347,37 @@ class ProxySettings:
 
 
 @dataclass(frozen=True)
+class ClientFacingVariants:
+    """When the Generator adds a Client-Facing Variant, and for which Offering.
+
+    A calling client reads its own context budget out of the Alias name, so
+    a wide Offering needs a second Alias carrying `suffix` to be used at
+    its full size. See CONTEXT.md, "Client-Facing Variant", and ADR 0007.
+
+    `minimum_context_tokens` is the Feed-stated context window at which an
+    Offering qualifies. The Feed decides, so the list cannot go stale: a
+    model that grows its window earns a variant on the next run, and one
+    the Feed does not size earns none.
+
+    `operator_stated` names an Offering that qualifies anyway, mapped to
+    the operator's reason. It exists for a model the Feed has not sized
+    yet, where the operator holds a figure the Feed does not publish. It
+    grants the variant only. It states no Stated Limit, because a variant
+    needs none and an unverified figure would add a claim without adding a
+    capability (ADR 0006).
+
+    Warning: a wider budget is a claim about the client, never about the
+    provider. Naming an Offering here that refuses the wider window trades
+    an early compaction for a late refusal. The ChatGPT subscription seats
+    are the measured example: they accept about 380,000 tokens, not 1M.
+    """
+
+    suffix: str = "[1m]"
+    minimum_context_tokens: int = 1_000_000
+    operator_stated: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class Policy:
     """The operator's full, validated Policy."""
 
@@ -369,6 +407,11 @@ class Policy:
     # reports so, while every other command still reads the Feed
     # Document from the path it is given.
     feed: FeedSource | None = None
+    # When to add a Client-Facing Variant. `None` when the Policy names no
+    # `client_facing_variants` block, and the Generator then adds none, so
+    # a Policy written before this feature produces exactly the Generated
+    # Config it always produced.
+    client_facing_variants: ClientFacingVariants | None = None
 
 
 def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
@@ -676,6 +719,39 @@ def parse_policy(raw: Any) -> Policy:
         ),
         proxy_settings=_parse_proxy_settings(raw.get("proxy_settings", {})),
         feed=_parse_feed(raw.get("feed")),
+        client_facing_variants=_parse_client_facing_variants(
+            raw.get("client_facing_variants")
+        ),
+    )
+
+
+def _parse_client_facing_variants(raw: Any) -> ClientFacingVariants | None:
+    """Parse the `client_facing_variants` block, or `None` when absent.
+
+    An absent block means the Generator adds no variant at all. An empty
+    block means the defaults apply: `[1m]` at 1,000,000 tokens.
+    """
+    if raw is None:
+        return None
+    raw = _require_dict(raw, "client_facing_variants")
+    _reject_unknown_keys(raw, CLIENT_FACING_VARIANT_KEYS, "client_facing_variants")
+    suffix = raw.get("suffix", "[1m]")
+    suffix = _require_str(suffix, "client_facing_variants.suffix")
+    minimum = raw.get("minimum_context_tokens", 1_000_000)
+    minimum = _require_positive_int(
+        minimum, "client_facing_variants.minimum_context_tokens"
+    )
+    stated_raw = _require_dict(
+        raw.get("operator_stated", {}), "client_facing_variants.operator_stated"
+    )
+    stated: dict[str, str] = {}
+    for offering_id, reason in stated_raw.items():
+        key = f"client_facing_variants.operator_stated.{offering_id}"
+        # A reason is required, not decorative. This key asserts a window
+        # the Feed does not state, so the record of why must travel with it.
+        stated[_require_str(offering_id, key)] = _require_str(reason, key)
+    return ClientFacingVariants(
+        suffix=suffix, minimum_context_tokens=minimum, operator_stated=stated
     )
 
 

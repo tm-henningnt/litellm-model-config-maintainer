@@ -300,6 +300,47 @@ declared:
       api_key: "os.environ/EXAMPLE_DIRECT_API_KEY"
 
 # ─────────────────────────────────────────────────────────────
+# client_facing_variants
+#
+# Whether the Generator adds a Client-Facing Variant: a second Alias for
+# the same Offering, carrying a suffix, so a calling client budgets the
+# Offering's whole context window. A client reads its own budget out of
+# the Alias name, not from what the proxy reports. See CONTEXT.md,
+# "Client-Facing Variant", and ADR 0007.
+#
+# Omit this whole block and the Generator adds no variant at all.
+#
+# `minimum_context_tokens` is the Feed-stated context window at which an
+# Offering qualifies. The FEED decides, so this cannot go stale: a model
+# that grows its window earns a variant on the next run, and a model the
+# Feed does not size earns none. Nothing is derived from a model name.
+#
+# `suffix` is the marker the client reads. Keep it consistent with the
+# threshold: `[1m]` means one million, so do not pair it with a threshold
+# of 200000.
+#
+# WARNING: a wider budget is a claim about the CLIENT, never about the
+# provider. The suffix makes a client willing to send a million tokens; it
+# does not make a provider accept them. Where a provider refuses the wider
+# window, a variant trades an early compaction for a hard refusal deep
+# into a long session. Set the threshold to a figure your providers really
+# serve.
+#
+# `operator_stated` names an Offering that qualifies even though the Feed
+# does not size it, mapped to your reason. The reason is required, because
+# this key asserts a window the Feed does not publish. It grants the
+# variant only: it writes no Stated Limit, since a variant needs none and
+# an unverified figure would add a claim without adding a capability.
+# `generate` warns when a line here names an Offering the run did not
+# admit, so a stale line cannot sit here granting nothing.
+# ─────────────────────────────────────────────────────────────
+client_facing_variants:
+  suffix: "[1m]"
+  minimum_context_tokens: 1000000
+  operator_stated:
+    "example-mixed-provider:coder-large": "vendor docs state 1M; the Feed sizes it at nothing yet"
+
+# ─────────────────────────────────────────────────────────────
 # pacing
 #
 # Per-provider Probe pacing: `concurrency` caps simultaneous Probes,

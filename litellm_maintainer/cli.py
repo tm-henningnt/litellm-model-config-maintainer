@@ -331,6 +331,22 @@ def _apply_safety_rail_and_write(
     for collision in result.report.limit_collisions:
         print(redact(f"WARNING: {collision.message}", mapping))
 
+    if result.report.client_facing_variants:
+        print(
+            f"Client-Facing Variants: {len(result.report.client_facing_variants)} "
+            "(a second Alias for a wide Offering, so a client budgets its "
+            "whole window)"
+        )
+    for offering_id in result.report.client_facing_variants_unknown:
+        print(
+            redact(
+                "WARNING: client_facing_variants.operator_stated names "
+                f"{offering_id!r}, which this run did not admit, so it grants "
+                "no variant. Prune the line or find out why the Offering left.",
+                mapping,
+            )
+        )
+
     envelope_downgrades = detect_envelope_downgrades(previous_config, result.config)
     if envelope_downgrades:
         print(

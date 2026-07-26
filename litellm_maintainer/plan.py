@@ -112,6 +112,12 @@ class PlanReport:
     shape this tool does not recognise (see
     `litellm_maintainer.pricing.summarize_feed_notices`).
 
+    `client_facing_variants` pairs each primary Alias with the variant
+    Alias added beside it, so the operator can see the Alias count grow
+    without diffing the file. `client_facing_variants_unknown` names an
+    `operator_stated` Offering id this run did not admit, so a stale line
+    cannot sit in Policy granting nothing.
+
     `restorable_by_probe` lists a Discovered Offering id that is
     `hidden`, leaving its catalogue (spec-corrections.md, correction
     9), and would clear every other Selection filter, but is absent
@@ -170,6 +176,12 @@ class PlanReport:
     pricing_contradictions: tuple[PricingContradiction, ...] = ()
     duplicate_provider_model_ids: tuple[DuplicateProviderModelId, ...] = ()
     limit_collisions: tuple[LimitCollision, ...] = ()
+    # (primary Alias, variant Alias) for each Client-Facing Variant added.
+    client_facing_variants: tuple[tuple[str, str], ...] = ()
+    # An `operator_stated` Offering id the Feed does not publish, or which
+    # this run did not admit. A stale line here grants nothing and would
+    # otherwise go stale in silence.
+    client_facing_variants_unknown: tuple[str, ...] = ()
     feed_notices: tuple[str, ...] = ()
     restorable_by_probe: tuple[str, ...] = ()
     custom_provider_map_conflict: str | None = None
@@ -435,6 +447,8 @@ def plan(
     excluded: list[str] = []
     pricing_contradictions: list[PricingContradiction] = []
     restorable_by_probe: list[str] = []
+    # (primary Alias, variant Alias) for each Client-Facing Variant added.
+    client_facing_variants: list[tuple[str, str]] = []
 
     # Both checks read the whole Feed document, not the admitted set:
     # the hazard is in the Feed's own shape, regardless of Selection.
@@ -688,6 +702,34 @@ def plan(
             if sunsetting_offering:
                 sunsetting.append(offering.id)
 
+            # A Client-Facing Variant: the same entry under a second Alias,
+            # because a calling client reads its own context budget out of
+            # the name (CONTEXT.md, ADR 0007). The Offering is admitted
+            # once; only the Alias count grows.
+            if _qualifies_for_variant(offering, policy.client_facing_variants):
+                variant_alias = f"{alias}{policy.client_facing_variants.suffix}"  # type: ignore[union-attr]
+                owner = alias_owner.get(variant_alias)
+                declared_aliases = {d.alias for d in policy.declared}
+                if owner is not None or variant_alias in declared_aliases:
+                    held_by = owner or "a Declared Offering"
+                    refusal = (
+                        f"Alias collision on {variant_alias!r}: the "
+                        f"Client-Facing Variant of {alias!r} would take a "
+                        f"name {held_by!r} already holds. Rename one, or "
+                        "change 'client_facing_variants.suffix'."
+                    )
+                    return PlanResult(config={}, report=PlanReport(), refusal=refusal)
+                variant = {"model_name": variant_alias, "litellm_params": litellm_params}
+                if model_info:
+                    variant["model_info"] = model_info
+                entries.append(variant)
+                annotations[variant_alias] = AliasAnnotation(
+                    group=_provider_heading(offering.provider_id, provider),
+                    note=_variant_note(alias),
+                )
+                alias_owner[variant_alias] = offering.id
+                client_facing_variants.append((alias, variant_alias))
+
     # Every entry is built now, Declared and Discovered alike, so this
     # reads the same facts that reach the file rather than re-deriving
     # which Offerings share a model string.
@@ -742,6 +784,10 @@ def plan(
         pricing_contradictions=tuple(pricing_contradictions),
         duplicate_provider_model_ids=duplicate_provider_model_ids,
         limit_collisions=limit_collisions,
+        client_facing_variants=tuple(client_facing_variants),
+        client_facing_variants_unknown=_unknown_variant_statements(
+            policy, tuple(admitted)
+        ),
         feed_notices=feed_notices,
         restorable_by_probe=tuple(restorable_by_probe),
         custom_provider_map_conflict=custom_provider_map_conflict,
@@ -797,6 +843,37 @@ def _offering_note(offering: Offering) -> str | None:
     return " — ".join(parts) or None
 
 
+def _qualifies_for_variant(offering: Offering, rule: Any) -> bool:
+    """Whether this Offering earns a Client-Facing Variant.
+
+    Two ways to qualify, and no third. The Feed states a context window at
+    or above the threshold, so the Feed decides and the set cannot go
+    stale. Or the operator names the Offering in `operator_stated`, for a
+    model the Feed has not sized yet.
+
+    An Offering the Feed does not size qualifies through neither. Nothing
+    is derived from a model name — see ADR 0006.
+    """
+    if rule is None:
+        return False
+    if offering.id in rule.operator_stated:
+        return True
+    stated = offering.context_tokens
+    return isinstance(stated, int) and stated >= rule.minimum_context_tokens
+
+
+def _variant_note(primary_alias: str) -> str:
+    """The note beside a Client-Facing Variant.
+
+    States the one thing a reader cannot see from the entry: that this
+    Alias is not a second Offering. Both Aliases send the same request.
+    """
+    return (
+        f"same request as {primary_alias}; the suffix widens the calling "
+        "client's own context budget, and the provider never sees it"
+    )
+
+
 def _declared_note(declared: Any) -> str | None:
     """The note beside a Declared Offering.
 
@@ -828,3 +905,16 @@ def _translatable_providers() -> frozenset[str]:
     from litellm_maintainer.translate import TRANSLATION_RULES
 
     return frozenset(TRANSLATION_RULES)
+
+
+def _unknown_variant_statements(policy: Policy, admitted: tuple[str, ...]) -> tuple[str, ...]:
+    """`operator_stated` Offering ids this run did not admit.
+
+    Such a line grants nothing: the Offering reached no entry, so no
+    variant was added for it. Reported rather than refused, because a Feed
+    revision can drop an Offering the operator still expects back.
+    """
+    rule = policy.client_facing_variants
+    if rule is None:
+        return ()
+    return tuple(sorted(set(rule.operator_stated) - set(admitted)))

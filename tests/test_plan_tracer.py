@@ -309,6 +309,9 @@ def test_generated_opencode_go_entries_match_the_frozen_config_with_one_differen
         name: params
         for name, params in generated_entries.items()
         if name.startswith("claude-opencode-go-")
+        # A Client-Facing Variant is a second Alias for an entry already
+        # counted here, not a further Offering. See ADR 0007.
+        and not name.endswith("[1m]")
     }
 
     assert HY3_PREVIEW_ALIAS in generated_opencode_go

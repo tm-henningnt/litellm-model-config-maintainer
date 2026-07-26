@@ -102,6 +102,21 @@ DIRECT_CHATGPT_ALIASES_RETIRED = {f"claude-{model}" for model in SEAT_MODELS}
 ONE_MILLION_MODELS = ("claude-sonnet-5", "claude-opus-5", "claude-fable-5")
 CLIENT_FACING_VARIANT_ALIASES = {f"{alias}[1m]" for alias in ONE_MILLION_MODELS}
 
+# The Generator now derives a variant for every admitted Discovered
+# Offering the Feed sizes at or above `minimum_context_tokens`, so the set
+# follows the Feed rather than a list here. Named as a predicate, not as
+# names: a Feed revision that widens one model changes the count.
+VARIANT_SUFFIX = "[1m]"
+
+
+def derived_variant_aliases(generated) -> set[str]:
+    """Every derived Client-Facing Variant Alias in a generated config."""
+    return {
+        name
+        for name in generated
+        if name.endswith(VARIANT_SUFFIX) and name not in CLIENT_FACING_VARIANT_ALIASES
+    }
+
 # `openrouter:qwen/qwen3-coder:free` was a Withheld line: the vendor
 # retired the free slug and a direct call returns 404. The Feed dropped
 # the Offering on 2026-07-26, so `doctor` reported the line as stale and
@@ -648,7 +663,13 @@ def test_the_twelve_chatgpt_worker_seats_pass_through_with_the_worker_key_unrewr
             assert params["model"] == f"openai/claude-{model}"
             assert params["api_base"] == f"http://127.0.0.1:{port}/v1"
             assert params["api_key"] == worker_key_env
-            assert "model_info" not in entry
+            # The operator declares one measured Stated Limit for every
+            # seat, identical across both seats because they share a model
+            # string. Measured 2026-07-27: the ChatGPT subscription backend
+            # accepted 369,603 tokens and refused about 398,000, so this is
+            # deliberately BELOW litellm's 1,050,000 for the OpenAI API
+            # model, which is a different backend.
+            assert entry["model_info"] == {"max_input_tokens": 350000}
 
 
 # --- The whole-config test ---------------------------------------------
@@ -698,11 +719,19 @@ def test_the_operator_policy_reproduces_78_aliases_with_four_differences_and_fou
     new_aliases = (
         SEAT_ALIASES
         | CLIENT_FACING_VARIANT_ALIASES
+        | derived_variant_aliases(generated)
         | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
     )
     denied_aliases = personal_plan_denied_aliases(operator_policy)
     retired = DIRECT_CHATGPT_ALIASES_RETIRED
-    assert len(new_aliases) == 17
+    # 14 hand-named new Aliases + 3 hand-declared Claude variants + every
+    # variant the Generator DERIVES from the Feed. The derived count follows
+    # the Feed, so it is stated as a composition rather than as a number: a
+    # Feed revision that widens one model changes it. It must not be zero,
+    # or the derivation silently stopped.
+    derived_variants = derived_variant_aliases(generated)
+    assert derived_variants, "the Generator derived no Client-Facing Variant"
+    assert len(new_aliases) == 17 + len(derived_variants)
     assert len(denied_aliases) == 9
     assert len(retired) == 6
     # The denied and the retired Aliases were both reproduced in the
@@ -714,7 +743,8 @@ def test_the_operator_policy_reproduces_78_aliases_with_four_differences_and_fou
     assert retired.isdisjoint(new_aliases)
 
     # +3: CLIENT_FACING_VARIANT_ALIASES. +1: UNWITHHELD_OPENROUTER_ALIAS.
-    assert len(generated) == 78 + 13 + 3 - 9 - 6 + 1
+    # + the variants the Generator derives from the Feed, counted above.
+    assert len(generated) == 78 + 13 + 3 - 9 - 6 + 1 + len(derived_variants)
     assert new_aliases <= set(generated)
     assert denied_aliases.isdisjoint(set(generated))
     assert retired.isdisjoint(set(generated))
@@ -750,6 +780,7 @@ def test_no_alias_translates_to_a_different_model_than_the_frozen_config(
     new_aliases = (
         SEAT_ALIASES
         | CLIENT_FACING_VARIANT_ALIASES
+        | derived_variant_aliases(generated)
         | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
     )
     mismatched_model_prefix = {

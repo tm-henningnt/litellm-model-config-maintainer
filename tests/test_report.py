@@ -476,15 +476,26 @@ def test_offered_counts_and_names_declared_offerings_alongside_discovered(
     result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
     entry_count = len(result.config["model_list"])
 
-    assert len(result.report.admitted) == entry_count
+    # One Offering can now reach two Aliases: a Client-Facing Variant is a
+    # second entry for the same admitted Offering, so entries outnumber
+    # admitted ids by exactly the number of variants.
+    assert len(result.report.admitted) + len(
+        result.report.client_facing_variants
+    ) == entry_count
     # the operator's pinned number: 74 + 12 ChatGPT worker seats + 3
     # Client-Facing Variants (CLIENT_FACING_VARIANT_ALIASES) - 9
     # personal-plan-denied Qwen Token Plan Offerings - 6 retired direct
     # ChatGPT Aliases (DIRECT_CHATGPT_ALIASES_RETIRED)
-    assert entry_count == 74 + 12 + 3 - 9 - 6
+    # + one entry per derived Client-Facing Variant.
+    assert entry_count == 74 + 12 + 3 - 9 - 6 + len(
+        result.report.client_facing_variants
+    )
 
     lines = status_lines(policy=operator_policy, health={}, report=result.report, now=NOW)
-    assert lines[0] == f"Offered: {entry_count}"
+    # "Offered" counts OFFERINGS, not Aliases. A Client-Facing Variant adds
+    # an Alias to the file without adding an Offering, so this line stays
+    # below the entry count once any variant exists.
+    assert lines[0] == f"Offered: {len(result.report.admitted)}"
 
 
 def test_offered_marks_a_declared_offering_as_declared_in_the_listing():

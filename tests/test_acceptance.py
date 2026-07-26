@@ -34,6 +34,7 @@ from litellm_maintainer.reduce import OfferingHealth
 # top-level module import, not a package import.
 from test_translate import (
     CLIENT_FACING_VARIANT_ALIASES,
+    derived_variant_aliases,
     DIRECT_CHATGPT_ALIASES_RETIRED,
     UNWITHHELD_OPENROUTER_ALIAS,
     HY3_PREVIEW_ALIAS,
@@ -131,11 +132,19 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
     new_aliases = (
         SEAT_ALIASES
         | CLIENT_FACING_VARIANT_ALIASES
+        | derived_variant_aliases(generated)
         | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
     )
     denied_aliases = personal_plan_denied_aliases(operator_policy)
 
-    assert len(new_aliases) == 17
+    # 14 hand-named new Aliases + 3 hand-declared Claude variants + every
+    # variant the Generator DERIVES from the Feed. The derived count follows
+    # the Feed, so it is stated as a composition rather than as a number: a
+    # Feed revision that widens one model changes it. It must not be zero,
+    # or the derivation silently stopped.
+    derived_variants = derived_variant_aliases(generated)
+    assert derived_variants, "the Generator derived no Client-Facing Variant"
+    assert len(new_aliases) == 17 + len(derived_variants)
     assert len(denied_aliases) == 9
     assert denied_aliases <= set(frozen)
     assert denied_aliases.isdisjoint(new_aliases)
@@ -145,7 +154,8 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
 
     # 6 retired (DIRECT_CHATGPT_ALIASES_RETIRED), 1 re-admitted when its
     # stale Withheld line was pruned (UNWITHHELD_OPENROUTER_ALIAS).
-    assert len(generated) == 78 + 13 + 3 - 9 - 6 + 1
+    # + the variants the Generator derives from the Feed, counted above.
+    assert len(generated) == 78 + 13 + 3 - 9 - 6 + 1 + len(derived_variants)
     assert new_aliases <= set(generated)
     assert DIRECT_CHATGPT_ALIASES_RETIRED.isdisjoint(set(generated)), (
         "a retired direct chatgpt/ Alias must never reach the Generated Config"
@@ -172,7 +182,7 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
         # from the frozen config. Each must reach the SAME model string
         # as its plain sibling, with no extra `litellm_params` — the
         # suffix is for the client, never for the provider.
-        if alias in CLIENT_FACING_VARIANT_ALIASES:
+        if alias in CLIENT_FACING_VARIANT_ALIASES or alias in derived_variants:
             plain = alias.removesuffix("[1m]")
             assert (
                 generated_entry["litellm_params"] == generated[plain]["litellm_params"]
@@ -346,7 +356,11 @@ def test_the_audited_snapshot_has_exactly_five_documented_differences_no_sixth(
     # this holds only because the operator's Policy declares it instead
     # (`providers.cline.response_envelope_key`). Nine Aliases carried the
     # generic prefix before that declaration existed; none does now.
-    cline_aliases = {a for a in generated if a.startswith("claude-cline-free-")}
+    cline_aliases = {
+        a
+        for a in generated
+        if a.startswith("claude-cline-free-") and not a.endswith("[1m]")
+    }
     assert len(cline_aliases) == 9
     cline_gap = {
         alias
