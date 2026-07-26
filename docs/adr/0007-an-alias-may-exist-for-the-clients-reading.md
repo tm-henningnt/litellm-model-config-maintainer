@@ -59,6 +59,24 @@ Aliases, as `/v1/models` confirmed. Claude Code still budgeted 200k for
 the plain Alias. So it does not read the proxy's Stated Limit at all. It
 reads the Alias name and nothing else.
 
+### The suffix works on any Alias, whatever model is behind it
+
+Measured 2026-07-27, and it refutes what this record first assumed. We
+expected the client to resolve `[1m]` against a base model it recognises,
+so that only a first-party Claude name could carry it. It does not.
+
+`claude-chatgpt1-gpt-5.6-luna[1m]` reports `85.4k/1m`. That Alias names no
+Claude model. It reaches a local worker on a ChatGPT subscription, through
+an `openai/` prefix.
+
+The same reading also proves the Stated Limit is not involved. The
+Stated Limit on that Alias was being overwritten by a sibling seat at the
+time — `generate` reported the collision — and the budget still read 1M.
+
+So `[1m]` is a pure client-side budget marker. It needs no Stated Limit,
+no recognised base model, and nothing on the wire. Any Alias may carry
+one.
+
 ## The client has an explicit override too
 
 Alibaba Cloud's own Claude Code setup for the Qwen models sets
@@ -103,9 +121,22 @@ litellm resolves it correctly on its own. Without the declaration the
 reported figure would come from whichever sibling registered last, which
 is an accident rather than a decision.
 
-A model whose window litellm already states correctly gets no
-Client-Facing Variant. `claude-haiku-4-5` accepts 200,000 tokens, which
-is what a client budgets for it anyway.
+A Client-Facing Variant needs no Stated Limit. The two are independent, so
+declare one only when a listing-reading caller needs the figure. On an
+Offering whose true window no source states, declare none: a variant still
+widens the client's budget, and stating a figure we cannot verify would
+add a claim without adding a capability.
+
+A model whose window a client already budgets correctly gets no
+Client-Facing Variant. `claude-haiku-4-5` accepts 200,000 tokens, which is
+the default budget anyway.
+
+**A wider budget is a claim about the client, never about the backend.**
+The suffix makes a client willing to send 1M tokens. It does not make a
+provider accept them. Where the true window is unverified, a variant moves
+the failure from an early compaction to a late refusal, deep into a long
+session. Prefer a variant on an Offering whose window a source states, and
+measure before adding one anywhere else.
 
 The Alias count grows with the client's vocabulary, not with the
 provider's. A future client that reads some other suffix needs its own
