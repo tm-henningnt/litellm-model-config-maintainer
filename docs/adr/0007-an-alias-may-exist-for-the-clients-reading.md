@@ -69,9 +69,9 @@ so that only a first-party Claude name could carry it. It does not.
 Claude model. It reaches a local worker on a ChatGPT subscription, through
 an `openai/` prefix.
 
-The same reading also proves the Stated Limit is not involved. The
-Stated Limit on that Alias was being overwritten by a sibling seat at the
-time — `generate` reported the collision — and the budget still read 1M.
+The same reading also proves the Stated Limit is not involved. A sibling
+seat was overwriting that Alias's Stated Limit at the time, and `generate`
+reported the collision. The budget still read 1M.
 
 So `[1m]` is a pure client-side budget marker. It needs no Stated Limit,
 no recognised base model, and nothing on the wire. Any Alias may carry
@@ -122,10 +122,10 @@ reported figure would come from whichever sibling registered last, which
 is an accident rather than a decision.
 
 A Client-Facing Variant needs no Stated Limit. The two are independent, so
-declare one only when a listing-reading caller needs the figure. On an
-Offering whose true window no source states, declare none: a variant still
-widens the client's budget, and stating a figure we cannot verify would
-add a claim without adding a capability.
+declare one only when a listing-reading caller needs the figure. Declare
+none on an Offering whose true window no source states. A variant still
+widens the client's budget there, and an unverified figure would add a
+claim without adding a capability.
 
 A model whose window a client already budgets correctly gets no
 Client-Facing Variant. `claude-haiku-4-5` accepts 200,000 tokens, which is
