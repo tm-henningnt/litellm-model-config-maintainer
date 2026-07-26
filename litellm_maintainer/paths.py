@@ -38,6 +38,16 @@ def policy_path(home: Path | None = None) -> Path:
     return instance_home(home) / "policy.yaml"
 
 
+def feed_document_path(home: Path | None = None) -> Path:
+    """Return the path to the Feed Document.
+
+    Written only by `fetch`. It lives beside Policy rather than under
+    `state/`, because it is not our state: it is the Feed's own
+    document, held locally.
+    """
+    return instance_home(home) / "feed.json"
+
+
 def health_path(home: Path | None = None) -> Path:
     """Return the path to the Health State file."""
     return instance_home(home) / "state" / "health.json"

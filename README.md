@@ -4,9 +4,9 @@ Keeps a litellm proxy's `config.yaml` current. The tool reads a model
 discovery feed, applies your policy, checks that the models answer, and
 writes the config.
 
-Status: designed, not yet implemented. The design is settled and recorded
-in [CONTEXT.md](./CONTEXT.md) and [docs/adr/](./docs/adr/). The code
-comes next.
+Status: implemented. The design is recorded in [CONTEXT.md](./CONTEXT.md)
+and [docs/adr/](./docs/adr/). Start with
+[docs/getting-started.md](./docs/getting-started.md).
 
 ## The problem
 
@@ -22,16 +22,18 @@ endpoints return non-standard response shapes. Nobody wants to re-test
 
 ## Design
 
-Four files. Each has exactly one writer, so no process can overwrite
+Six files. Each has exactly one writer, so no process can overwrite
 another's work. See
 [ADR 0001](./docs/adr/0001-one-writer-per-file.md).
 
 | File | Writer | Holds |
 | --- | --- | --- |
-| `policy.yaml` | you | selection rules, names, withheld models, schedule |
+| `policy.yaml` | the operator, by hand or through the Operator Surface | selection rules, names, withheld models, schedule |
+| `feed.json` | Fetch | the Feed's own published Offerings, as of one download |
 | `state/observations.jsonl` | the proxy | failures seen in real traffic |
-| `state/health.json` | the maintainer | current health per model |
-| `config.yaml` | the generator | the output litellm reads |
+| `state/health.json` | the maintainer | current health per Offering |
+| `config.yaml` | the Generator | the output litellm reads |
+| Previous-run record | the code that ends a run | what the last run offered and reported, for "added" vs. "new" |
 
 A model reaches the config when your policy admits it and its health
 permits it.
@@ -53,6 +55,8 @@ precise, and the code uses them.
 - **Reports** what changed. It notifies you only when the offered models
   change or a decision needs you.
 - **Refuses** to write an implausible result. It keeps snapshots.
+- **Answers** what you can spend through right now, and which model to
+  use for a task, via `entitlements` and `guidance`.
 
 ## Your data stays out of this repository
 
@@ -71,10 +75,13 @@ we hit. Two of them cost a day each. Read it before you add a provider.
 ## Repository layout
 
 ```
-policy.example.yaml      a worked example to copy
-providers/               custom litellm provider handlers
-scripts/                 direct and proxy model checks
-docs/gotchas.md          provider and litellm traps
-docs/adr/                architecture decisions
-CONTEXT.md               the vocabulary
+policy.example.yaml         a worked example to copy
+providers/                  custom litellm provider handlers
+scripts/                    direct and proxy model checks
+docs/getting-started.md     install and first run, one path
+docs/operations.md          the jobs you repeat
+docs/agent-guidance.md      guidance and entitlements, for an orchestrating agent
+docs/gotchas.md             provider and litellm traps
+docs/adr/                   architecture decisions
+CONTEXT.md                  the vocabulary
 ```

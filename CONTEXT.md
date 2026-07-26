@@ -34,6 +34,18 @@ The underlying model an Offering exposes. One Canonical Model can reach
 us through several Offerings — `glm-5.2` arrives via OpenCode Go,
 ClinePass, and the Qwen Token Plan.
 
+**Entitlement**:
+The operator's spending relationship with one provider. It states
+whether the provider draws on one shared pool or on per-model limits,
+what a call costs us, and what our own Health State currently says
+about the provider's Offerings. A provider is who serves the model; an
+Entitlement is what using them costs us. Policy declares the kind as
+`shared_pool` or `per_model`, and `per_model` is the default, because
+it never over-claims. The kind explains an observation. It never
+propagates one — see ADR 0004.
+_Avoid_: lane, quota, budget, plan, provider (the provider serves; the
+Entitlement bills)
+
 **Passthrough Auth**:
 An Offering whose credentials come from the calling client rather than
 from the proxy. Two things follow. The Prober cannot test it, because a
@@ -54,15 +66,25 @@ Alias, because it has no Feed id. The proxy knows only the Alias, so an
 Observation must be translated to the Health Key before it is folded in.
 _Avoid_: offering key, model key, id
 
-### The five files
+### The six files
 
 Each has exactly one writer. That rule is the point.
 
 **Policy**:
-The operator's hand-written declaration of which Offerings may be used,
-under which Aliases, and which are deliberately withheld and why.
-Written only by a human.
+The operator's declaration of which Offerings may be used, under which
+Aliases, and which are deliberately withheld and why. Written only by
+the operator: by hand in an editor, or through the Operator Surface. No
+part of the run path writes it — see ADR 0003.
 _Avoid_: config, settings, rules
+
+**Feed Document**:
+The Feed's published document, as it exists on our disk. The Feed is
+the authority for what it says; this file is our copy of one moment of
+it. Written only by Fetch, and promoted only after it parses and passes
+the plausibility check, so a failed download leaves the last good copy
+in place.
+_Avoid_: feed file, cache, snapshot (a snapshot is a Generated Config
+kept for rollback)
 
 **Health State**:
 The machine's record of whether each Offering currently answers, and
@@ -137,6 +159,21 @@ _Avoid_: unknown, error, skipped, failed
 **Generator**:
 Reads Feed, Policy, and Health State; writes Generated Config.
 
+**Fetch**:
+Downloads the Feed and writes the Feed Document. The only writer of
+that file. It promotes a download only after the document parses and
+holds a plausible number of Offerings; otherwise it keeps the previous
+Feed Document and reports the failure.
+_Avoid_: sync, update, refresh
+
+**Operator Surface**:
+The commands through which the operator inspects the system and records
+a decision. The only writer of Policy other than an editor. It holds
+the lock, refuses a write when Policy changed on disk since it read the
+file, and prints the change it made. It is never part of the run path.
+An agent driving these commands acts as the operator's instrument.
+_Avoid_: admin, UI, TUI, console
+
 ### States an Offering can be in
 
 **Withheld**:
@@ -172,3 +209,31 @@ The two disagree legitimately: a withdrawn identifier commonly serves for
 a grace period.
 _Avoid_: deprecated, retired (those are the Feed's words for its own
 catalogue, not statements about whether a call succeeds)
+
+### Guidance
+
+**Guidance Row**:
+One model offered now, ranked against the others by one of the Feed's
+own quality scores, carrying every Route that reaches it. A row names
+the model; its Routes name the Aliases. A Discovered Offering's row is
+its Canonical Model, never its Alias, because most Canonical Models
+have several Routes and a flat list of Aliases would repeat one model
+before naming a second. A Declared Offering has no Canonical Model, so
+its row is its Alias and carries no score.
+_Avoid_: recommendation, suggestion, pick
+
+**Route**:
+One Alias through which a Guidance Row's Canonical Model can be
+reached, with its Entitlement and its current health. Routes within a
+row are ordered by what they cost, cheapest first, so the order doubles
+as a failover order.
+_Avoid_: option, path, deployment
+
+**Client Advisory**:
+The part of a guidance answer that describes the drift between the
+Generated Config and the model list a client cached earlier. The proxy
+resolves a call by Alias, not by what the client last fetched, so an
+Alias added since then is callable at once. An Alias removed since then
+is not, and the Advisory gives the reason and the reset time so a
+caller stops retrying a dead Alias.
+_Avoid_: warning, note, stale list

@@ -13,6 +13,9 @@ dependencies = [
     "httpx",
 ]
 
+[project.scripts]
+litellm-maintainer = "litellm_maintainer.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest",

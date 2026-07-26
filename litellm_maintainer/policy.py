@@ -47,6 +47,7 @@ TOP_LEVEL_KEYS = {
     "safety",
     "translation_overrides",
     "proxy_settings",
+    "feed",
 }
 
 # `translation_overrides` and `proxy_settings` are optional. Neither is
@@ -54,9 +55,26 @@ TOP_LEVEL_KEYS = {
 # per-Offering exception, and leave `proxy_settings` out of a Policy
 # that adds no non-derived proxy setting. A Policy naming neither
 # produces exactly the Generated Config this tool always produced.
-REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {"translation_overrides", "proxy_settings"}
+# `feed` is optional too. A Policy without it names no Feed URL, so
+# `fetch` has nothing to download and says so; every other command
+# still reads the Feed Document from `--feed`.
+REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {
+    "translation_overrides",
+    "proxy_settings",
+    "feed",
+}
 
-PROVIDER_RULE_KEYS = {"mode", "pricing", "models", "translation"}
+PROVIDER_RULE_KEYS = {"mode", "pricing", "models", "translation", "entitlement"}
+FEED_KEYS = {"url", "credential_env", "maximum_age_hours"}
+
+# The two Entitlement kinds. `per_model` is the default for a provider
+# that states none, because it is the reading that never over-claims:
+# it treats each Offering's failure as its own. See CONTEXT.md,
+# "Entitlement", and ADR 0004 for why neither kind ever propagates a
+# failure to a sibling.
+SHARED_POOL = "shared_pool"
+PER_MODEL = "per_model"
+VALID_ENTITLEMENTS = {SHARED_POOL, PER_MODEL}
 NAMING_KEYS = {"provider_labels", "alias_overrides", "alias_prefix"}
 PROXY_SETTINGS_KEYS = {"general_settings", "litellm_settings"}
 DECLARED_KEYS = {
@@ -131,12 +149,34 @@ class ProviderRule:
     "Selection" section. `translation` overrides the per-provider
     translation rule for this provider; leave it unset for the ordinary
     case.
+
+    `entitlement` states whether the provider bills from one shared pool
+    or from per-model limits. It changes how the Entitlement view reads a
+    set of failures, and nothing else: it never writes Health State and
+    never removes an Offering from the Generated Config. See ADR 0004.
     """
 
     mode: str
     pricing: tuple[str, ...] | None = None
     models: tuple[str, ...] | None = None
     translation: dict[str, Any] | None = None
+    entitlement: str = PER_MODEL
+
+
+@dataclass(frozen=True)
+class FeedSource:
+    """Where `fetch` downloads the Feed Document from.
+
+    `url` is the Feed's own address. `credential_env` names the
+    environment variable holding a bearer token, when the Feed needs
+    one; it never holds the token itself, exactly as a Declared
+    Offering never holds a key. `maximum_age_hours` is the age past
+    which `doctor` and `status` call the Feed Document stale.
+    """
+
+    url: str
+    credential_env: str | None = None
+    maximum_age_hours: float = 24.0
 
 
 @dataclass(frozen=True)
@@ -273,6 +313,11 @@ class Policy:
     # so a Policy that never sets `proxy_settings` behaves exactly as
     # before.
     proxy_settings: ProxySettings = field(default_factory=ProxySettings)
+    # Where `fetch` downloads the Feed Document from. `None` when the
+    # Policy names no `feed` block: `fetch` then has nothing to do and
+    # reports so, while every other command still reads the Feed
+    # Document from the path it is given.
+    feed: FeedSource | None = None
 
 
 def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
@@ -306,7 +351,47 @@ def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
     if translation is not None:
         translation = dict(_require_dict(translation, f"{prefix}.translation"))
 
-    return ProviderRule(mode=mode, pricing=pricing, models=models, translation=translation)
+    entitlement = raw.get("entitlement", PER_MODEL)
+    if entitlement not in VALID_ENTITLEMENTS:
+        raise PolicyError(
+            f"'{prefix}.entitlement' must be one of "
+            f"{sorted(VALID_ENTITLEMENTS)}, got {entitlement!r}"
+        )
+
+    return ProviderRule(
+        mode=mode,
+        pricing=pricing,
+        models=models,
+        translation=translation,
+        entitlement=entitlement,
+    )
+
+
+def _parse_feed(raw: Any) -> FeedSource | None:
+    if raw is None:
+        return None
+    raw = _require_dict(raw, "feed")
+    _reject_unknown_keys(raw, FEED_KEYS, "feed")
+
+    url = _require_str(raw.get("url"), "feed.url")
+
+    credential_env = raw.get("credential_env")
+    if credential_env is not None:
+        credential_env = _require_str(credential_env, "feed.credential_env")
+
+    maximum_age_hours = 24.0
+    if raw.get("maximum_age_hours") is not None:
+        maximum_age_hours = _require_number(
+            raw["maximum_age_hours"], "feed.maximum_age_hours"
+        )
+        if maximum_age_hours <= 0:
+            raise PolicyError("'feed.maximum_age_hours' must be greater than zero")
+
+    return FeedSource(
+        url=url,
+        credential_env=credential_env,
+        maximum_age_hours=maximum_age_hours,
+    )
 
 
 def _parse_providers(raw: Any) -> dict[str, ProviderRule]:
@@ -506,6 +591,7 @@ def parse_policy(raw: Any) -> Policy:
             raw.get("translation_overrides", {})
         ),
         proxy_settings=_parse_proxy_settings(raw.get("proxy_settings", {})),
+        feed=_parse_feed(raw.get("feed")),
     )
 
 
@@ -533,7 +619,7 @@ def describe_policy(policy: Policy) -> str:
     lines.append("Providers:")
     for provider_id in sorted(policy.providers):
         rule = policy.providers[provider_id]
-        detail = f"mode={rule.mode}"
+        detail = f"mode={rule.mode} entitlement={rule.entitlement}"
         if rule.pricing:
             detail += f" pricing={list(rule.pricing)}"
         if rule.models:

@@ -84,6 +84,22 @@ class Feed:
     notices: tuple[dict[str, Any], ...]
     raw: dict[str, Any]
 
+    @property
+    def generated_at(self) -> str | None:
+        """When the Feed built this document, as it states itself.
+
+        Read from the document's own `feed.generated_at`. Staleness is
+        judged against this value and the Policy's
+        `feed.maximum_age_hours`, never against the file's mtime, which
+        records when we downloaded it rather than when it was built.
+
+        The document also carries `expires_at` and
+        `default_stale_after_seconds`, and the two have been seen to
+        disagree by a factor of 24 in one audited snapshot. Neither is
+        read here for that reason: the operator's own threshold decides.
+        """
+        return (self.raw.get("feed") or {}).get("generated_at")
+
     def offerings_for(self, provider_id: str) -> tuple[Offering, ...]:
         return tuple(o for o in self.offerings if o.provider_id == provider_id)
 

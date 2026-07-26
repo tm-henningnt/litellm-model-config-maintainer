@@ -1,0 +1,630 @@
+"""Ranked picks for a calling agent: which model, then which route.
+
+`guidance` answers "what should I use for this kind of work". A Guidance
+Row is one Canonical Model, ranked by one of the Feed's own quality
+scores, carrying every Route that reaches it in cost order (CONTEXT.md,
+"Guidance Row", "Route"). ADR 0005 records the shape and its limits.
+
+**A row is a model, not an Alias.** In the audited Feed, 345 of 618
+Canonical Models have more than one Route; `glm-5.2` has seven. A ranked
+list of Aliases would name one model seven times before reaching the
+second.
+
+**No balance is ever claimed.** Nothing we can read knows how much
+credit is left, so this module reports what was measured: which Routes
+answer, which refused, why, and when a refusal said it clears. Cost is
+the Feed's own token rate plus a cost basis. See ADR 0005.
+
+**Two orderings, never blended.** Rows descend by the requested score.
+Routes within a row ascend by what they cost, so the Route order doubles
+as a failover order. `prefer` re-sorts the rows into cost tiers for bulk
+work. A single weighted composite was rejected: the weights would be
+arbitrary and the result unexplainable.
+
+Every function here is a pure transform. Reading files and printing is
+the CLI's job.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from litellm_maintainer import naming
+from litellm_maintainer.entitlements import (
+    FLAT_RATE,
+    FREE,
+    METERED,
+    PASSTHROUGH,
+    UNKNOWN_BASIS,
+    cost_basis_for_pricing_kind,
+)
+from litellm_maintainer.feed import Feed, Offering
+from litellm_maintainer.notify import PreviousRunState
+from litellm_maintainer.plan import PlanReport
+from litellm_maintainer.policy import Policy
+from litellm_maintainer.reduce import OfferingHealth
+
+# Consumers parse this output, so it carries its own version. Raise it
+# when a field changes meaning or leaves.
+SCHEMA_VERSION = "1"
+
+# The axes are the Feed's own score names, so this module invents no
+# taxonomy of its own. A caller asking for an axis the Feed does not
+# score gets an error naming these, never a silent fallback to another
+# axis.
+AXES = {
+    "coding": "coding_score",
+    "reasoning": "reasoning_score",
+    "agentic": "agentic_score",
+    "speed": "speed_score",
+}
+
+# Cheapest first. This is the Route order within a row, and the tier
+# order under `prefer`. `unknown` sorts last: an unpriced Route may bill,
+# so it is never presented as cheap.
+_BASIS_ORDER = (FREE, FLAT_RATE, PASSTHROUGH, METERED, UNKNOWN_BASIS)
+
+PREFERABLE_BASES = (FREE, FLAT_RATE)
+
+# The provider id a Declared Offering reports. It has no Feed provider,
+# because the Feed does not publish it at all. This value marks that
+# fact instead of leaving the field empty.
+DECLARED_PROVIDER = "declared"
+
+
+class GuidanceError(ValueError):
+    """A caller asked for something this module cannot answer."""
+
+
+@dataclass(frozen=True)
+class Route:
+    """One Alias through which a row's Canonical Model can be reached."""
+
+    alias: str
+    offering_id: str
+    provider_id: str
+    cost_basis: str
+    available: bool
+    entitlement: str
+    input_usd_per_1m_tokens: float | None = None
+    output_usd_per_1m_tokens: float | None = None
+    context_tokens: int | None = None
+    max_output_tokens: int | None = None
+    reason: str | None = None
+    refills_at: datetime | None = None
+    last_success_at: datetime | None = None
+
+    @property
+    def rate_is_list_price(self) -> bool:
+        """Whether the stated rate is a list price rather than a bill.
+
+        True for a flat-rate Route: `pricing.py` writes the same
+        distinction into the Generated Config, because summing a
+        subscription's token rate into an invoice would be wrong.
+        """
+        return self.cost_basis in (FREE, FLAT_RATE)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "alias": self.alias,
+            "offering_id": self.offering_id,
+            "provider_id": self.provider_id,
+            "cost_basis": self.cost_basis,
+            "entitlement": self.entitlement,
+            "available": self.available,
+            "rate_is_list_price": self.rate_is_list_price,
+            "input_usd_per_1m_tokens": self.input_usd_per_1m_tokens,
+            "output_usd_per_1m_tokens": self.output_usd_per_1m_tokens,
+            "context_tokens": self.context_tokens,
+            "max_output_tokens": self.max_output_tokens,
+            "reason": self.reason,
+            "refills_at": self.refills_at.isoformat() if self.refills_at else None,
+        }
+
+
+@dataclass(frozen=True)
+class GuidanceRow:
+    """One Canonical Model and every Route that reaches it."""
+
+    canonical_model_id: str
+    display_name: str
+    score: float | None
+    scores: dict[str, float | None]
+    routes: tuple[Route, ...]
+    capabilities: tuple[str, ...] = ()
+
+    @property
+    def best_route(self) -> Route | None:
+        """The first available Route, which is the cheapest one that answers."""
+        for route in self.routes:
+            if route.available:
+                return route
+        return None
+
+    @property
+    def callable_now(self) -> bool:
+        return self.best_route is not None
+
+    @property
+    def why(self) -> str:
+        """One line stating why this row is where it is, from its own inputs."""
+        route = self.best_route
+        if route is None:
+            return "no Route answers right now; every Route is excluded"
+        parts = []
+        if self.score is not None:
+            parts.append(f"scores {self.score:g} on the requested axis")
+        elif route.entitlement == "declared":
+            # Not a gap in the Feed: the operator declared this Offering
+            # because the Feed does not cover it. Ranking it last is a
+            # consequence of having no score, not a judgement about it.
+            parts.append(
+                "declared by the operator, so the Feed does not score it; "
+                "rank it yourself"
+            )
+        else:
+            parts.append("carries no score on the requested axis")
+        if route.cost_basis == FREE:
+            parts.append("reachable free")
+        elif route.cost_basis == FLAT_RATE:
+            parts.append("no marginal cost, drains a flat-rate window")
+        elif route.cost_basis == METERED:
+            parts.append("metered, so it bills per token")
+        elif route.cost_basis == PASSTHROUGH:
+            parts.append("billed to the calling client's own credential")
+        else:
+            parts.append("unpriced, so treat it as billable")
+        alternatives = sum(1 for r in self.routes if r.available) - 1
+        if alternatives > 0:
+            parts.append(f"{alternatives} further Route(s) if this one refuses")
+        return "; ".join(parts)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "canonical_model_id": self.canonical_model_id,
+            "display_name": self.display_name,
+            "score": self.score,
+            "scores": dict(self.scores),
+            "capabilities": list(self.capabilities),
+            "callable_now": self.callable_now,
+            "why": self.why,
+            "routes": [r.as_dict() for r in self.routes],
+        }
+
+
+@dataclass(frozen=True)
+class RemovedAlias:
+    """An Alias a client may hold that the proxy no longer serves."""
+
+    alias: str
+    offering_id: str
+    reason: str | None
+    refills_at: datetime | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "alias": self.alias,
+            "offering_id": self.offering_id,
+            "reason": self.reason,
+            "refills_at": self.refills_at.isoformat() if self.refills_at else None,
+        }
+
+
+ADVISORY_NOTE = (
+    "An Alias listed here is callable by exact id even when it is absent "
+    "from a model list your client cached earlier. The proxy resolves a "
+    "call by Alias, not by what your client last fetched. An Alias in "
+    "removed_last_run is no longer served: read its reason and refills_at "
+    "rather than retrying it."
+)
+
+
+@dataclass(frozen=True)
+class ClientAdvisory:
+    """The drift between the Generated Config and a client's cached list.
+
+    A client fetches the model list once and caches it; the config
+    changes underneath. Both directions matter, and only one is
+    recoverable by the caller on its own. See CONTEXT.md, "Client
+    Advisory".
+    """
+
+    added_last_run: tuple[str, ...] = ()
+    removed_last_run: tuple[RemovedAlias, ...] = ()
+    note: str = ADVISORY_NOTE
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "note": self.note,
+            "added_last_run": list(self.added_last_run),
+            "removed_last_run": [r.as_dict() for r in self.removed_last_run],
+        }
+
+
+@dataclass(frozen=True)
+class Guidance:
+    """A whole guidance answer, as a caller receives it."""
+
+    axis: str
+    rows: tuple[GuidanceRow, ...] = ()
+    advisory: ClientAdvisory = field(default_factory=ClientAdvisory)
+    feed_generated_at: str | None = None
+    derived_at: datetime | None = None
+    prefer: str | None = None
+    warnings: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "axis": self.axis,
+            "prefer": self.prefer,
+            "derived_at": self.derived_at.isoformat() if self.derived_at else None,
+            "feed_generated_at": self.feed_generated_at,
+            "warnings": list(self.warnings),
+            "client_advisory": self.advisory.as_dict(),
+            "rows": [r.as_dict() for r in self.rows],
+        }
+
+
+def _score(offering: Offering, axis_field: str) -> float | None:
+    value = offering.quality.get(axis_field)
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def _basis_rank(basis: str) -> int:
+    try:
+        return _BASIS_ORDER.index(basis)
+    except ValueError:
+        return len(_BASIS_ORDER)
+
+
+def _route_sort_key(route: Route) -> tuple:
+    """Available first, then cheapest, then the Route that answered most recently.
+
+    Availability outranks cost on purpose: a failover order whose first
+    entry cannot be called is not a failover order.
+    """
+    last_success = route.last_success_at.timestamp() if route.last_success_at else 0.0
+    return (not route.available, _basis_rank(route.cost_basis), -last_success)
+
+
+def derive(
+    *,
+    feed: Feed,
+    policy: Policy,
+    health: dict[str, OfferingHealth],
+    report: PlanReport,
+    now: datetime,
+    axis: str = "coding",
+    prefer: str | None = None,
+    previous: PreviousRunState | None = None,
+    limit: int | None = None,
+    warnings: tuple[str, ...] = (),
+) -> Guidance:
+    """Build the ranked answer. Pure: reads values, returns a value.
+
+    Raise `GuidanceError` when `axis` or `prefer` names something this
+    module cannot answer, rather than quietly answering a different
+    question.
+    """
+    if axis not in AXES:
+        raise GuidanceError(
+            f"'{axis}' is not a scored axis. The Feed scores: {sorted(AXES)}"
+        )
+    if prefer is not None and prefer not in PREFERABLE_BASES:
+        raise GuidanceError(
+            f"'{prefer}' is not a preferable cost basis. Use one of "
+            f"{sorted(PREFERABLE_BASES)}"
+        )
+    axis_field = AXES[axis]
+
+    rows_by_model: dict[str, list[Route]] = {}
+    offering_by_model: dict[str, list[Offering]] = {}
+
+    for offering_id in list(report.admitted) + list(report.excluded):
+        offering = feed.offering(offering_id)
+        if offering is None:
+            continue
+        available = offering_id in report.admitted
+        alias = report.aliases.get(offering_id)
+        if alias is None:
+            try:
+                alias = naming.alias_for(policy, offering_id)
+            except Exception:  # noqa: BLE001 - an Alias we cannot derive is not reportable
+                continue
+        record = health.get(offering_id)
+        rule = policy.providers.get(offering.provider_id)
+        model_key = (offering.raw.get("canonical_model") or {}).get("id") or offering_id
+
+        rows_by_model.setdefault(model_key, []).append(
+            Route(
+                alias=alias,
+                offering_id=offering_id,
+                provider_id=offering.provider_id,
+                cost_basis=cost_basis_for_pricing_kind(offering.pricing_kind),
+                available=available,
+                entitlement=rule.entitlement if rule is not None else "per_model",
+                input_usd_per_1m_tokens=offering.pricing.get("input_usd_per_1m_tokens"),
+                output_usd_per_1m_tokens=offering.pricing.get("output_usd_per_1m_tokens"),
+                context_tokens=(offering.raw.get("limits") or {}).get("context_tokens"),
+                max_output_tokens=(offering.raw.get("limits") or {}).get("max_output_tokens"),
+                reason=record.reason if record is not None else None,
+                refills_at=record.reset_at if record is not None else None,
+                last_success_at=record.last_success_at if record is not None else None,
+            )
+        )
+        offering_by_model.setdefault(model_key, []).append(offering)
+
+    # Declared Offerings reach the proxy too, and the Feed knows nothing
+    # about them. Leaving them out made the strongest models on the proxy
+    # invisible to the caller: a direct vendor entry is often the best
+    # model offered, and it carries no Feed record at all. Each becomes
+    # its own row with no score, so the score ordering puts it last while
+    # the answer still admits it exists.
+    for declared in policy.declared:
+        if declared.alias not in report.admitted and declared.alias not in report.excluded:
+            continue
+        record = health.get(declared.alias)
+        rows_by_model.setdefault(declared.alias, []).append(
+            Route(
+                alias=declared.alias,
+                offering_id=declared.alias,
+                provider_id=DECLARED_PROVIDER,
+                cost_basis=PASSTHROUGH if declared.passthrough_auth else UNKNOWN_BASIS,
+                available=declared.alias in report.admitted,
+                entitlement="declared",
+                reason=record.reason if record is not None else None,
+                refills_at=record.reset_at if record is not None else None,
+                last_success_at=record.last_success_at if record is not None else None,
+            )
+        )
+
+    rows: list[GuidanceRow] = []
+    for model_key, routes in rows_by_model.items():
+        if model_key not in offering_by_model:
+            # A Declared Offering. It has no Feed record, so it has no
+            # score and no capability list. Say so rather than guess.
+            rows.append(
+                GuidanceRow(
+                    canonical_model_id=model_key,
+                    display_name=model_key,
+                    score=None,
+                    scores={name: None for name in AXES},
+                    routes=tuple(routes),
+                )
+            )
+            continue
+        offerings = offering_by_model[model_key]
+        scores = {
+            name: _best_score(offerings, field_name) for name, field_name in AXES.items()
+        }
+        first = offerings[0]
+        rows.append(
+            GuidanceRow(
+                canonical_model_id=model_key,
+                display_name=first.raw.get("display_name") or model_key,
+                score=_best_score(offerings, axis_field),
+                scores=scores,
+                routes=tuple(sorted(routes, key=_route_sort_key)),
+                capabilities=first.capabilities,
+            )
+        )
+
+    rows.sort(key=lambda row: _row_sort_key(row, prefer=prefer))
+    if limit is not None:
+        rows = rows[:limit]
+
+    return Guidance(
+        axis=axis,
+        rows=tuple(rows),
+        advisory=build_advisory(
+            policy=policy, report=report, health=health, previous=previous
+        ),
+        feed_generated_at=feed.generated_at,
+        derived_at=now,
+        prefer=prefer,
+        warnings=warnings,
+    )
+
+
+def _best_score(offerings: list[Offering], axis_field: str) -> float | None:
+    """The highest score any Route's record states for this model.
+
+    Routes to one Canonical Model can carry different scores, because
+    each Offering carries its own record. The score describes the model,
+    so the highest stated value is taken and the disagreement is not
+    treated as two models.
+    """
+    values = [s for s in (_score(o, axis_field) for o in offerings) if s is not None]
+    return max(values) if values else None
+
+
+def _row_sort_key(row: GuidanceRow, *, prefer: str | None) -> tuple:
+    """Score descending, callable rows first. `prefer` adds a cost tier in front.
+
+    A row with no score on the requested axis sorts last rather than
+    being dropped: it is admitted, so it is callable, and hiding it would
+    make the answer look shorter than the truth.
+    """
+    score = row.score if row.score is not None else float("-inf")
+    tier = 0
+    if prefer is not None:
+        route = row.best_route
+        tier = 0 if route is not None and route.cost_basis == prefer else 1
+    return (tier, not row.callable_now, -score, row.canonical_model_id)
+
+
+def build_advisory(
+    *,
+    policy: Policy,
+    report: PlanReport,
+    health: dict[str, OfferingHealth],
+    previous: PreviousRunState | None,
+) -> ClientAdvisory:
+    """Name the Aliases the last run added and removed.
+
+    Both sets come from the Previous-run record, which already holds the
+    previous `admitted` id set (CONTEXT.md, "Previous-run record"), so
+    this needs no new file. With no previous record — a first run — the
+    sets are empty and the note still stands on its own.
+    """
+    if previous is None:
+        return ClientAdvisory()
+
+    current = set(report.admitted)
+    added = sorted(current - set(previous.admitted))
+    removed = sorted(set(previous.admitted) - current)
+
+    added_aliases = tuple(
+        alias for alias in (_alias_for(policy, report, oid) for oid in added) if alias
+    )
+    removed_aliases = []
+    for offering_id in removed:
+        alias = _alias_for(policy, report, offering_id)
+        if alias is None:
+            continue
+        record = health.get(offering_id)
+        removed_aliases.append(
+            RemovedAlias(
+                alias=alias,
+                offering_id=offering_id,
+                reason=record.reason if record is not None else None,
+                refills_at=record.reset_at if record is not None else None,
+            )
+        )
+
+    return ClientAdvisory(
+        added_last_run=added_aliases, removed_last_run=tuple(removed_aliases)
+    )
+
+
+def _alias_for(policy: Policy, report: PlanReport, offering_id: str) -> str | None:
+    alias = report.aliases.get(offering_id)
+    if alias is not None:
+        return alias
+    try:
+        return naming.alias_for(policy, offering_id)
+    except Exception:  # noqa: BLE001 - an Alias we cannot derive is not reportable
+        return None
+
+
+# --- Rendering -----------------------------------------------------------
+
+
+def render_text(guidance: Guidance) -> str:
+    """Render for an operator to read."""
+    lines: list[str] = []
+    for warning in guidance.warnings:
+        lines.append(f"warning: {warning}")
+    if guidance.warnings:
+        lines.append("")
+
+    header = f"Ranked by {guidance.axis}"
+    if guidance.prefer:
+        header += f", preferring {guidance.prefer}"
+    lines.append(header)
+    lines.append(f"Feed generated at: {guidance.feed_generated_at or 'unstated'}")
+    lines.append("")
+
+    if not guidance.rows:
+        lines.append("Nothing is offered, so there is nothing to rank.")
+        return "\n".join(lines) + "\n"
+
+    for index, row in enumerate(guidance.rows, start=1):
+        score = f"{row.score:g}" if row.score is not None else "unscored"
+        lines.append(f"{index}. {row.canonical_model_id}  {guidance.axis}={score}")
+        lines.append(f"   why: {row.why}")
+        for position, route in enumerate(row.routes, start=1):
+            state = "available" if route.available else (route.reason or "excluded")
+            detail = (
+                f"   {position}. {route.alias}  {route.cost_basis}  "
+                f"{route.provider_id}  {state}"
+            )
+            if route.refills_at is not None:
+                detail += f"  refills {route.refills_at.isoformat()}"
+            lines.append(detail)
+        lines.append("")
+
+    lines.extend(_advisory_lines(guidance.advisory))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _advisory_lines(advisory: ClientAdvisory) -> list[str]:
+    lines = ["Client advisory", f"  {advisory.note}"]
+    if advisory.added_last_run:
+        lines.append(f"  added last run: {', '.join(advisory.added_last_run)}")
+    if advisory.removed_last_run:
+        for removed in advisory.removed_last_run:
+            detail = f"  removed last run: {removed.alias} — {removed.reason or 'reason unrecorded'}"
+            if removed.refills_at is not None:
+                detail += f", refills {removed.refills_at.isoformat()}"
+            lines.append(detail)
+    if not advisory.added_last_run and not advisory.removed_last_run:
+        lines.append("  the last run added and removed nothing")
+    return lines
+
+
+def render_markdown(guidance: Guidance) -> str:
+    """Render as Markdown, for a scheduled task to redirect into a project."""
+    lines: list[str] = [f"# Model guidance — {guidance.axis}", ""]
+    lines.append(f"Feed generated at: `{guidance.feed_generated_at or 'unstated'}`.")
+    if guidance.derived_at is not None:
+        lines.append(f"Derived at: `{guidance.derived_at.isoformat()}`.")
+    lines.append("")
+    for warning in guidance.warnings:
+        lines.append(f"> Warning: {warning}")
+    if guidance.warnings:
+        lines.append("")
+
+    if not guidance.rows:
+        lines.append("Nothing is offered.")
+        return "\n".join(lines) + "\n"
+
+    for index, row in enumerate(guidance.rows, start=1):
+        score = f"{row.score:g}" if row.score is not None else "unscored"
+        lines.append(f"## {index}. `{row.canonical_model_id}` — {guidance.axis} {score}")
+        lines.append("")
+        # Not `str.capitalize()`: it lowercases every other character, so
+        # the term "Feed" came out as "feed". CONTEXT.md's terms keep
+        # their case.
+        lines.append(row.why[:1].upper() + row.why[1:] + ".")
+        lines.append("")
+        lines.append("| # | Alias | Cost | Provider | State |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for position, route in enumerate(row.routes, start=1):
+            state = "available" if route.available else (route.reason or "excluded")
+            if route.refills_at is not None:
+                state += f" (refills `{route.refills_at.isoformat()}`)"
+            lines.append(
+                f"| {position} | `{route.alias}` | {route.cost_basis} | "
+                f"`{route.provider_id}` | {state} |"
+            )
+        lines.append("")
+
+    lines.append("## Client advisory")
+    lines.append("")
+    lines.append(guidance.advisory.note)
+    lines.append("")
+    if guidance.advisory.added_last_run:
+        lines.append("Added on the last run:")
+        lines.append("")
+        for alias in guidance.advisory.added_last_run:
+            lines.append(f"- `{alias}`")
+        lines.append("")
+    if guidance.advisory.removed_last_run:
+        lines.append("Removed on the last run, so no longer callable:")
+        lines.append("")
+        for removed in guidance.advisory.removed_last_run:
+            refill = (
+                f", refills `{removed.refills_at.isoformat()}`"
+                if removed.refills_at
+                else ""
+            )
+            lines.append(
+                f"- `{removed.alias}` — {removed.reason or 'reason unrecorded'}{refill}"
+            )
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"

@@ -33,7 +33,13 @@ from litellm_maintainer.reduce import OfferingHealth
 # --- The run log ---------------------------------------------------------
 
 
-def run_log_line(*, now: datetime, report: PlanReport, notification_count: int) -> str:
+def run_log_line(
+    *,
+    now: datetime,
+    report: PlanReport,
+    notification_count: int,
+    note: str | None = None,
+) -> str:
     """Build one run-log line. Pure: takes values, returns text.
 
     A quiet run — no admitted change, no new Candidate, nothing
@@ -42,8 +48,14 @@ def run_log_line(*, now: datetime, report: PlanReport, notification_count: int) 
     number of notifications this run fired. A reader can then tell a
     quiet run (0) from a loud one at a glance, with no need to re-read
     the whole report.
+
+    `note` appends one condition the run survived but should record — a
+    failed Feed fetch, for example. It lands in the run log rather than
+    only on the terminal, so a reader can see that three consecutive
+    ticks planned on the same stale Feed Document. A run with nothing to
+    note produces exactly the line it always produced.
     """
-    return (
+    line = (
         f"{now.isoformat()} run: offered={len(report.admitted)} "
         f"candidates={len(report.candidates)} "
         f"sunsetting={len(report.sunsetting)} "
@@ -51,10 +63,19 @@ def run_log_line(*, now: datetime, report: PlanReport, notification_count: int) 
         f"withheld={len(report.withheld)} "
         f"notifications={notification_count}"
     )
+    if note:
+        line += f" note={note}"
+    return line
 
 
 def append_run_log(
-    path: Path, *, now: datetime, report: PlanReport, notification_count: int, mapping: dict[str, str]
+    path: Path,
+    *,
+    now: datetime,
+    report: PlanReport,
+    notification_count: int,
+    mapping: dict[str, str],
+    note: str | None = None,
 ) -> None:
     """Append one redacted line to the run log at `path`.
 
@@ -64,7 +85,12 @@ def append_run_log(
     one by mistake.
     """
     line = redact(
-        run_log_line(now=now, report=report, notification_count=notification_count),
+        run_log_line(
+            now=now,
+            report=report,
+            notification_count=notification_count,
+            note=note,
+        ),
         mapping,
     )
     path.parent.mkdir(parents=True, exist_ok=True)

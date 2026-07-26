@@ -7,6 +7,7 @@ Keep this module thin. The work belongs in the module a command wraps —
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import functools
 import os
 import sys
@@ -103,6 +104,21 @@ def _credential_resolver(env_path: Path | None):
         return os.environ.get(name) or file_values.get(name) or None
 
     return resolver
+
+
+def _credential_environment(env_path: Path | None) -> dict[str, str]:
+    """Every credential name this instance can resolve, as one mapping.
+
+    `doctor` needs the same answer `probe` gets, so it must read both
+    sources `_credential_resolver` reads: the process environment and the
+    `.env.local`-style file. The file's values come first in the merge
+    and the process environment wins, matching the resolver's own order.
+    """
+    values: dict[str, str] = {}
+    if env_path is not None and env_path.exists():
+        values.update(parse_dotenv_file(env_path))
+    values.update({k: v for k, v in os.environ.items() if v})
+    return values
 
 
 def _probe_live_transport(feed, env_path: Path | None):
@@ -662,6 +678,450 @@ def build_confirm_probe(*, policy, feed, home: Path | None, mapping: dict[str, s
     return confirm
 
 
+def cmd_fetch(args: argparse.Namespace, *, transport=None) -> int:
+    """Download the Feed and write the Feed Document.
+
+    The only writer of that file (CONTEXT.md, "Feed Document"). Exit 0
+    when a new document was promoted, 1 when nothing was: a refused
+    fetch is a failure the operator asked for directly, so it is worth a
+    non-zero exit here. Inside `run` the same failure is not fatal, and
+    the tick carries on with the previous document.
+
+    `transport` is the test seam. It defaults to the real HTTP transport,
+    which is the only network code this command reaches.
+    """
+    from litellm_maintainer.fetch import (
+        fetch_feed_document,
+        http_transport,
+        resolve_credential,
+    )
+    from litellm_maintainer.paths import ensure_instance_dirs, feed_document_path
+    from litellm_maintainer.policy import FeedSource
+
+    env_path = Path(args.env) if args.env else _default_env_path()
+    mapping = build_redaction_map(env_path)
+    home = Path(args.home) if args.home else None
+
+    # `--url` exists to break a bootstrap cycle. `init` needs a Feed
+    # Document to write a Policy, and a Policy is the ordinary place the
+    # Feed URL lives — so a first fetch had no valid Policy to read. With
+    # `--url`, the very first command an operator runs needs no Policy at
+    # all. Afterwards the Policy `feed` block is the better home for it,
+    # because the scheduled tick reads it from there.
+    if args.url:
+        source = FeedSource(url=args.url, credential_env=args.credential_env)
+        providers_configured = False
+    else:
+        if not args.policy:
+            print(
+                "Pass --policy, or --url for a first fetch before any Policy "
+                "exists.",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            policy = load_policy(Path(args.policy))
+        except PolicyError as exc:
+            print(redact(f"Policy is invalid: {exc}", mapping), file=sys.stderr)
+            return 1
+
+        if policy.feed is None:
+            print(
+                "Policy names no 'feed' block, so there is nothing to fetch. "
+                "Add feed.url to Policy, pass --url, or keep pointing --feed "
+                "at a document you refresh yourself.",
+                file=sys.stderr,
+            )
+            return 1
+        source = policy.feed
+        providers_configured = bool(policy.providers)
+
+    ensure_instance_dirs(home)
+    destination = Path(args.out) if args.out else feed_document_path(home)
+
+    outcome = fetch_feed_document(
+        source=source,
+        destination=destination,
+        transport=transport or http_transport(),
+        providers_configured=providers_configured,
+        token=resolve_credential(source),
+    )
+
+    stream = sys.stdout if outcome.promoted else sys.stderr
+    print(redact(f"{destination}: {outcome.message}", mapping), file=stream)
+    if outcome.kept_previous and destination.exists():
+        print(
+            "The previous Feed Document is unchanged. Selection will run on it.",
+            file=sys.stderr,
+        )
+    return 0 if outcome.promoted else 1
+
+
+def _load_read_inputs(args: argparse.Namespace, mapping: dict[str, str]):
+    """Read Policy, the Feed Document and Health State, then plan over them.
+
+    Shared by `entitlements` and `guidance`. Both derive their whole
+    answer from `plan`'s own report, so neither can disagree with
+    `status` about what is offered.
+
+    Returns `(policy, feed, health, report, warnings, now)`, or `None`
+    when a read failed, having already printed why. `now` is returned
+    rather than read again by the caller, so every part of one answer
+    describes the same instant.
+
+    `warnings` carries the Feed staleness line when the Feed Document is
+    past Policy's threshold: a stale catalogue produces confident, wrong
+    guidance, so the warning travels with the answer rather than only
+    appearing in `doctor`.
+    """
+    from litellm_maintainer.fetch import staleness_warning
+    from litellm_maintainer.paths import feed_document_path, health_path, policy_path
+
+    home = Path(args.home) if args.home else None
+
+    resolved_policy = Path(args.policy) if args.policy else policy_path(home)
+    try:
+        policy = load_policy(resolved_policy)
+    except FileNotFoundError:
+        print(
+            redact(
+                f"No Policy at {resolved_policy}. Run init to write one, or "
+                "pass --policy.",
+                mapping,
+            ),
+            file=sys.stderr,
+        )
+        return None
+    except PolicyError as exc:
+        print(redact(f"Policy is invalid: {exc}", mapping), file=sys.stderr)
+        return None
+
+    feed_path = Path(args.feed) if args.feed else feed_document_path(home)
+    try:
+        feed = load_feed(feed_path)
+    except Exception as exc:  # noqa: BLE001 - a read failure reports, it never crashes
+        print(
+            redact(f"Could not read the Feed Document at {feed_path}: {exc}", mapping),
+            file=sys.stderr,
+        )
+        return None
+
+    health_state = read_health(health_path(home))
+    _report_skipped_health_records(health_state, mapping)
+    now = datetime.now(timezone.utc)
+    result = plan(feed=feed, policy=policy, health=health_state.offerings, now=now)
+
+    warnings: list[str] = []
+    maximum_age = policy.feed.maximum_age_hours if policy.feed else 24.0
+    stale = staleness_warning(
+        generated_at=feed.generated_at, maximum_age_hours=maximum_age, now=now
+    )
+    if stale is not None:
+        warnings.append(stale)
+    if not health_state.offerings:
+        warnings.append(
+            "Health State is empty, so nothing here has been measured yet; run probe"
+        )
+
+    return policy, feed, health_state.offerings, result.report, tuple(warnings), now
+
+
+def _print_rendered(text: str, mapping: dict[str, str]) -> None:
+    """Print a rendered answer, redacted. Every output path goes through here."""
+    print(redact(text, mapping), end="")
+
+
+def cmd_entitlements(args: argparse.Namespace) -> int:
+    """Print the Entitlement view: what spending through each provider costs now.
+
+    Read-only. Makes no network call and writes no file. See
+    `litellm_maintainer.entitlements` and ADR 0004: a `shared_pool`
+    declaration changes how this output reads and never changes Health
+    State.
+    """
+    import json as _json
+
+    from litellm_maintainer import entitlements as entitlements_module
+
+    env_path = Path(args.env) if args.env else _default_env_path()
+    mapping = build_redaction_map(env_path)
+
+    loaded = _load_read_inputs(args, mapping)
+    if loaded is None:
+        return 1
+    policy, feed, health, report, warnings, now = loaded
+
+    view = entitlements_module.derive(
+        feed=feed,
+        policy=policy,
+        health=health,
+        report=report,
+        now=now,
+        warnings=warnings,
+    )
+
+    output_format = "json" if getattr(args, "json", False) else args.format
+    if output_format == "json":
+        _print_rendered(_json.dumps(view.as_dict(), indent=2) + "\n", mapping)
+    elif output_format == "markdown":
+        _print_rendered(entitlements_module.render_markdown(view), mapping)
+    else:
+        _print_rendered(entitlements_module.render_text(view), mapping)
+    return 0
+
+
+def cmd_guidance(args: argparse.Namespace) -> int:
+    """Print ranked Canonical Models for one task axis, each with its Routes.
+
+    Read-only. Makes no network call and writes no file. A caller that
+    wants this in a file redirects it; see ADR 0005. Exit 1 when the axis
+    or `--prefer` names something the Feed cannot answer, naming what it
+    can.
+    """
+    import json as _json
+
+    from litellm_maintainer import guidance as guidance_module
+    from litellm_maintainer.notify import previous_run_state_path, read_previous_run_state
+    from litellm_maintainer.paths import instance_home
+
+    env_path = Path(args.env) if args.env else _default_env_path()
+    mapping = build_redaction_map(env_path)
+
+    loaded = _load_read_inputs(args, mapping)
+    if loaded is None:
+        return 1
+    policy, feed, health, report, warnings, now = loaded
+
+    home = Path(args.home) if args.home else None
+    previous = read_previous_run_state(previous_run_state_path(instance_home(home)))
+
+    try:
+        answer = guidance_module.derive(
+            feed=feed,
+            policy=policy,
+            health=health,
+            report=report,
+            now=now,
+            axis=args.axis,
+            prefer=args.prefer,
+            previous=previous,
+            warnings=tuple(warnings),
+        )
+    except guidance_module.GuidanceError as exc:
+        print(redact(str(exc), mapping), file=sys.stderr)
+        return 1
+
+    # Truncate here, not in `derive`, so the warning can state what was
+    # actually dropped. Deriving with a limit cannot tell "you asked for
+    # 5 and there are 40" from "you asked for 5 and there are 5", and a
+    # cap that claims to have hidden rows it did not hide is a false
+    # claim. A silent cap is worse still: it reads as "this is
+    # everything".
+    if args.limit is not None and len(answer.rows) > args.limit:
+        dropped = len(answer.rows) - args.limit
+        answer = dataclasses.replace(
+            answer,
+            rows=answer.rows[: args.limit],
+            warnings=answer.warnings
+            + (
+                f"showing at most {args.limit} of {len(answer.rows)} Canonical "
+                f"Models; {dropped} more are offered",
+            ),
+        )
+
+    output_format = "json" if getattr(args, "json", False) else args.format
+    if output_format == "json":
+        _print_rendered(_json.dumps(answer.as_dict(), indent=2) + "\n", mapping)
+    elif output_format == "markdown":
+        _print_rendered(guidance_module.render_markdown(answer), mapping)
+    else:
+        _print_rendered(guidance_module.render_text(answer), mapping)
+    return 0
+
+
+def cmd_policy(args: argparse.Namespace) -> int:
+    """Record one operator decision into Policy.
+
+    The Operator Surface: the only writer of Policy other than an editor
+    (ADR 0003). Every verb takes the lock, refuses when Policy changed on
+    disk since it was read, validates the result before promoting it, and
+    prints the diff it applied. The run path never reaches this code.
+
+    Exit 0 when the decision was recorded, and also when it was already
+    recorded — a decision already in force is not an error. Exit 1 on a
+    refusal.
+    """
+    from litellm_maintainer import operator_surface
+
+    env_path = Path(args.env) if args.env else _default_env_path()
+    mapping = build_redaction_map(env_path)
+    home = Path(args.home) if args.home else None
+    policy_file = Path(args.policy)
+
+    verbs = {
+        "approve-candidate": lambda: operator_surface.approve_candidate(
+            policy_file, args.offering_id, home=home, dry_run=args.dry_run
+        ),
+        "withhold": lambda: operator_surface.withhold(
+            policy_file, args.offering_id, args.reason, home=home, dry_run=args.dry_run
+        ),
+        "unwithhold": lambda: operator_surface.unwithhold(
+            policy_file, args.offering_id, home=home, dry_run=args.dry_run
+        ),
+        "set-alias": lambda: operator_surface.set_alias(
+            policy_file, args.offering_id, args.alias, home=home, dry_run=args.dry_run
+        ),
+        "set-entitlement": lambda: operator_surface.set_entitlement(
+            policy_file,
+            args.provider_id,
+            args.entitlement,
+            home=home,
+            dry_run=args.dry_run,
+        ),
+    }
+
+    try:
+        edit = verbs[args.verb]()
+    except (operator_surface.OperatorSurfaceError, PolicyError) as exc:
+        print(redact(str(exc), mapping), file=sys.stderr)
+        return 1
+    except FileNotFoundError:
+        print(
+            redact(f"No Policy at {policy_file}. Run init first.", mapping),
+            file=sys.stderr,
+        )
+        return 1
+
+    print(redact(edit.message, mapping))
+    if edit.diff:
+        print(redact(edit.diff, mapping), end="" if edit.diff.endswith("\n") else "\n")
+    return 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    """Write a starter Policy derived from the Feed's own providers.
+
+    The Feed states each provider's id, base URL and credential hint, so
+    the starter Policy names real providers and the exact environment
+    variables to set. It never writes a credential. Exit 1 when a Policy
+    already exists and `--force` was not given: overwriting the
+    operator's own decisions must be deliberate.
+    """
+    from litellm_maintainer.initialize import build_starter_policy, write_starter_policy
+    from litellm_maintainer.paths import policy_path
+
+    env_path = Path(args.env) if args.env else _default_env_path()
+    mapping = build_redaction_map(env_path)
+    home = Path(args.home) if args.home else None
+
+    try:
+        feed = load_feed(Path(args.feed))
+    except Exception as exc:  # noqa: BLE001 - a read failure reports, it never crashes
+        print(redact(f"Could not read the Feed: {exc}", mapping), file=sys.stderr)
+        return 1
+
+    destination = Path(args.out) if args.out else policy_path(home)
+    starter = build_starter_policy(feed, alias_prefix=args.alias_prefix)
+
+    try:
+        write_starter_policy(starter, destination, force=args.force)
+    except FileExistsError:
+        print(
+            redact(
+                f"{destination} already exists. Nothing was written. "
+                "Pass --force to replace it, but read it first: it holds your "
+                "own decisions.",
+                mapping,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        redact(
+            f"Wrote {destination}: {starter.provider_count} providers, "
+            "every one commented.",
+            mapping,
+        )
+    )
+    for note in starter.notes:
+        print(redact(f"  next: {note}", mapping))
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Report every reason this instance is not working.
+
+    Read-only: writes no file and makes no provider call. The one network
+    call is the proxy liveliness check, which is the same check `run`
+    already makes. Exit 0 when every check passed, 1 when any failed, so
+    a script can gate on it.
+    """
+    import json as _json
+
+    from litellm_maintainer import doctor as doctor_module
+    from litellm_maintainer.fetch import read_feed_document_metadata
+    from litellm_maintainer.paths import feed_document_path, health_path, policy_path
+
+    env_path = Path(args.env) if args.env else _default_env_path()
+    mapping = build_redaction_map(env_path)
+    home = Path(args.home) if args.home else None
+
+    resolved_policy = Path(args.policy) if args.policy else policy_path(home)
+    try:
+        policy = load_policy(resolved_policy)
+    except FileNotFoundError:
+        print(
+            redact(
+                f"No Policy at {resolved_policy}. Run init to write one, or "
+                "pass --policy.",
+                mapping,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    except PolicyError as exc:
+        print(redact(f"Policy is invalid: {exc}", mapping), file=sys.stderr)
+        return 1
+
+    feed_path = Path(args.feed) if args.feed else feed_document_path(home)
+    try:
+        feed = load_feed(feed_path)
+    except Exception as exc:  # noqa: BLE001 - an unreadable Feed is a diagnosis, not a crash
+        print(
+            redact(
+                f"Could not read the Feed Document at {feed_path}: {exc}. "
+                "Run fetch, or pass --feed.",
+                mapping,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    checker = functools.partial(_live_proxy_check, args.proxy_base)
+    diagnosis = doctor_module.diagnose(
+        policy=policy,
+        feed=feed,
+        health=read_health(health_path(home)).offerings,
+        feed_document_metadata=read_feed_document_metadata(feed_path),
+        # Not `os.environ` alone. This project resolves a credential from
+        # the process environment OR the `.env.local`-style file, because
+        # the operator's shell does not export every variable that file
+        # defines (see `_credential_resolver`). Checking only the process
+        # environment made `doctor` report every provider as missing a
+        # credential while `probe` reached all of them.
+        environ=_credential_environment(env_path),
+        proxy_ok=checker(),
+        now=datetime.now(timezone.utc),
+    )
+
+    if getattr(args, "json", False):
+        print(redact(_json.dumps(diagnosis.as_dict(), indent=2), mapping))
+    else:
+        print(redact(doctor_module.render_text(diagnosis), mapping), end="")
+    return 0 if diagnosis.ok else 1
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     """Print what is offered, Excluded, Withheld, Sunsetting, and awaiting approval.
 
@@ -691,12 +1151,24 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(redact(f"Could not read the Feed: {exc}", mapping), file=sys.stderr)
         return 1
 
+    from litellm_maintainer.fetch import staleness_warning
     from litellm_maintainer.paths import health_path
 
     health_state = read_health(health_path(home))
     _report_skipped_health_records(health_state, mapping)
     now = datetime.now(timezone.utc)
     result = plan(feed=feed, policy=policy, health=health_state.offerings, now=now)
+
+    # A stale Feed Document makes every section below describe a
+    # catalogue that has moved on. Warn before the picture, never after
+    # it: a warning under 80 lines of status is a warning nobody reads.
+    stale = staleness_warning(
+        generated_at=feed.generated_at,
+        maximum_age_hours=policy.feed.maximum_age_hours if policy.feed else 24.0,
+        now=now,
+    )
+    if stale is not None:
+        print(redact(f"warning: {stale}", mapping))
 
     print_status(
         policy=policy,
@@ -860,6 +1332,51 @@ def _live_proxy_check(base_url: str, *, timeout: float = 5.0) -> bool:
     return response.status_code < 500
 
 
+def _fetch_for_tick(
+    args: argparse.Namespace, *, policy, mapping: dict[str, str], transport=None
+) -> str | None:
+    """Refresh the Feed Document for an unattended tick. Never fatal.
+
+    Returns a note for the run log when the fetch failed, or `None` when
+    it succeeded or when there was nothing to do. A Policy with no `feed`
+    block, or a dry run, fetches nothing and the tick behaves exactly as
+    it did before this step existed.
+
+    The download goes to the same path the tick then reads (`--feed`), so
+    the run plans from the document it just refreshed.
+    """
+    if getattr(args, "dry_run", False):
+        return None
+    if policy.feed is None:
+        return None
+
+    from litellm_maintainer.fetch import (
+        fetch_feed_document,
+        http_transport,
+        resolve_credential,
+    )
+
+    outcome = fetch_feed_document(
+        source=policy.feed,
+        destination=Path(args.feed),
+        transport=transport or http_transport(),
+        providers_configured=bool(policy.providers),
+        token=resolve_credential(policy.feed),
+    )
+    if outcome.promoted:
+        print(redact(f"Fetched the Feed: {outcome.message}", mapping))
+        return None
+
+    print(
+        redact(
+            f"Fetch failed, planning on the previous Feed Document: {outcome.message}",
+            mapping,
+        ),
+        file=sys.stderr,
+    )
+    return f"fetch_failed: {outcome.message}"
+
+
 def cmd_run(
     args: argparse.Namespace,
     *,
@@ -868,6 +1385,7 @@ def cmd_run(
     notifier=None,
     clock=None,
     smoke_transport=None,
+    fetch_transport=None,
 ) -> int:
     """Run one scheduled tick: the due gate, then the real pipeline.
 
@@ -985,6 +1503,16 @@ def cmd_run(
     catch_up_note = " (catch-up)" if decision.catch_up else ""
     print(redact(f"Running: {decision.reason}{catch_up_note}", mapping))
 
+    # Refresh the Feed Document before planning, when Policy names a
+    # feed source. A failed fetch is NOT fatal here: the tick runs
+    # unattended, and a network problem must not be able to shrink the
+    # Generated Config. `fetch_feed_document` promotes nothing unless the
+    # download parses and is plausible, so the previous document is
+    # always a valid one to plan from. See ADR 0005 and ticket 08.
+    fetch_note = _fetch_for_tick(
+        args, policy=policy, mapping=mapping, transport=fetch_transport
+    )
+
     try:
         feed = load_feed(Path(args.feed))
     except Exception as exc:  # noqa: BLE001 - a read failure refuses, it never crashes
@@ -1027,7 +1555,17 @@ def cmd_run(
     except LockBusy as busy:
         # Another maintainer is already doing this work. That is not an
         # error: the tick fires more often than the interval on purpose.
-        _append_tick_skip_line(home, f"another maintainer is running: {busy}", now)
+        # Three positional arguments used to be passed here, to a
+        # keyword-only signature, and the first was the instance
+        # directory rather than the run log. So the unattended tick
+        # raised TypeError on the one path this handler exists to make
+        # quiet. See `tests/test_tick_lock_contention.py`.
+        _append_tick_skip_line(
+            log_path,
+            now=now,
+            reason=f"another maintainer is running: {busy}",
+            mapping=mapping,
+        )
         print(redact(f"Skipped: {busy}", mapping))
         return 0
 
@@ -1118,7 +1656,14 @@ def cmd_run(
     notify_all(events, mapping=mapping, notifier=notifier or default_notifier)
     write_previous_run_state(state_path, admitted=admitted, candidates=candidates)
 
-    append_run_log(log_path, now=now, report=result.report, notification_count=len(events), mapping=mapping)
+    append_run_log(
+        log_path,
+        now=now,
+        report=result.report,
+        notification_count=len(events),
+        mapping=mapping,
+        note=fetch_note,
+    )
 
     print(
         redact(
@@ -1177,7 +1722,9 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="litellm_maintainer")
+    from litellm_maintainer.guidance import AXES as GUIDANCE_AXES
+
+    parser = argparse.ArgumentParser(prog="litellm-maintainer")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     validate_parser = subparsers.add_parser("validate", help="Validate a Policy file")
@@ -1240,6 +1787,323 @@ def build_parser() -> argparse.ArgumentParser:
         "--env", default=None, help="Path to a .env-style file to redact from output"
     )
     probe_parser.set_defaults(func=cmd_probe)
+
+    fetch_parser = subparsers.add_parser(
+        "fetch",
+        help="Download the Feed and write the Feed Document",
+        description=(
+            "Downloads the Feed named by Policy's 'feed.url' and promotes it "
+            "to the Feed Document, but only after it parses and carries a "
+            "plausible number of Offerings. A failed or truncated download "
+            "leaves the previous document in place and exits 1.\n\n"
+            "Use --url for your first fetch, before any Policy exists. After "
+            "that, put the address in Policy's 'feed' block, because the "
+            "scheduled run reads it from there.\n\n"
+            "Examples:\n"
+            "  litellm-maintainer fetch --url https://example.invalid/feed.json\n"
+            "  litellm-maintainer fetch --policy ~/.config/litellm-maintainer/policy.yaml"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    fetch_parser.add_argument(
+        "--policy",
+        default=None,
+        help="Path to the Policy file, which names the Feed in its 'feed' block",
+    )
+    fetch_parser.add_argument(
+        "--url",
+        default=None,
+        help="Fetch this address instead of the one in Policy. Use it for a first fetch.",
+    )
+    fetch_parser.add_argument(
+        "--credential-env",
+        default=None,
+        help="With --url: the environment variable holding the Feed's bearer token",
+    )
+    fetch_parser.add_argument(
+        "--out",
+        default=None,
+        help="Path to write the Feed Document to (default: <home>/feed.json)",
+    )
+    fetch_parser.add_argument(
+        "--home", default=None, help="Instance directory (default: $LITELLM_MAINTAINER_HOME)"
+    )
+    fetch_parser.add_argument(
+        "--env", default=None, help="Path to a .env-style file to redact from output"
+    )
+    fetch_parser.set_defaults(func=cmd_fetch)
+
+    def add_read_arguments(target: argparse.ArgumentParser) -> None:
+        """The arguments both read commands share.
+
+        `--feed` is optional here, unlike on the older commands: `fetch`
+        writes the Feed Document to a known path, so the common case
+        needs no path at all.
+        """
+        # Both paths default to the instance directory. A read command is
+        # the one an agent runs most often, and making it name two paths
+        # it could derive is friction that invites a wrong path.
+        target.add_argument(
+            "--policy",
+            default=None,
+            help="Path to the Policy file (default: <home>/policy.yaml)",
+        )
+        target.add_argument(
+            "--feed",
+            default=None,
+            help="Path to the Feed Document (default: <home>/feed.json)",
+        )
+        target.add_argument(
+            "--home",
+            default=None,
+            help="Instance directory (default: $LITELLM_MAINTAINER_HOME)",
+        )
+        target.add_argument(
+            "--format",
+            choices=("text", "json", "markdown"),
+            default="text",
+            help="Output format (default: %(default)s)",
+        )
+        target.add_argument(
+            "--json",
+            action="store_true",
+            help="Shorthand for --format json",
+        )
+        target.add_argument(
+            "--env", default=None, help="Path to a .env-style file to redact from output"
+        )
+
+    entitlements_parser = subparsers.add_parser(
+        "entitlements",
+        help="Print what spending through each provider costs, and what answers now",
+        description=(
+            "Prints one entry per provider Policy names: whether it bills from "
+            "one shared pool or per model, what it costs, how many Offerings "
+            "answer right now, and the earliest time an exhausted one refills. "
+            "Every Offering that is admitted but not currently offered is "
+            "listed with its reason.\n\n"
+            "Read-only: writes no file and makes no provider call.\n\n"
+            "Examples:\n"
+            "  litellm-maintainer entitlements --policy ~/.config/litellm-maintainer/policy.yaml\n"
+            "  litellm-maintainer entitlements --policy policy.yaml --json\n"
+            "  litellm-maintainer entitlements --policy policy.yaml --format markdown > docs/entitlements.md"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    add_read_arguments(entitlements_parser)
+    entitlements_parser.set_defaults(func=cmd_entitlements)
+
+    guidance_parser = subparsers.add_parser(
+        "guidance",
+        help="Print ranked models for one task axis, each with its routes",
+        description=(
+            "Ranks the Canonical Models this proxy currently offers by one of "
+            "the model feed's own quality scores, and lists every route to each "
+            "one, cheapest first, so the route order doubles as a failover "
+            "order. Each row states why it ranks where it does.\n\n"
+            "An alias printed here is callable by its exact id even when a "
+            "model list your client cached earlier does not hold it. The proxy "
+            "resolves a call by alias, not by what the client last fetched. "
+            "Read client_advisory for what the last run added and removed.\n\n"
+            "This command never reports how much credit or quota is left. "
+            "Nothing it can read knows that. It reports what was measured: "
+            "which routes answer, which refused, why, and when a refusal said "
+            "it clears.\n\n"
+            "Read-only: writes no file and makes no provider call.\n\n"
+            "Examples:\n"
+            "  litellm-maintainer guidance --policy policy.yaml --for coding\n"
+            "  litellm-maintainer guidance --policy policy.yaml --for reasoning --json\n"
+            "  litellm-maintainer guidance --policy policy.yaml --for coding --prefer free --limit 5\n"
+            "  litellm-maintainer guidance --policy policy.yaml --for agentic --format markdown > docs/models.md"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    add_read_arguments(guidance_parser)
+    # No `choices=` on either of the next two. argparse rejects a bad
+    # choice with exit code 2, and every other refusal this tool makes
+    # exits 1, so a script gating on 1 read a bad axis as success.
+    # `guidance.derive` raises `GuidanceError` instead, and `cmd_guidance`
+    # turns that into exit 1 with a message naming the valid values.
+    guidance_parser.add_argument(
+        "--for",
+        dest="axis",
+        default="coding",
+        metavar="{" + ",".join(sorted(GUIDANCE_AXES)) + "}",
+        help="The scored axis to rank by (default: %(default)s)",
+    )
+    guidance_parser.add_argument(
+        "--prefer",
+        default=None,
+        metavar="{free,flat_rate}",
+        help=(
+            "Sort models into cost tiers before score, for bulk work. "
+            "Omit it to rank by score alone."
+        ),
+    )
+    guidance_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Show at most this many models. The cap is stated in the output.",
+    )
+    guidance_parser.set_defaults(func=cmd_guidance)
+
+    policy_parser = subparsers.add_parser(
+        "policy",
+        help="Record an operator decision into Policy, safely",
+        description=(
+            "The operator surface. Each verb records one decision into your "
+            "Policy file: it takes the lock, refuses when the file changed on "
+            "disk since it was read, validates the result before it writes, "
+            "and prints the diff it applied. Your comments and key order "
+            "survive.\n\n"
+            "Editing policy.yaml by hand stays first-class. These verbs exist "
+            "so a one-line decision does not need an editor.\n\n"
+            "Nothing in the scheduled run path writes Policy.\n\n"
+            "Examples:\n"
+            "  litellm-maintainer policy approve-candidate openrouter:vendor/new-coder:free --policy policy.yaml\n"
+            "  litellm-maintainer policy withhold cline-pass:cline-pass/glm-5.2 --reason 'credits exhausted' --policy policy.yaml\n"
+            "  litellm-maintainer policy set-entitlement qwencloud-token-plan shared_pool --policy policy.yaml\n"
+            "  litellm-maintainer policy set-alias openrouter:vendor/coder-large claude-coder-xl --policy policy.yaml --dry-run"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    policy_verbs = policy_parser.add_subparsers(dest="verb", required=True)
+
+    def add_policy_arguments(target: argparse.ArgumentParser) -> None:
+        target.add_argument("--policy", required=True, help="Path to the Policy file")
+        target.add_argument(
+            "--home",
+            default=None,
+            help="Instance directory, which holds the lock (default: $LITELLM_MAINTAINER_HOME)",
+        )
+        target.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Print the diff and write nothing",
+        )
+        target.add_argument(
+            "--env", default=None, help="Path to a .env-style file to redact from output"
+        )
+        target.set_defaults(func=cmd_policy)
+
+    approve = policy_verbs.add_parser(
+        "approve-candidate",
+        help="Admit a Candidate that carries no quality score",
+    )
+    approve.add_argument("offering_id", help="Offering id, as <provider>:<model>")
+    add_policy_arguments(approve)
+
+    withhold_verb = policy_verbs.add_parser(
+        "withhold", help="Withhold an Offering, with a reason"
+    )
+    withhold_verb.add_argument("offering_id", help="Offering id, as <provider>:<model>")
+    withhold_verb.add_argument(
+        "--reason", required=True, help="Why you withhold it. Required: a bare id ages badly."
+    )
+    add_policy_arguments(withhold_verb)
+
+    unwithhold_verb = policy_verbs.add_parser(
+        "unwithhold", help="Stop withholding an Offering"
+    )
+    unwithhold_verb.add_argument("offering_id", help="Offering id, as <provider>:<model>")
+    add_policy_arguments(unwithhold_verb)
+
+    set_alias_verb = policy_verbs.add_parser(
+        "set-alias", help="Pin one Offering's Alias, overriding the derived name"
+    )
+    set_alias_verb.add_argument("offering_id", help="Offering id, as <provider>:<model>")
+    set_alias_verb.add_argument("alias", help="The exact Alias clients will ask for")
+    add_policy_arguments(set_alias_verb)
+
+    set_entitlement_verb = policy_verbs.add_parser(
+        "set-entitlement",
+        help="State whether a provider bills from one shared pool or per model",
+    )
+    set_entitlement_verb.add_argument("provider_id", help="Provider id")
+    set_entitlement_verb.add_argument(
+        "entitlement", choices=("shared_pool", "per_model"), help="The entitlement kind"
+    )
+    add_policy_arguments(set_entitlement_verb)
+
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Write a starter Policy derived from the Feed's own providers",
+        description=(
+            "Reads the Feed and writes a commented Policy naming every provider "
+            "it publishes. Each entry names the environment variable that "
+            "provider's credential comes from. No credential is ever written "
+            "into Policy.\n\n"
+            "Refuses to overwrite an existing Policy unless --force is given.\n\n"
+            "Example:\n"
+            "  litellm-maintainer init --feed feed.json\n"
+            "  litellm-maintainer doctor --policy policy.yaml   # then see what is missing"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    init_parser.add_argument("--feed", required=True, help="Path to the Feed document")
+    init_parser.add_argument(
+        "--out",
+        default=None,
+        help="Path to write the Policy to (default: <home>/policy.yaml)",
+    )
+    init_parser.add_argument(
+        "--alias-prefix",
+        default="claude-",
+        help="Prefix for every derived Alias (default: %(default)s)",
+    )
+    init_parser.add_argument(
+        "--home", default=None, help="Instance directory (default: $LITELLM_MAINTAINER_HOME)"
+    )
+    init_parser.add_argument(
+        "--force", action="store_true", help="Replace an existing Policy"
+    )
+    init_parser.add_argument(
+        "--env", default=None, help="Path to a .env-style file to redact from output"
+    )
+    init_parser.set_defaults(func=cmd_init)
+
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="Report every reason this instance is not working",
+        description=(
+            "Checks the whole install: every provider's credential variable, "
+            "the Feed Document's age, whether the proxy answers, whether "
+            "Health State holds anything, which providers no probe has ever "
+            "reached, and which withheld entries name an offering the feed "
+            "dropped. Each failed check names the command that fixes it.\n\n"
+            "Exits 0 when every check passed and 1 when any failed, so a "
+            "script can gate on it. Writes no file.\n\n"
+            "Example:\n"
+            "  litellm-maintainer doctor --policy ~/.config/litellm-maintainer/policy.yaml"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    doctor_parser.add_argument(
+        "--policy",
+        default=None,
+        help="Path to the Policy file (default: <home>/policy.yaml)",
+    )
+    doctor_parser.add_argument(
+        "--feed",
+        default=None,
+        help="Path to the Feed Document (default: <home>/feed.json)",
+    )
+    doctor_parser.add_argument(
+        "--home", default=None, help="Instance directory (default: $LITELLM_MAINTAINER_HOME)"
+    )
+    doctor_parser.add_argument(
+        "--proxy-base",
+        default="http://localhost:4000",
+        help="The proxy's base URL, checked for liveliness (default: %(default)s)",
+    )
+    doctor_parser.add_argument(
+        "--json", action="store_true", help="Emit the diagnosis as JSON"
+    )
+    doctor_parser.add_argument(
+        "--env", default=None, help="Path to a .env-style file to redact from output"
+    )
+    doctor_parser.set_defaults(func=cmd_doctor)
 
     rollback_parser = subparsers.add_parser(
         "rollback", help="Restore the most recent Generated Config snapshot"

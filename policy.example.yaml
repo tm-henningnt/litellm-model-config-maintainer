@@ -42,6 +42,16 @@
 # `translation`, when present, overrides the built-in translation rule
 # for every Offering of this provider. Use it only for a provider whose
 # calling convention needs an exception; leave it unset otherwise.
+#
+# `entitlement`, when present, states whether this provider bills every
+# Offering from one shared pool (`shared_pool`) or bills each Offering
+# against its own limit (`per_model`). `per_model` is the default,
+# because it never over-claims. Setting it changes only how
+# `entitlements` and `guidance` report this provider. It never excludes
+# an Offering and never marks a sibling Offering unusable: a shared pool
+# can run dry on its paid Offerings while its free Offerings keep
+# answering, and forward inference would evict the free ones on a guess.
+# See ADR 0004.
 # ─────────────────────────────────────────────────────────────
 providers:
   # A curated subscription pool: take every model it offers.
@@ -56,9 +66,11 @@ providers:
   # A provider whose free tier is an account entitlement. The Feed
   # marks its Offerings paid or unknown, never free, because it cannot
   # see your billing arrangement. No pricing filter here — see the
-  # warning above.
+  # warning above. It bills every Offering from one shared pool, so
+  # report it that way.
   example-account-entitlement-provider:
     mode: all
+    entitlement: shared_pool
 
   # A mixed provider: name the specific models you want, ignore price.
   example-mixed-provider:
@@ -220,6 +232,24 @@ pacing:
   example-subscription-pool:
     concurrency: 3
     minimum_interval_seconds: 2
+
+# ─────────────────────────────────────────────────────────────
+# feed
+#
+# Optional. Names the Feed `fetch` downloads. `url` is the Feed's own
+# address. `credential_env` names the environment variable that holds
+# your Feed credential; it never holds the token itself. `fetch` reads
+# the token from that variable at run time. `maximum_age_hours` sets how
+# old the last successful download may be before `doctor` reports the
+# Feed Document as stale.
+#
+# Leave `feed` out of a Policy whose Feed Document is produced some
+# other way; `fetch` is not required.
+# ─────────────────────────────────────────────────────────────
+feed:
+  url: "https://example.invalid/feed.json"
+  credential_env: "EXAMPLE_FEED_TOKEN"
+  maximum_age_hours: 24
 
 # ─────────────────────────────────────────────────────────────
 # schedule
