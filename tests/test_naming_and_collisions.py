@@ -35,7 +35,12 @@ from litellm_maintainer.policy import Policy, load_policy, parse_policy
 # beyond the frozen config's 78 — the 12 ChatGPT worker seats (added
 # 2026-07-26) and one newly-admitted Discovered Offering, unrelated to
 # the seat change (see that constant's docstring).
-from test_translate import HY3_PREVIEW_ALIAS, RENAMED_ALIASES, SEAT_ALIASES
+from test_translate import (
+    HY3_PREVIEW_ALIAS,
+    RENAMED_ALIASES,
+    SEAT_ALIASES,
+    personal_plan_denied_aliases,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FEED_AUDITED_PATH = FIXTURES / "feed-audited.json"
@@ -178,15 +183,19 @@ def test_every_alias_in_the_frozen_config_is_reproduced_except_the_seven_renamed
     """User story 14 ("preserve every Alias exactly") was waived on
     2026-07-25 for exactly seven Aliases, so one consistent naming rule
     could replace the hand-built names (spec-corrections.md, correction
-    4). Every other Alias currently in use is reproduced unchanged, and
-    none of the other 71 is renamed.
+    4). Every other Alias currently in use is reproduced unchanged,
+    except the nine the operator's Policy now Withholds (Qwen Token
+    Plan, personal-tier denial — HTTP 403 on every call). None of the
+    remaining 62 is renamed.
 
     On top of the frozen 78, exactly 13 new Aliases now appear, named
     explicitly rather than waved through by an open-ended check:
     `SEAT_ALIASES` (the 12 ChatGPT worker seats, added 2026-07-26) and
     `HY3_PREVIEW_ALIAS` (one newly-admitted Discovered Offering,
     unrelated to the seat change — see its docstring in
-    `test_translate.py`).
+    `test_translate.py`). Nine Aliases are withdrawn, also named
+    explicitly: `personal_plan_denied_aliases`, the derived Aliases of
+    `PERSONAL_PLAN_DENIED_OFFERING_IDS`.
     """
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     generated_aliases = {e["model_name"] for e in result.config["model_list"]}
@@ -194,10 +203,16 @@ def test_every_alias_in_the_frozen_config_is_reproduced_except_the_seven_renamed
     frozen_aliases = {e["model_name"] for e in frozen_config["model_list"]}
     expected_aliases = {RENAMED_ALIASES.get(alias, alias) for alias in frozen_aliases}
     new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS}
+    denied_aliases = personal_plan_denied_aliases(operator_policy)
 
     assert len(new_aliases) == 13
+    assert len(denied_aliases) == 9
+    assert denied_aliases <= expected_aliases
     assert new_aliases <= generated_aliases
-    assert generated_aliases - new_aliases == expected_aliases
+    assert denied_aliases.isdisjoint(generated_aliases), (
+        "a Withheld Alias must never reach the Generated Config"
+    )
+    assert generated_aliases - new_aliases == expected_aliases - denied_aliases
     # None of the renamed Aliases survives; each produces its recorded
     # new name instead.
     for old_name, new_name in RENAMED_ALIASES.items():

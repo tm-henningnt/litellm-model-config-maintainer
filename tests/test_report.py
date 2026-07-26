@@ -29,6 +29,7 @@ from litellm_maintainer.report import (
     run_log_line,
     status_lines,
 )
+from test_translate import PERSONAL_PLAN_DENIED_OFFERING_IDS
 
 NOW = datetime(2026, 7, 25, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -462,9 +463,12 @@ def test_offered_counts_and_names_declared_offerings_alongside_discovered(
     counted Discovered Offerings only, so `Offered` undercounted by
     exactly the operator's 10 Declared Offerings (64 instead of 74).
 
-    74 is now 86: the 12 ChatGPT worker seats added 2026-07-26, also
-    Declared Offerings. `opencode-go:hy3-preview` (see `HY3_PREVIEW_ALIAS`
-    in test_translate.py) does not move this number — against
+    74 is now 77: +12 for the ChatGPT worker seats added 2026-07-26, also
+    Declared Offerings, and -9 for the Qwen Token Plan Offerings the
+    operator's Policy now Withholds (personal-tier denial — see
+    `PERSONAL_PLAN_DENIED_OFFERING_IDS` in test_translate.py).
+    `opencode-go:hy3-preview` (see `HY3_PREVIEW_ALIAS` in
+    test_translate.py) does not move this number — against
     `feed-current.json` it is `retired` and `hidden`, so it is Withheld
     from the Generated Config even though the Prober still reaches it
     (see `test_prober.py`).
@@ -473,7 +477,9 @@ def test_offered_counts_and_names_declared_offerings_alongside_discovered(
     entry_count = len(result.config["model_list"])
 
     assert len(result.report.admitted) == entry_count
-    assert entry_count == 86  # the operator's pinned number: 74 + 12 ChatGPT worker seats
+    # the operator's pinned number: 74 + 12 ChatGPT worker seats - 9
+    # personal-plan-denied Qwen Token Plan Offerings
+    assert entry_count == 74 + 12 - 9
 
     lines = status_lines(policy=operator_policy, health={}, report=result.report, now=NOW)
     assert lines[0] == f"Offered: {entry_count}"
@@ -497,11 +503,13 @@ def test_offered_marks_a_declared_offering_as_declared_in_the_listing():
 def test_withheld_names_every_feed_published_entry_even_one_an_earlier_gate_would_also_drop(
     feed_current, operator_policy
 ):
-    """The Policy holds 18 Withheld entries; 15 name Offerings the Feed
-    still publishes. Before correction 10, `status` named only 13,
-    because a Withheld Offering was recorded only when the Withheld
-    check was the gate that stopped it — an earlier gate (here, the
-    named-list / pricing / baseline filter) dropped
+    """The Policy holds 27 Withheld entries (18 plus the nine Qwen Token
+    Plan Offerings the personal plan denies — see
+    `PERSONAL_PLAN_DENIED_OFFERING_IDS` in test_translate.py); 24 name
+    Offerings the Feed still publishes. Before correction 10, `status`
+    named only 13, because a Withheld Offering was recorded only when
+    the Withheld check was the gate that stopped it — an earlier gate
+    (here, the named-list / pricing / baseline filter) dropped
     `opencode-go:mimo-v2-omni` and `opencode-go:mimo-v2-pro` first, so
     neither ever reached the Withheld check.
     """
@@ -509,7 +517,9 @@ def test_withheld_names_every_feed_published_entry_even_one_an_earlier_gate_woul
 
     assert "opencode-go:mimo-v2-omni" in result.report.withheld
     assert "opencode-go:mimo-v2-pro" in result.report.withheld
-    assert len(result.report.withheld) == 15
+    for offering_id in PERSONAL_PLAN_DENIED_OFFERING_IDS:
+        assert offering_id in result.report.withheld
+    assert len(result.report.withheld) == 15 + 9
 
     withheld_section = _section(
         status_lines(policy=operator_policy, health={}, report=result.report, now=NOW),
@@ -518,6 +528,8 @@ def test_withheld_names_every_feed_published_entry_even_one_an_earlier_gate_woul
     )
     assert "opencode-go:mimo-v2-omni" in withheld_section
     assert "opencode-go:mimo-v2-pro" in withheld_section
+    for offering_id in PERSONAL_PLAN_DENIED_OFFERING_IDS:
+        assert offering_id in withheld_section
 
 
 def test_a_withheld_entry_naming_an_offering_absent_from_the_feed_is_reported_separately(
@@ -575,7 +587,10 @@ def test_withheld_and_stale_withheld_together_account_for_every_policy_line(
     """`Withheld` plus `Stale Withheld` must always add up to every id
     Policy's `withheld` map names — the operator's full "what have I
     withheld" answer, with no entry silently lost between the two
-    groups (correction 10: "Withheld is an operator DECISION").
+    groups (correction 10: "Withheld is an operator DECISION"). The
+    Policy now holds 27 Withheld lines: the earlier 18 plus the nine
+    Qwen Token Plan Offerings the personal plan denies (see
+    `PERSONAL_PLAN_DENIED_OFFERING_IDS` in test_translate.py).
     """
     result = plan(feed=feed_current, policy=operator_policy, health={}, now=NOW)
 
@@ -583,7 +598,8 @@ def test_withheld_and_stale_withheld_together_account_for_every_policy_line(
         entry.offering_id for entry in result.report.withheld_stale
     }
     assert accounted == set(operator_policy.withheld)
-    assert len(operator_policy.withheld) == 18
+    assert set(PERSONAL_PLAN_DENIED_OFFERING_IDS) <= set(operator_policy.withheld)
+    assert len(operator_policy.withheld) == 18 + 9
 
 
 def test_withheld_report_is_computed_independent_of_the_selection_pipeline():

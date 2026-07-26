@@ -162,12 +162,21 @@ def validate_config_before_write(
        string.
     3. Every credential variable resolves. A credential variable is an
        `os.environ/NAME` reference in any string value under
-       `litellm_params`. `credential_resolver` looks `NAME` up; pass
-       `{}.get` or a fake mapping's `.get` in a test, so no test needs a
-       real credential in the environment.
+       `litellm_params`, OR the top-level `litellm_settings.master_key`
+       (an operator setting, passed through verbatim from Policy's
+       `proxy_settings.litellm_settings` — see
+       `litellm_maintainer.policy.ProxySettings`). `credential_resolver`
+       looks `NAME` up; pass `{}.get` or a fake mapping's `.get` in a
+       test, so no test needs a real credential in the environment.
 
-    These three never force through: a broken config is a defect to
-    fix, not a judgment call to override.
+       A Generated Config whose `master_key` does not resolve would
+       lock the operator out of their own proxy: litellm refuses every
+       call, including the operator's own, until the credential is
+       fixed. This check catches it before the write, not after the
+       proxy has already reloaded a config nobody can call.
+
+    These never force through: a broken config is a defect to fix, not
+    a judgment call to override.
     """
     problems: list[str] = []
     entries = config.get("model_list", [])
@@ -200,6 +209,18 @@ def validate_config_before_write(
                 problems.append(
                     f"Entry {alias!r} references credential variable {name!r} "
                     f"(litellm_params.{key}), which is not set."
+                )
+
+    master_key = config.get("litellm_settings", {}).get("master_key")
+    if isinstance(master_key, str):
+        match = _CREDENTIAL_REFERENCE.match(master_key)
+        if match is not None:
+            name = match.group("name")
+            if credential_resolver(name) is None:
+                problems.append(
+                    f"litellm_settings.master_key references credential variable "
+                    f"{name!r}, which is not set. The proxy would refuse every "
+                    "call, including the operator's own, until this resolves."
                 )
 
     return tuple(problems)

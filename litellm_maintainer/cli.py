@@ -308,6 +308,9 @@ def _apply_safety_rail_and_write(
             return 1, new_count, dropped_aliases
         print(redact(f"Forced past refusal: {threshold_refusal_message}", mapping))
 
+    if result.report.custom_provider_map_conflict is not None:
+        print(redact(f"WARNING: {result.report.custom_provider_map_conflict}", mapping))
+
     envelope_downgrades = detect_envelope_downgrades(previous_config, result.config)
     if envelope_downgrades:
         print(
@@ -507,6 +510,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
             health=prior_health,
             now=now,
             provider=getattr(args, "provider", None),
+            force=getattr(args, "force", False),
         )
     except UnknownProviderError as exc:
         print(redact(str(exc), mapping), file=sys.stderr)
@@ -1218,6 +1222,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Print the worklist and make no network call",
+    )
+    probe_parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Probe every target in scope, ignoring freshness and any "
+            "recorded reset time. Use it when a provider refills early."
+        ),
     )
     probe_parser.add_argument(
         "--provider",

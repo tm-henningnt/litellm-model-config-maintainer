@@ -32,6 +32,7 @@ from litellm_maintainer.prober import (
 )
 from litellm_maintainer.redact import redact
 from litellm_maintainer.reduce import HealthState, OfferingHealth, reduce
+from test_translate import PERSONAL_PLAN_DENIED_OFFERING_IDS
 
 FIXTURES = Path(__file__).parent / "fixtures" / "classify"
 FEED_CURRENT_PATH = Path(__file__).parent / "fixtures" / "feed-current.json"
@@ -129,12 +130,20 @@ def _healthy(last_success_at: datetime) -> OfferingHealth:
 
 
 def test_the_worklist_comes_from_policy_so_an_excluded_offering_is_still_reached():
+    """An Excluded Offering is absent from the Generated Config, so a
+    worklist read from that file could never reach it again.
+    Auto-recovery depends on reading Policy instead.
+
+    Uses an Excluded Offering with NO reset time. A recorded reset time
+    in the future defers the Probe on purpose (see the reset-time tests
+    below), so it would prove the wrong thing here.
+    """
     feed = _feed(_offering_raw("acme:model-a"))
     policy = _policy()
     health = HealthState(
         offerings={
             "acme:model-a": _excluded(
-                reset_at=NOW + timedelta(hours=1),
+                reset_at=None,
                 last_success_at=NOW - timedelta(days=10),
             )
         }
@@ -257,8 +266,8 @@ def test_the_worklist_for_the_operators_real_policy_is_pinned():
     # guessed (`build_worklist` against `feed-current.json` and the
     # operator's real Policy, empty Health State).
     #
-    # 81, not the earlier 68. Two things changed it, both measured, not
-    # guessed:
+    # 72, not the earlier 68, and not the 81 of a moment ago. Three
+    # things changed it in total, all measured, not guessed:
     #
     # 1. +12: the ChatGPT worker seats added 2026-07-26. They are
     #    ordinary Declared Offerings, NOT Passthrough Auth — this proxy
@@ -272,21 +281,33 @@ def test_the_worklist_for_the_operators_real_policy_is_pinned():
     #    `feed-current.json` and never appears in the generated
     #    entries — the worklist may reach an Excluded Offering so it
     #    can recover.
+    # 3. -9: the Qwen Token Plan Offerings in
+    #    `PERSONAL_PLAN_DENIED_OFFERING_IDS`, now Withheld (personal-tier
+    #    denial, HTTP 403 on every call). The Prober skips a Withheld
+    #    Offering (CONTEXT.md, "Prober": "only a human clears those"),
+    #    so `build_worklist` must never put one of these nine in
+    #    `targets`. 81 - 9 = 72.
     #
-    # The earlier 72 already accounted for the four direct Claude
-    # Declared Offerings being marked Passthrough Auth on 2026-07-26:
-    # the operator routes a Claude subscription from the client through
-    # the proxy, so the CALLER holds the credential, and the Prober must
-    # not probe them — it would measure litellm's fallback to
-    # ANTHROPIC_API_KEY, which is not the credential real traffic uses.
+    # The earlier 72-before-the-seats already accounted for the four
+    # direct Claude Declared Offerings being marked Passthrough Auth on
+    # 2026-07-26: the operator routes a Claude subscription from the
+    # client through the proxy, so the CALLER holds the credential, and
+    # the Prober must not probe them — it would measure litellm's
+    # fallback to ANTHROPIC_API_KEY, which is not the credential real
+    # traffic uses.
     feed = load_feed(FEED_CURRENT_PATH)
     policy = load_policy(OPERATOR_POLICY_PATH)
     health = HealthState(offerings={})
 
     worklist = build_worklist(feed=feed, policy=policy, health=health, now=NOW)
 
-    assert len(worklist.targets) == 81
+    assert len(worklist.targets) == 72
     assert len(worklist.skipped_passthrough) == 10
+
+    # None of the nine personal-plan-denied Offerings is in the
+    # worklist, by name — a closed, named check, not "the count moved".
+    target_keys = {t.key for t in worklist.targets}
+    assert target_keys.isdisjoint(PERSONAL_PLAN_DENIED_OFFERING_IDS)
 
     # No Declared Offering in the worklist is Passthrough Auth — a
     # Passthrough Auth Declared Offering belongs in
@@ -486,12 +507,35 @@ def test_a_base_url_with_a_trailing_slash_is_not_doubled():
     assert url == "https://opencode.ai/zen/go/v1/chat/completions"
 
 
-def test_the_qwen_token_plan_probes_the_anthropic_shaped_messages_path():
-    url = build_probe_url(
-        "https://token-plan.example.invalid/anthropic", "qwencloud-token-plan"
-    )
+def test_the_path_follows_the_feeds_protocol_never_the_provider_name():
+    """The first full live sweep found this.
 
-    assert url == "https://token-plan.example.invalid/anthropic/messages"
+    An earlier version forced `/messages` for the Qwen Token Plan by
+    NAME, reasoning that the operator's config routes it
+    Anthropic-shaped. That is true of the config route, which lives on a
+    different host path, and false of the Feed route. The Feed publishes
+    `openai_chat_completions` with a `compatible-mode/v1` base, so the
+    override built `compatible-mode/v1/messages` and every one of the 15
+    Qwen Offerings came back `unrecognized_failure` on a 404. The real
+    endpoint returns a 429 naming its quota reset time.
+
+    Base URL and protocol come from the same `endpoint` object, so they
+    cannot disagree. A provider name can disagree with both.
+    """
+    base = "https://token-plan.example.invalid/compatible-mode/v1"
+
+    assert (
+        build_probe_url(base, "qwencloud-token-plan", "openai_chat_completions")
+        == base + "/chat/completions"
+    )
+    # The name alone must not select a path.
+    assert (
+        build_probe_url(base, "qwencloud-token-plan") == base + "/chat/completions"
+    )
+    # A Feed that does state an Anthropic protocol still gets /messages.
+    assert (
+        build_probe_url(base, "anyone", "anthropic_messages") == base + "/messages"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -595,3 +639,146 @@ def test_a_declared_model_with_no_prefix_is_sent_unchanged():
     )
     target = ProbeTarget(key="claude-y", provider_id="bare", declared=declared)
     assert build_probe_payload(target)["model"] == "bare-model"
+
+
+def test_an_excluded_offering_is_not_probed_before_its_reset_time():
+    """The spec's Probing rule: probe when health is stale, when the
+    reset time has PASSED, or when the last outcome was Inconclusive. A
+    reset time still in the future says none of those.
+
+    Measured 2026-07-26: six Qwen Token Plan Offerings carried a reset
+    time four days out, and every sweep probed all six. Calling an
+    exhausted plan before it refills costs a call and cannot succeed.
+    """
+    feed = _feed(_offering_raw("acme:model-a"))
+    policy = _policy(providers={"acme": {"mode": "all"}})
+    record = OfferingHealth(
+        excluded=True,
+        reason="quota_exhausted",
+        bucket="self_healing",
+        reset_at=NOW + timedelta(days=4),
+        last_success_at=None,
+        last_attempt_at=NOW,
+        failure_count=1,
+    )
+    worklist = build_worklist(
+        feed=feed,
+        policy=policy,
+        health=HealthState(offerings={"acme:model-a": record}),
+        now=NOW,
+    )
+    assert [t.key for t in worklist.targets] == []
+    assert "acme:model-a" in worklist.skipped_fresh
+    assert "acme:model-a" in worklist.admitted, "its record must survive the run"
+
+
+def test_an_excluded_offering_is_probed_once_its_reset_time_has_passed():
+    feed = _feed(_offering_raw("acme:model-a"))
+    policy = _policy(providers={"acme": {"mode": "all"}})
+    record = OfferingHealth(
+        excluded=True,
+        reason="quota_exhausted",
+        bucket="self_healing",
+        reset_at=NOW - timedelta(minutes=1),
+        last_success_at=None,
+        last_attempt_at=NOW - timedelta(days=1),
+        failure_count=1,
+    )
+    worklist = build_worklist(
+        feed=feed,
+        policy=policy,
+        health=HealthState(offerings={"acme:model-a": record}),
+        now=NOW,
+    )
+    assert [t.key for t in worklist.targets] == ["acme:model-a"]
+
+
+def test_an_excluded_offering_with_no_reset_time_is_still_probed():
+    """Only a recorded reset time defers a Probe. Without one there is
+    nothing to wait for, so the Offering is reached as before.
+    """
+    feed = _feed(_offering_raw("acme:model-a"))
+    policy = _policy(providers={"acme": {"mode": "all"}})
+    record = OfferingHealth(
+        excluded=True,
+        reason="gateway_error",
+        bucket="self_healing",
+        reset_at=None,
+        last_success_at=None,
+        last_attempt_at=NOW,
+        failure_count=1,
+    )
+    worklist = build_worklist(
+        feed=feed,
+        policy=policy,
+        health=HealthState(offerings={"acme:model-a": record}),
+        now=NOW,
+    )
+    assert [t.key for t in worklist.targets] == ["acme:model-a"]
+
+
+def test_force_probes_an_offering_whose_reset_time_has_not_passed():
+    """A recorded reset time is a provider's promise, not a fact.
+
+    The operator's ChatGPT plan refilled days before the time its own
+    429 stated, on 2026-07-25. Deferring is the right default, because
+    it stops an hourly tick calling a plan that cannot answer. `force`
+    is how the operator overrules it.
+    """
+    feed = _feed(_offering_raw("acme:model-a"))
+    policy = _policy()
+    health = HealthState(
+        offerings={
+            "acme:model-a": _excluded(
+                reset_at=NOW + timedelta(days=4), last_success_at=None
+            )
+        }
+    )
+
+    deferred = build_worklist(feed=feed, policy=policy, health=health, now=NOW)
+    assert deferred.targets == ()
+
+    forced = build_worklist(
+        feed=feed, policy=policy, health=health, now=NOW, force=True
+    )
+    assert [t.key for t in forced.targets] == ["acme:model-a"]
+
+
+def test_force_also_probes_an_offering_whose_health_is_fresh():
+    feed = _feed(_offering_raw("acme:model-a"))
+    policy = _policy()
+    health = HealthState(
+        offerings={"acme:model-a": _healthy(NOW - timedelta(minutes=5))}
+    )
+
+    assert build_worklist(feed=feed, policy=policy, health=health, now=NOW).targets == ()
+    forced = build_worklist(
+        feed=feed, policy=policy, health=health, now=NOW, force=True
+    )
+    assert [t.key for t in forced.targets] == ["acme:model-a"]
+
+
+def test_force_still_never_probes_a_withheld_or_passthrough_offering():
+    """Force overrules Health State, never an operator decision.
+
+    Withheld is cleared only by a human, and a Passthrough Auth Probe
+    would carry the wrong credential. Neither is a freshness question.
+    """
+    feed = _feed(_offering_raw("acme:model-a"))
+    policy = _policy(
+        withheld={"acme:model-a": "personal plan does not include this model"},
+        declared=[
+            {
+                "alias": "claude-caller",
+                "passthrough_auth": True,
+                "litellm_params": {"model": "chatgpt/caller"},
+            }
+        ],
+    )
+
+    forced = build_worklist(
+        feed=feed, policy=policy, health=HealthState(offerings={}), now=NOW, force=True
+    )
+    assert forced.targets == ()
+    assert forced.skipped_withheld == ("acme:model-a",)
+    assert forced.skipped_passthrough == ("claude-caller",)

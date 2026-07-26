@@ -109,7 +109,20 @@ _QUOTA_LIMIT_RE = re.compile(r"limit:\s*(\d+)")
 # matches a message that happens to use the Feed's words.
 _CALL_PERMANENTLY_GONE_WORDS = ("no longer available", "deprecated", "retired")
 _REMOVAL_WORDS = ("unavailable for free", "use this slug instead", "model not found")
-_ENTITLEMENT_WORDS = ("not supported on", "model_not_supported", "invalid model format")
+# "access to model denied" and "eligible for using" are the Qwen Token
+# Plan's wording for a model the account's plan does not include.
+# Measured 2026-07-26: it returns HTTP 403, so without these words the
+# status rule reads it as `authentication_failed`. Both are
+# `needs_operator`, so behaviour does not change, but the REPORT would
+# send the operator to check a credential that is correct. The bucket
+# names the consequence; the reason must still name the real condition.
+_ENTITLEMENT_WORDS = (
+    "not supported on",
+    "model_not_supported",
+    "invalid model format",
+    "access to model denied",
+    "eligible for using",
+)
 _QUOTA_WORD = "quota"
 _GATEWAY_WORDS = (
     "internal server error",

@@ -26,7 +26,7 @@ from litellm_maintainer.policy import (
 
 # `HY3_PREVIEW_ALIAS` is a newly-admitted Discovered Offering, unrelated
 # to the ChatGPT-seat change — see its docstring in test_translate.py.
-from test_translate import HY3_PREVIEW_ALIAS
+from test_translate import HY3_PREVIEW_ALIAS, personal_plan_denied_aliases
 
 EXAMPLE_POLICY = Path(__file__).parent.parent / "policy.example.yaml"
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -451,19 +451,33 @@ def test_the_operator_policy_reproduces_every_alias_in_the_frozen_config():
     }
     expected = {RENAMED.get(alias, alias) for alias in discovered_aliases}
 
+    # The nine Aliases of the Qwen Token Plan Offerings the operator's
+    # Policy now Withholds (personal-tier denial, HTTP 403 on every
+    # call). This loop's own `if offering["id"] in policy.withheld:
+    # continue` line already drops them from `admitted`; remove them
+    # from `expected` too, by name, so the guarantee stays closed rather
+    # than an open-ended "and the count moved".
+    denied_aliases = personal_plan_denied_aliases(policy)
+    assert len(denied_aliases) == 9
+    assert denied_aliases <= expected
+    expected = expected - denied_aliases
+
     # `opencode-go:hy3-preview` is newly admitted here too: it scores
     # 58.8, above the quality threshold, `policy.yaml` sets
     # `opencode-go: mode: all`, and this loop applies the same gates
     # `plan` does. It is unrelated to the ChatGPT-seat change — see its
     # docstring (`HY3_PREVIEW_ALIAS`) in test_translate.py.
     assert "opencode-go:hy3-preview" in admitted
-    assert len(admitted) == 69
+    assert len(admitted) == 69 - 9
     expected = expected | {HY3_PREVIEW_ALIAS}
 
     produced = {alias_for(policy, offering_id) for offering_id in admitted}
     assert produced == expected
+    assert denied_aliases.isdisjoint(produced), (
+        "a Withheld Offering must never be admitted"
+    )
 
     # Every Alias derives. The override map is empty on purpose.
     assert policy.naming.alias_overrides == {}
-    assert len(admitted) == 69
-    assert len(produced) == 69  # no two Offerings share an Alias
+    assert len(admitted) == 69 - 9
+    assert len(produced) == 69 - 9  # no two Offerings share an Alias

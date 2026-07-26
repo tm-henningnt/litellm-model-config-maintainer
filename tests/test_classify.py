@@ -16,7 +16,14 @@ from pathlib import Path
 
 import pytest
 
-from litellm_maintainer.classify import BUCKETS, REASONS, Outcome, classify
+from litellm_maintainer.classify import (
+    BUCKETS,
+    NEEDS_OPERATOR,
+    REASON_PLAN_ENTITLEMENT_REFUSED,
+    REASONS,
+    Outcome,
+    classify,
+)
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "classify"
 
@@ -335,3 +342,28 @@ def test_an_authentication_failure_with_an_empty_body_needs_the_operator():
     )
 
     assert outcome.bucket == "needs_operator"
+
+
+def test_a_plan_that_does_not_include_the_model_is_an_entitlement_refusal():
+    """Measured on the Qwen Token Plan, 2026-07-26.
+
+    It returns HTTP 403 with "Access to model denied. Please make sure
+    you are eligible for using the model." Without the wording, the
+    status rule reads 403 as `authentication_failed`, and the report
+    sends the operator to check a credential that is correct. The
+    bucket is `needs_operator` either way; the reason must name the
+    real condition.
+    """
+    body = {
+        "error": {
+            "message": (
+                "Access to model denied. Please make sure you are "
+                "eligible for using the model."
+            )
+        }
+    }
+    outcome = classify(
+        provider="qwencloud-token-plan", http_status=403, body=body, now=CAPTURE_NOW
+    )
+    assert outcome.bucket == NEEDS_OPERATOR
+    assert outcome.reason == REASON_PLAN_ENTITLEMENT_REFUSED

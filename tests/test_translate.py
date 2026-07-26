@@ -21,7 +21,7 @@ import yaml
 
 from litellm_maintainer.feed import load_feed, parse_feed
 from litellm_maintainer.plan import plan
-from litellm_maintainer.policy import load_policy, parse_policy
+from litellm_maintainer.policy import alias_for, load_policy, parse_policy
 from litellm_maintainer.translate import ENVELOPE_HANDLER_PREFIX, translate_offering
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -113,6 +113,39 @@ SEAT_ALIASES = {
 # fine".
 HY3_PREVIEW_ID = "opencode-go:hy3-preview"
 HY3_PREVIEW_ALIAS = "claude-opencode-go-hy3-preview"
+
+# The nine Qwen Token Plan Offerings on the TEAM tier, denied to the
+# operator's PERSONAL plan. Measured 2026-07-26: each returns HTTP 403
+# "Access to model denied. Please make sure you are eligible for using
+# the model." They have never worked and never will on this plan, so
+# the operator's Policy Withholds all nine and states the reason
+# (`policy.yaml`, `withheld`, the "Qwen Token Plan, the PERSONAL tier"
+# comment). Withheld rather than left to Health State, so the Prober
+# does not call all nine on every sweep forever. A CLOSED, named list —
+# never "and anything else denied is fine". The six other Qwen
+# Offerings the operator does have access to are NOT here: they are
+# only out of quota until 2026-07-29T21:45Z and must still be admitted.
+PERSONAL_PLAN_DENIED_OFFERING_IDS = (
+    "qwencloud-token-plan:MiniMax-M2.5",
+    "qwencloud-token-plan:deepseek-v3.2",
+    "qwencloud-token-plan:deepseek-v4-flash",
+    "qwencloud-token-plan:glm-5",
+    "qwencloud-token-plan:glm-5.1",
+    "qwencloud-token-plan:kimi-k2.5",
+    "qwencloud-token-plan:kimi-k2.6",
+    "qwencloud-token-plan:kimi-k2.7-code",
+    "qwencloud-token-plan:qwen3.6-plus",
+)
+
+
+def personal_plan_denied_aliases(policy) -> set[str]:
+    """The Aliases the nine denied Offerings would have used.
+
+    Derived from `PERSONAL_PLAN_DENIED_OFFERING_IDS` through the same
+    `alias_for` the Generator uses, rather than a second hand-written
+    list that could drift from the first.
+    """
+    return {alias_for(policy, offering_id) for offering_id in PERSONAL_PLAN_DENIED_OFFERING_IDS}
 
 
 @pytest.fixture(scope="module")
@@ -482,7 +515,12 @@ def test_the_custom_provider_map_entry_appears_only_when_an_entry_uses_the_handl
     ]
 
     audited_result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
-    assert "litellm_settings" not in audited_result.config
+    # `operator_policy` now carries `proxy_settings.litellm_settings`
+    # (master_key, drop_params, callbacks — the scope-change fixtures),
+    # so `litellm_settings` itself is always present. The rule under
+    # test is narrower: `custom_provider_map` appears only when an entry
+    # uses the envelope handler.
+    assert "custom_provider_map" not in audited_result.config["litellm_settings"]
 
 
 # --- A Policy translation override -------------------------------------
@@ -585,11 +623,11 @@ def test_the_twelve_chatgpt_worker_seats_pass_through_with_the_worker_key_unrewr
 # --- The whole-config test ---------------------------------------------
 
 
-def test_the_operator_policy_reproduces_78_aliases_with_three_differences_and_thirteen_additions(
+def test_the_operator_policy_reproduces_78_aliases_with_four_differences_and_four_net_additions(
     feed_audited, operator_policy, frozen_config
 ):
     """`plan`, given the audited snapshot and the operator's Policy,
-    reproduces the frozen config's 78 Aliases, with exactly the three
+    reproduces the frozen config's 78 Aliases, with exactly the four
     intended differences `spec-corrections.md` records:
 
     1. The seven OpenCode Go Aliases in `OPENCODE_GO_MOVED_ALIASES` move
@@ -598,8 +636,13 @@ def test_the_operator_policy_reproduces_78_aliases_with_three_differences_and_th
     2. Cost metadata is absent (ticket 09's scope, not this one's).
     3. The seven Aliases in `RENAMED_ALIASES` change to the mechanical
        derivation.
+    4. The nine Aliases in `PERSONAL_PLAN_DENIED_OFFERING_IDS` are gone:
+       the operator's Policy now Withholds them (personal-plan Qwen
+       Token Plan models, HTTP 403 on every call). They are the ONLY new
+       removals, named explicitly here — never an open-ended "and
+       anything else is fine".
 
-    A fourth, honestly-reported gap remains, tracked separately by
+    A fifth, honestly-reported gap remains, tracked separately by
     `test_envelope_routing_against_the_audited_snapshot_has_no_data_to_act_on`
     above and excluded from this test's field comparison: the nine
     `claude-cline-free-*` Aliases in
@@ -610,11 +653,11 @@ def test_the_operator_policy_reproduces_78_aliases_with_three_differences_and_th
     translation rule — the rule is proven correct against
     `feed-current.json` above.
 
-    On top of the 78, exactly 13 new Aliases now appear: the 12 ChatGPT
-    worker-seat Declared Offerings (`SEAT_ALIASES`, added 2026-07-26) and
-    one newly-admitted Discovered Offering, `HY3_PREVIEW_ALIAS` — a fact
-    unrelated to the seat change, documented where that constant is
-    defined above.
+    On top of the 78, 13 new Aliases appear (the 12 ChatGPT worker-seat
+    Declared Offerings in `SEAT_ALIASES`, added 2026-07-26, and one
+    newly-admitted Discovered Offering, `HY3_PREVIEW_ALIAS`) and 9 are
+    withdrawn (the nine Withheld Qwen Token Plan Aliases), for a net
+    count of 78 + 13 - 9 = 82.
     """
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     generated = {e["model_name"]: e["litellm_params"] for e in result.config["model_list"]}
@@ -624,10 +667,19 @@ def test_the_operator_policy_reproduces_78_aliases_with_three_differences_and_th
         frozen[new_name] = frozen.pop(old_name)
 
     new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS}
+    denied_aliases = personal_plan_denied_aliases(operator_policy)
     assert len(new_aliases) == 13
-    assert len(generated) == 78 + 13
+    assert len(denied_aliases) == 9
+    # The nine denied Aliases were reproduced in the frozen config (they
+    # once worked); the entry-by-entry comparison below must not expect
+    # them any more.
+    assert denied_aliases <= set(frozen)
+    assert denied_aliases.isdisjoint(new_aliases)
+
+    assert len(generated) == 78 + 13 - 9
     assert new_aliases <= set(generated)
-    assert set(generated) - new_aliases == set(frozen)
+    assert denied_aliases.isdisjoint(set(generated))
+    assert set(generated) - new_aliases == set(frozen) - denied_aliases
 
     for model_name, generated_params in generated.items():
         if model_name in new_aliases:

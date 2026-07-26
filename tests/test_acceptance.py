@@ -37,6 +37,7 @@ from test_translate import (
     OPENCODE_GO_MOVED_ALIASES,
     RENAMED_ALIASES,
     SEAT_ALIASES,
+    personal_plan_denied_aliases,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -92,17 +93,22 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
 ):
     """Given the audited Feed, the operator's Policy and empty Health
     State, `plan` reproduces all 78 frozen entries — Alias,
-    `litellm_params` and `model_info` alike — with exactly four
-    documented differences (spec-corrections.md, corrections 4 and 5;
-    ticket text names only two). Any entry outside those four
-    categories must match the frozen config exactly, field for field.
+    `litellm_params` and `model_info` alike — except for the nine
+    Aliases the operator's Policy now Withholds (Qwen Token Plan,
+    personal-tier denial), plus four other documented differences
+    (spec-corrections.md, corrections 4 and 5; ticket text names only
+    two). Any entry outside those five categories must match the frozen
+    config exactly, field for field.
 
     On top of the 78, exactly 13 new Aliases now appear and are named
     explicitly, never absorbed into an open-ended "anything else is
     fine": the 12 ChatGPT worker-seat Declared Offerings (`SEAT_ALIASES`,
     added 2026-07-26) and one newly-admitted Discovered Offering,
     `HY3_PREVIEW_ALIAS` — unrelated to the seat change, see that
-    constant's docstring in `test_translate.py`.
+    constant's docstring in `test_translate.py`. Nine Aliases are
+    withdrawn: `personal_plan_denied_aliases`, named explicitly in
+    `test_translate.py` next to `PERSONAL_PLAN_DENIED_OFFERING_IDS`. Net
+    count: 78 + 13 - 9 = 82.
     """
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     assert result.refusal is None
@@ -110,11 +116,19 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
     generated = {e["model_name"]: e for e in result.config["model_list"]}
     frozen = _frozen_entries_by_renamed_alias(frozen_config)
     new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS}
+    denied_aliases = personal_plan_denied_aliases(operator_policy)
 
     assert len(new_aliases) == 13
-    assert len(generated) == 78 + 13
+    assert len(denied_aliases) == 9
+    assert denied_aliases <= set(frozen)
+    assert denied_aliases.isdisjoint(new_aliases)
+    assert denied_aliases.isdisjoint(set(generated)), (
+        "a Withheld Alias must never reach the Generated Config"
+    )
+
+    assert len(generated) == 78 + 13 - 9
     assert new_aliases <= set(generated)
-    assert set(generated) - new_aliases == set(frozen), (
+    assert set(generated) - new_aliases == set(frozen) - denied_aliases, (
         "the Alias set itself differs — that would hide a wrong base URL "
         "even if this assertion alone passed, which is why the entry-by-"
         "entry comparison below still runs on every shared Alias"

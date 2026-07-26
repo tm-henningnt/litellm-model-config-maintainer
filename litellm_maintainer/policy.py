@@ -46,14 +46,19 @@ TOP_LEVEL_KEYS = {
     "schedule",
     "safety",
     "translation_overrides",
+    "proxy_settings",
 }
 
-# `translation_overrides` is optional. It is the escape hatch, not the
-# norm: leave it out of a Policy that needs no per-Offering exception.
-REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {"translation_overrides"}
+# `translation_overrides` and `proxy_settings` are optional. Neither is
+# the norm: leave `translation_overrides` out of a Policy that needs no
+# per-Offering exception, and leave `proxy_settings` out of a Policy
+# that adds no non-derived proxy setting. A Policy naming neither
+# produces exactly the Generated Config this tool always produced.
+REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {"translation_overrides", "proxy_settings"}
 
 PROVIDER_RULE_KEYS = {"mode", "pricing", "models", "translation"}
 NAMING_KEYS = {"provider_labels", "alias_overrides", "alias_prefix"}
+PROXY_SETTINGS_KEYS = {"general_settings", "litellm_settings"}
 DECLARED_KEYS = {
     "alias",
     "litellm_params",
@@ -218,6 +223,32 @@ class Safety:
 
 
 @dataclass(frozen=True)
+class ProxySettings:
+    """The non-derived parts of the Generated Config, the operator's own.
+
+    Everything the Generator does not derive from the Feed still
+    belongs in the Generated Config, so the file the proxy loads never
+    needs a manual merge (spec-corrections.md and the scope change it
+    records). `general_settings` and `litellm_settings` are each an
+    arbitrary mapping, emitted into the Generated Config verbatim.
+
+    `litellm_settings.custom_provider_map` is the one exception: the
+    Generator always derives it from the Feed's envelope routing (see
+    `plan._any_entry_uses_envelope_handler`), because a hand-written map
+    goes stale the moment the Feed's routing changes, with no symptom
+    to notice by. A value here under that key is never emitted; `plan`
+    reports the conflict instead of picking silently. See
+    `PlanReport.custom_provider_map_conflict`.
+
+    Both mappings default to empty, so a Policy naming neither produces
+    exactly the Generated Config this tool always produced.
+    """
+
+    general_settings: dict[str, Any] = field(default_factory=dict)
+    litellm_settings: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class Policy:
     """The operator's full, validated Policy."""
 
@@ -237,6 +268,11 @@ class Policy:
     # override already applied. Defaults to empty: most Policy files need
     # none.
     translation_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # The operator's non-derived proxy settings, passed through verbatim
+    # by `plan` — see `ProxySettings`. Defaults to both mappings empty,
+    # so a Policy that never sets `proxy_settings` behaves exactly as
+    # before.
+    proxy_settings: ProxySettings = field(default_factory=ProxySettings)
 
 
 def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
@@ -432,6 +468,18 @@ def _parse_translation_overrides(raw: Any) -> dict[str, dict[str, Any]]:
     return result
 
 
+def _parse_proxy_settings(raw: Any) -> ProxySettings:
+    raw = _require_dict(raw, "proxy_settings")
+    _reject_unknown_keys(raw, PROXY_SETTINGS_KEYS, "proxy_settings")
+    general_settings = raw.get("general_settings", {})
+    general_settings = _require_dict(general_settings, "proxy_settings.general_settings")
+    litellm_settings = raw.get("litellm_settings", {})
+    litellm_settings = _require_dict(litellm_settings, "proxy_settings.litellm_settings")
+    return ProxySettings(
+        general_settings=dict(general_settings), litellm_settings=dict(litellm_settings)
+    )
+
+
 def parse_policy(raw: Any) -> Policy:
     """Validate a parsed YAML value and return a `Policy`.
 
@@ -457,6 +505,7 @@ def parse_policy(raw: Any) -> Policy:
         translation_overrides=_parse_translation_overrides(
             raw.get("translation_overrides", {})
         ),
+        proxy_settings=_parse_proxy_settings(raw.get("proxy_settings", {})),
     )
 
 
@@ -548,5 +597,12 @@ def describe_policy(policy: Policy) -> str:
     lines.append(f"Translation overrides: {len(policy.translation_overrides)}")
     for offering_id in sorted(policy.translation_overrides):
         lines.append(f"  {offering_id}")
+
+    proxy_settings = policy.proxy_settings
+    lines.append(
+        "Proxy settings: general_settings="
+        f"{len(proxy_settings.general_settings)} key(s), litellm_settings="
+        f"{len(proxy_settings.litellm_settings)} key(s)"
+    )
 
     return "\n".join(lines)

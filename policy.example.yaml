@@ -263,3 +263,34 @@ safety:
 translation_overrides:
   "example-mixed-provider:coder-small":
     api_base: "os.environ/EXAMPLE_MIXED_PROVIDER_ALTERNATE_BASE_URL"
+
+# ─────────────────────────────────────────────────────────────
+# proxy_settings
+#
+# Optional. The Generated Config is a complete litellm config.yaml: the
+# proxy must load it with no manual merge. `general_settings` and
+# `litellm_settings` here hold every proxy setting the Generator does
+# not derive from the Feed. Each is an arbitrary mapping, written into
+# the Generated Config verbatim. Leave `proxy_settings` out of a Policy
+# that adds no such setting; the Generated Config then still carries
+# only `model_list` (and a derived `litellm_settings`, when one Alias
+# needs the envelope-unwrapping handler — see below).
+#
+# ONE RULE MATTERS: never write `litellm_settings.custom_provider_map`
+# by hand. The Generator always derives it from the Feed's own envelope
+# routing (an Offering that wraps its successful responses routes
+# through a custom handler; the map entry follows from that). A
+# hand-written map would go stale the moment the Feed's routing
+# changes, with no symptom to notice by. Writing it here does not
+# break the run: `plan` reports the conflict and the derived map wins,
+# so the hand-written entry is silently ignored, not merged.
+# ─────────────────────────────────────────────────────────────
+proxy_settings:
+  general_settings:
+    forward_client_headers_to_llm_api: true
+  litellm_settings:
+    master_key: "os.environ/EXAMPLE_PROXY_MASTER_KEY"
+    drop_params: true
+    callbacks:
+      - example_role_fix.example_system_role_fix
+    # Do NOT set custom_provider_map here. It is derived, not declared.

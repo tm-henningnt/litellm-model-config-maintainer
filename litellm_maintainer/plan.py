@@ -140,6 +140,13 @@ class PlanReport:
     also have excluded it. `withheld_stale` names a Withheld Policy line
     for an Offering the Feed does not publish at all, so the operator
     can prune it. See `_compute_withheld`.
+
+    `custom_provider_map_conflict`, when not `None`, states that
+    Policy's `proxy_settings.litellm_settings` set `custom_provider_map`
+    itself. The Generator derives this map from the Feed's envelope
+    routing (correction 5) and the derived map always wins; this field
+    is the loud report that a hand-written one was ignored, not a
+    refusal. See `litellm_maintainer.policy.ProxySettings`.
     """
 
     admitted: tuple[str, ...] = ()
@@ -154,6 +161,7 @@ class PlanReport:
     duplicate_provider_model_ids: tuple[DuplicateProviderModelId, ...] = ()
     feed_notices: tuple[str, ...] = ()
     restorable_by_probe: tuple[str, ...] = ()
+    custom_provider_map_conflict: str | None = None
 
 
 @dataclass(frozen=True)
@@ -599,16 +607,40 @@ def plan(
             if sunsetting_offering:
                 sunsetting.append(offering.id)
 
+    # `model_list` first, then `general_settings`, then `litellm_settings`
+    # — the order the operator's own hand-built config already used, so
+    # the Generated Config reads the same way.
     config: dict[str, Any] = {"model_list": entries}
+
+    if policy.proxy_settings.general_settings:
+        config["general_settings"] = dict(policy.proxy_settings.general_settings)
+
+    # `litellm_settings.custom_provider_map` stays DERIVED. Start from
+    # Policy's own `litellm_settings` (an arbitrary mapping, passed
+    # through verbatim), but a `custom_provider_map` key there is never
+    # emitted: it is reported as a conflict instead, and the derived
+    # value below always wins. See `PlanReport.custom_provider_map_conflict`
+    # and `litellm_maintainer.policy.ProxySettings`.
+    litellm_settings: dict[str, Any] = dict(policy.proxy_settings.litellm_settings)
+    custom_provider_map_conflict: str | None = None
+    if "custom_provider_map" in litellm_settings:
+        custom_provider_map_conflict = (
+            "Policy's litellm_settings.custom_provider_map is ignored. The "
+            "Generator derives this map from the Feed's envelope routing "
+            "(spec-corrections.md, correction 5), so a hand-written map "
+            "would go stale the moment the Feed's routing changes, with no "
+            "symptom to notice by. The derived map wins."
+        )
+        del litellm_settings["custom_provider_map"]
     if _any_entry_uses_envelope_handler(entries):
-        config["litellm_settings"] = {
-            "custom_provider_map": [
-                {
-                    "provider": ENVELOPE_HANDLER_PREFIX,
-                    "custom_handler": "cline_provider.cline_llm",
-                }
-            ]
-        }
+        litellm_settings["custom_provider_map"] = [
+            {
+                "provider": ENVELOPE_HANDLER_PREFIX,
+                "custom_handler": "cline_provider.cline_llm",
+            }
+        ]
+    if litellm_settings:
+        config["litellm_settings"] = litellm_settings
 
     withheld, withheld_stale = _compute_withheld(policy, feed)
 
@@ -625,6 +657,7 @@ def plan(
         duplicate_provider_model_ids=duplicate_provider_model_ids,
         feed_notices=feed_notices,
         restorable_by_probe=tuple(restorable_by_probe),
+        custom_provider_map_conflict=custom_provider_map_conflict,
     )
     return PlanResult(config=config, report=report, refusal=None)
 

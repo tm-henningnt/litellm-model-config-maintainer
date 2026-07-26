@@ -249,15 +249,26 @@ def _is_fresh(record: OfferingHealth | None, *, now: datetime, maximum_staleness
     was worth probing before an Inconclusive attempt is still worth
     probing after one, with no special case needed here.
 
-    A currently Excluded Offering is never fresh: the whole point of
-    reading the worklist from Policy is that an Excluded Offering can
-    still be reached and can recover, whether by a later Probe or by its
-    reset time passing. Skipping it here for "freshness" would defeat
-    that.
+    An Excluded Offering is reached again, because the worklist comes
+    from Policy and not from the Generated Config. That is what lets it
+    recover. But it is NOT reached before its own recorded reset time.
+
+    The spec states the rule directly: probe when health is stale, when
+    the reset time has passed, or when the last outcome was
+    Inconclusive. A reset time still in the future says the opposite of
+    all three. Read "Recovery does not need a probe": the clock path
+    "costs nothing", and calling an exhausted plan before it refills
+    both costs a call and cannot succeed.
+
+    Measured 2026-07-26: six Qwen Token Plan Offerings carried a reset
+    time four days out and every sweep probed all six anyway.
     """
     if record is None:
         return False
     if record.excluded:
+        if record.reset_at is not None and record.reset_at > now:
+            # Not fresh, but not due either. The clock will clear it.
+            return True
         return False
     if record.last_success_at is None:
         return False
@@ -276,6 +287,7 @@ def build_worklist(
     health: HealthState,
     now: datetime,
     provider: str | None = None,
+    force: bool = False,
 ) -> Worklist:
     """Build this run's Prober worklist from Policy, Feed and Health State.
 
@@ -283,6 +295,16 @@ def build_worklist(
     this function. The worklist source is Policy, not the Generated
     Config, so an Offering the Generator currently leaves out (Excluded)
     can still be reached here and recover.
+
+    `force` probes every target in scope, whatever Health State says:
+    it skips the freshness check and the reset-time deferral alike.
+
+    Use it when a provider refills early. That is not rare — the
+    operator's ChatGPT plan reset days before the time its own 429
+    stated, on 2026-07-25. The deferral is the right DEFAULT, because
+    it stops an hourly tick calling a plan that cannot answer, but a
+    recorded reset time is a provider's promise and not a fact. This
+    flag is how the operator overrules it.
 
     `provider` scopes the sweep to one provider. Use it to spend one
     provider's quota rather than every provider's, which is how a first
@@ -317,7 +339,9 @@ def build_worklist(
         if provider is not None and offering.provider_id != provider:
             continue
         record = health.offerings.get(offering_id)
-        if _is_fresh(record, now=now, maximum_staleness_hours=staleness_hours):
+        if not force and _is_fresh(
+            record, now=now, maximum_staleness_hours=staleness_hours
+        ):
             skipped_fresh.append(offering_id)
             continue
         targets.append(
@@ -328,7 +352,9 @@ def build_worklist(
         if provider is not None and _declared_provider_id(declared) != provider:
             continue
         record = health.offerings.get(alias)
-        if _is_fresh(record, now=now, maximum_staleness_hours=staleness_hours):
+        if not force and _is_fresh(
+            record, now=now, maximum_staleness_hours=staleness_hours
+        ):
             skipped_fresh.append(alias)
             continue
         targets.append(
@@ -486,13 +512,21 @@ def format_summary_line(key: OfferingKey, outcome: Outcome, body: Any = None) ->
     return line
 
 
-# Most Offerings speak the OpenAI chat-completions protocol, so a Probe
-# posts to `<base_url>/chat/completions`. The Qwen Token Plan speaks an
-# Anthropic-shaped protocol instead (see
-# `litellm_maintainer.translate.qwencloud_token_plan_anthropic`), so a
-# Probe against it posts to `<base_url>/messages`. Compare `smoke.py`,
-# which posts to `{proxy-base}/v1/chat/completions`.
-_ANTHROPIC_SHAPED_PROVIDERS = frozenset({"qwencloud-token-plan"})
+# A Probe pairs the Feed's base URL with the Feed's stated protocol.
+# Both come from the same `endpoint` object, so they cannot disagree.
+#
+# WARNING: do not special-case a provider by NAME here. An earlier
+# version forced `/messages` for the Qwen Token Plan, reasoning that the
+# operator's config routes it Anthropic-shaped. That is true of the
+# CONFIG route, which uses a different host path entirely
+# (`/apps/anthropic`), and false of the FEED route. The Feed publishes
+# `openai_chat_completions` with the `compatible-mode/v1` base, so the
+# override produced `compatible-mode/v1/messages`, which 404s. Measured
+# 2026-07-26: the same base with `/chat/completions` returns the
+# provider's real 429 and its quota reset time.
+#
+# The lesson is the one the spec already states for envelope routing:
+# read the data, never the provider name.
 _OPENAI_COMPLETIONS_PATH = "/chat/completions"
 _ANTHROPIC_MESSAGES_PATH = "/messages"
 
@@ -507,19 +541,22 @@ _ANTHROPIC_MESSAGES_PATH = "/messages"
 _PROTOCOL_PATHS = {
     "openai_chat_completions": _OPENAI_COMPLETIONS_PATH,
     "gemini_generate_content": "/openai" + _OPENAI_COMPLETIONS_PATH,
+    "anthropic_messages": _ANTHROPIC_MESSAGES_PATH,
 }
 
 
 def completions_path_for(provider_id: str, protocol: str | None = None) -> str:
     """Return the completions path a Probe appends.
 
-    The Qwen Token Plan speaks an Anthropic-shaped protocol; return
-    `/messages` for it. Otherwise route by the Feed's stated
-    `endpoint.protocol` (see `_PROTOCOL_PATHS`). Return
-    `/chat/completions` when the protocol is absent or unrecognised.
+    Route by the Feed's stated `endpoint.protocol` (see
+    `_PROTOCOL_PATHS`), never by the provider's name. Return
+    `/chat/completions` when the protocol is absent or unrecognised,
+    because the probe payload is OpenAI-shaped.
+
+    `provider_id` is kept in the signature for the caller's clarity and
+    for a future protocol the Feed does not state. It must not select a
+    path on its own; see the warning above `_PROTOCOL_PATHS`.
     """
-    if provider_id in _ANTHROPIC_SHAPED_PROVIDERS:
-        return _ANTHROPIC_MESSAGES_PATH
     if protocol is not None and protocol in _PROTOCOL_PATHS:
         return _PROTOCOL_PATHS[protocol]
     return _OPENAI_COMPLETIONS_PATH
