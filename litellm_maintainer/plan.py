@@ -19,6 +19,11 @@ from datetime import datetime
 from typing import Any
 
 from litellm_maintainer.feed import Feed, Offering
+from litellm_maintainer.limits import (
+    LimitCollision,
+    find_limit_collisions,
+    limits_model_info,
+)
 from litellm_maintainer.naming import alias_for
 from litellm_maintainer.policy import Policy
 from litellm_maintainer.pricing import (
@@ -94,7 +99,12 @@ class PlanReport:
     `pricing_contradictions` lists an Offering the Feed prices `free`
     while stating a non-zero token rate. Each is treated as
     paid in the Generated Config; the entry here is the report of the
-    contradiction, not a refusal. `duplicate_provider_model_ids` lists
+    contradiction, not a refusal. `limit_collisions` lists a
+    `litellm_params.model` that two or more entries share while stating
+    different Stated Limits — litellm holds one cost-map entry per model
+    string, so the last entry registered defines every sibling. Reported,
+    never refused, and silent when the siblings agree (ADR 0006).
+    `duplicate_provider_model_ids` lists
     a provider id and model identifier that two or more Offerings in
     the Feed both claim — a Feed-shape hazard, checked over the whole
     Feed regardless of Selection. `feed_notices` carries one line per
@@ -159,6 +169,7 @@ class PlanReport:
     aliases: dict[str, str] = field(default_factory=dict)
     pricing_contradictions: tuple[PricingContradiction, ...] = ()
     duplicate_provider_model_ids: tuple[DuplicateProviderModelId, ...] = ()
+    limit_collisions: tuple[LimitCollision, ...] = ()
     feed_notices: tuple[str, ...] = ()
     restorable_by_probe: tuple[str, ...] = ()
     custom_provider_map_conflict: str | None = None
@@ -658,6 +669,10 @@ def plan(
             model_info, contradiction = cost_model_info(offering, litellm_params)
             if contradiction is not None:
                 pricing_contradictions.append(contradiction)
+            # Stated Limits go underneath, so `cost_model_info` stays the
+            # sole author of every cost key. The two key sets do not
+            # overlap; the order states which module owns which key.
+            model_info = {**limits_model_info(offering), **model_info}
 
             entry: dict[str, Any] = {"model_name": alias, "litellm_params": litellm_params}
             if model_info:
@@ -672,6 +687,11 @@ def plan(
             aliases_by_id[offering.id] = alias
             if sunsetting_offering:
                 sunsetting.append(offering.id)
+
+    # Every entry is built now, Declared and Discovered alike, so this
+    # reads the same facts that reach the file rather than re-deriving
+    # which Offerings share a model string.
+    limit_collisions = find_limit_collisions(entries)
 
     # `model_list` first, then `general_settings`, then `litellm_settings`
     # — the order the operator's own hand-built config already used, so
@@ -721,6 +741,7 @@ def plan(
         aliases=dict(aliases_by_id),
         pricing_contradictions=tuple(pricing_contradictions),
         duplicate_provider_model_ids=duplicate_provider_model_ids,
+        limit_collisions=limit_collisions,
         feed_notices=feed_notices,
         restorable_by_probe=tuple(restorable_by_probe),
         custom_provider_map_conflict=custom_provider_map_conflict,
@@ -770,9 +791,7 @@ def _offering_note(offering: Offering) -> str | None:
             f"{s:g}" if isinstance(s, (int, float)) else "-" for s in scores
         )
         parts.append(f"{rendered} coding/reasoning/agentic")
-    # `Offering` names no `limits` field, so read the Feed record.
-    limits = offering.raw.get("limits") or {}
-    context = _format_context(limits.get("context_tokens"))
+    context = _format_context(offering.context_tokens)
     if context:
         parts.append(context)
     return " — ".join(parts) or None

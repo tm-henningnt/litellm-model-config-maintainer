@@ -228,7 +228,18 @@ withheld:
 #
 # `model_info` is optional and passed through verbatim next to
 # `litellm_params`, for a value litellm reads from there instead
-# (for example, a calling mode).
+# (for example, a calling mode). Put this Offering's Stated Limit here:
+# `max_input_tokens` and `max_output_tokens`. State only a figure you
+# verified. litellm guesses 200000/64000 for any `claude-`-shaped model
+# absent from its own map. A wrong guess is therefore the default. See
+# docs/gotchas.md and ADR 0006.
+#
+# `capabilities` is optional and lists what this Offering can do, for
+# example "reasoning". The Feed publishes a capability list for a
+# Discovered Offering and nothing at all for a Declared one, so an agent
+# reading `guidance` learns nothing about a direct vendor entry unless
+# you state it here. Read by `guidance` alone; it never reaches the
+# Generated Config, because litellm has no such key.
 # ─────────────────────────────────────────────────────────────
 declared:
   # A direct vendor entry, credentials supplied by the proxy itself.
@@ -244,6 +255,40 @@ declared:
       mode: responses
     litellm_params:
       model: "chatgpt/example-caller-subscription-model"
+
+  # A Client-Facing Variant, and its plain sibling.
+  #
+  # Both send the SAME request. The provider never sees the `[1m]`
+  # suffix. The variant exists because a calling client reads its own
+  # context budget out of the Alias name: a client asks for the plain
+  # Alias, budgets 200000 tokens, and compacts against a model that
+  # accepts 1000000. See CONTEXT.md, "Client-Facing Variant", and
+  # ADR 0007.
+  #
+  # Do NOT add a `context-1m` beta header. The 1M window is the default
+  # and the maximum on this model family, and no header enables it.
+  #
+  # Both Aliases state the SAME Stated Limit, and must. They share one
+  # `litellm_params.model`, and litellm holds one cost-map entry per
+  # model string, so whichever entry is registered last defines both.
+  # `generate` warns when two such Aliases disagree.
+  - alias: "claude-example-1m-model"
+    passthrough_auth: true
+    capabilities: ["chat", "streaming", "tool_use", "reasoning", "vision"]
+    model_info:
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+    litellm_params:
+      model: "anthropic/example-1m-model"
+
+  - alias: "claude-example-1m-model[1m]"
+    passthrough_auth: true
+    capabilities: ["chat", "streaming", "tool_use", "reasoning", "vision"]
+    model_info:
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+    litellm_params:
+      model: "anthropic/example-1m-model"
 
   # A declaration that supersedes a Feed Offering the operator prefers
   # to call directly rather than through the Feed's own routing.

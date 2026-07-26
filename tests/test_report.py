@@ -477,10 +477,11 @@ def test_offered_counts_and_names_declared_offerings_alongside_discovered(
     entry_count = len(result.config["model_list"])
 
     assert len(result.report.admitted) == entry_count
-    # the operator's pinned number: 74 + 12 ChatGPT worker seats - 9
+    # the operator's pinned number: 74 + 12 ChatGPT worker seats + 3
+    # Client-Facing Variants (CLIENT_FACING_VARIANT_ALIASES) - 9
     # personal-plan-denied Qwen Token Plan Offerings - 6 retired direct
     # ChatGPT Aliases (DIRECT_CHATGPT_ALIASES_RETIRED)
-    assert entry_count == 74 + 12 - 9 - 6
+    assert entry_count == 74 + 12 + 3 - 9 - 6
 
     lines = status_lines(policy=operator_policy, health={}, report=result.report, now=NOW)
     assert lines[0] == f"Offered: {entry_count}"
@@ -656,6 +657,7 @@ def test_withheld_report_is_computed_independent_of_the_selection_pipeline():
         provider_model_id="no-tool-use",
         capabilities=(),  # no tool_use: fails `_passes_baseline`, an earlier gate
         endpoint={"model": "acme/no-tool-use"},
+        limits={},
         pricing={"kind": "free"},
         availability={"status": "available"},
         quality={"coding_score": 25},

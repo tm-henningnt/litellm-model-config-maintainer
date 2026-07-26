@@ -59,6 +59,29 @@ The name a client asks the proxy for; litellm's `model_name`. Ours are
 prefixed `claude-`. Distinct from the Offering's `provider_model_id`.
 _Avoid_: model name, alias name
 
+**Stated Limit**:
+The token figures a source states for an Offering: its context window
+and its maximum output. Written to Generated Config's `model_info`, and
+never derived from a model name. The Feed states one for a Discovered
+Offering; the operator states one for a Declared Offering. An Offering
+no source describes carries none, and absence reads as unknown rather
+than as small — see ADR 0006.
+_Avoid_: token limit, context limit, window size. `limits`,
+`context_tokens`, `max_input_tokens` and `max_output_tokens` are the
+Feed's and litellm's own field names. Write a field name verbatim when
+the field is what you mean. Write this term when the fact is.
+
+**Client-Facing Variant**:
+An Alias that reaches the same Offering with the same wire request as
+another Alias. It exists because a calling client reads its own context
+budget out of the Alias name. The provider never sees the difference.
+Two Aliases that differ only this way must state the same Stated Limit,
+because litellm holds one entry per model string — see ADR 0007. That a
+client reads the name this way is the operator's claim, not something
+this project measured.
+_Avoid_: duplicate, alias variant, 1m alias (write the full term; "the
+variant" alone reads as any second copy)
+
 **Health Key**:
 The name under which Health State records an Offering. A Discovered
 Offering's Health Key is its Offering id; a Declared Offering's is its

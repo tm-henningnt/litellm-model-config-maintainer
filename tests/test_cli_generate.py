@@ -89,3 +89,79 @@ def test_generate_writes_nothing_when_plan_refuses(tmp_path):
     # The previous file survives untouched.
     survived = yaml.safe_load(out_path.read_text())
     assert [e["model_name"] for e in survived["model_list"]] == ["claude-existing"]
+
+
+def test_generate_warns_about_a_stated_limit_collision_and_still_writes(capsys, tmp_path):
+    """A collision is reported, never refused.
+
+    litellm holds one cost-map entry per model string, so the operator has
+    to be told which Alias defines the other. The run still writes: the
+    condition is litellm handling something badly, not a Policy error.
+    """
+    policy_path = _write(
+        tmp_path / "policy.yaml",
+        _policy_raw(
+            [
+                {
+                    "alias": "claude-sized",
+                    "litellm_params": {"model": "anthropic/shared"},
+                    "model_info": {"max_input_tokens": 1000000},
+                },
+                {
+                    "alias": "claude-silent",
+                    "litellm_params": {"model": "anthropic/shared"},
+                },
+            ]
+        ),
+    )
+    feed_path = _empty_feed(tmp_path / "feed.json")
+    out_path = tmp_path / "out.yaml"
+
+    exit_code = main(
+        ["generate", "--feed", str(feed_path), "--policy", str(policy_path), "--out", str(out_path)]
+    )
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "WARNING" in out
+    assert "anthropic/shared" in out
+    assert "claude-sized" in out
+    assert "claude-silent" in out
+    written = yaml.safe_load(out_path.read_text())
+    assert {e["model_name"] for e in written["model_list"]} == {
+        "claude-sized",
+        "claude-silent",
+    }
+
+
+def test_generate_is_silent_when_siblings_agree_on_their_stated_limit(capsys, tmp_path):
+    """Agreement is the normal case: a seat pair, or a variant and its sibling."""
+    sized = {"max_input_tokens": 1000000, "max_output_tokens": 128000}
+    policy_path = _write(
+        tmp_path / "policy.yaml",
+        _policy_raw(
+            [
+                {
+                    "alias": "claude-plain",
+                    "litellm_params": {"model": "anthropic/shared"},
+                    "model_info": dict(sized),
+                },
+                {
+                    "alias": "claude-plain[1m]",
+                    "litellm_params": {"model": "anthropic/shared"},
+                    "model_info": dict(sized),
+                },
+            ]
+        ),
+    )
+    feed_path = _empty_feed(tmp_path / "feed.json")
+    out_path = tmp_path / "out.yaml"
+
+    exit_code = main(
+        ["generate", "--feed", str(feed_path), "--policy", str(policy_path), "--out", str(out_path)]
+    )
+
+    assert exit_code == 0
+    assert "Stated Limit collision" not in capsys.readouterr().out
+    written = yaml.safe_load(out_path.read_text())
+    assert "claude-plain[1m]" in {e["model_name"] for e in written["model_list"]}

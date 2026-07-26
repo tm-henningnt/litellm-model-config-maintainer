@@ -25,6 +25,7 @@ import yaml
 from litellm_maintainer.feed import load_feed
 from litellm_maintainer.plan import plan
 from litellm_maintainer.policy import load_policy
+from litellm_maintainer.pricing import SUBSCRIPTION_LIST_PRICE_KEY
 from litellm_maintainer.reduce import OfferingHealth
 
 # Reuse ticket 06's rename table and gap sets rather than holding a
@@ -32,6 +33,7 @@ from litellm_maintainer.reduce import OfferingHealth
 # has no `__init__.py`, so pytest's rootdir import mode makes this a
 # top-level module import, not a package import.
 from test_translate import (
+    CLIENT_FACING_VARIANT_ALIASES,
     DIRECT_CHATGPT_ALIASES_RETIRED,
     UNWITHHELD_OPENROUTER_ALIAS,
     HY3_PREVIEW_ALIAS,
@@ -48,6 +50,16 @@ EXPECTED_CONFIG_PATH = FIXTURES / "expected-config.yaml"
 OPERATOR_POLICY_PATH = Path("/Users/hentol/.config/litellm-maintainer/policy.yaml")
 
 NOW = datetime(2026, 7, 25, tzinfo=timezone.utc)
+
+# The `model_info` keys each injecting module owns. The frozen config
+# carries none of them, so every key a generated entry adds must belong to
+# one of these two sets — see differences 2 and 5 below.
+COST_KEYS = {
+    "input_cost_per_token",
+    "output_cost_per_token",
+    SUBSCRIPTION_LIST_PRICE_KEY,
+}
+LIMIT_KEYS = {"max_input_tokens", "max_output_tokens"}
 
 
 @pytest.fixture(scope="module")
@@ -116,10 +128,14 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
 
     generated = {e["model_name"]: e for e in result.config["model_list"]}
     frozen = _frozen_entries_by_renamed_alias(frozen_config)
-    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
+    new_aliases = (
+        SEAT_ALIASES
+        | CLIENT_FACING_VARIANT_ALIASES
+        | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
+    )
     denied_aliases = personal_plan_denied_aliases(operator_policy)
 
-    assert len(new_aliases) == 14
+    assert len(new_aliases) == 17
     assert len(denied_aliases) == 9
     assert denied_aliases <= set(frozen)
     assert denied_aliases.isdisjoint(new_aliases)
@@ -129,7 +145,7 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
 
     # 6 retired (DIRECT_CHATGPT_ALIASES_RETIRED), 1 re-admitted when its
     # stale Withheld line was pruned (UNWITHHELD_OPENROUTER_ALIAS).
-    assert len(generated) == 78 + 13 - 9 - 6 + 1
+    assert len(generated) == 78 + 13 + 3 - 9 - 6 + 1
     assert new_aliases <= set(generated)
     assert DIRECT_CHATGPT_ALIASES_RETIRED.isdisjoint(set(generated)), (
         "a retired direct chatgpt/ Alias must never reach the Generated Config"
@@ -150,6 +166,17 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
         # frozen entry to diff against; their exact shape is pinned in
         # test_translate.py's dedicated seat test.
         if alias in SEAT_ALIASES:
+            continue
+
+        # Difference 7: the three Client-Facing Variants, also absent
+        # from the frozen config. Each must reach the SAME model string
+        # as its plain sibling, with no extra `litellm_params` — the
+        # suffix is for the client, never for the provider.
+        if alias in CLIENT_FACING_VARIANT_ALIASES:
+            plain = alias.removesuffix("[1m]")
+            assert (
+                generated_entry["litellm_params"] == generated[plain]["litellm_params"]
+            ), "a Client-Facing Variant must send the same request as its sibling"
             continue
 
         # Difference 6, unrelated to the seat change: a newly-admitted
@@ -185,17 +212,24 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
         generated_info = generated_entry.get("model_info", {})
         frozen_info = frozen_entry.get("model_info", {})
 
-        # Difference 2: cost metadata injected wherever the Feed meters
-        # in tokens. The frozen config carries none of it, so any
-        # `model_info` difference here must be exactly this shape:
-        # `litellm_params` still matches, and the extra keys are cost
-        # fields, never a changed `model`/`api_base`/`api_key`.
+        # Differences 2 and 5: cost metadata injected wherever the Feed
+        # meters in tokens, and limit metadata injected wherever the Feed
+        # states a Stated Limit. The frozen config carries neither, so any
+        # `model_info` difference here must be exactly one of those two
+        # shapes: `litellm_params` still matches, and every extra key is a
+        # cost field or a limit field, never a changed
+        # `model`/`api_base`/`api_key`.
+        #
+        # The two are independent. An Offering with a native litellm
+        # prefix gets limits and NO cost metadata, because
+        # `cost_model_info` suppresses itself there while
+        # `limits_model_info` deliberately does not (ADR 0006). So this
+        # check must not require the cost pair.
         if generated_info != frozen_info:
             if generated_entry["litellm_params"] != frozen_entry["litellm_params"]:
                 unexplained.append((alias, generated_entry, frozen_entry))
                 continue
-            cost_keys = {"input_cost_per_token", "output_cost_per_token"}
-            if not cost_keys.issubset(generated_info):
+            if not set(generated_info).issubset(COST_KEYS | LIMIT_KEYS):
                 unexplained.append((alias, generated_entry, frozen_entry))
             continue
 
@@ -209,18 +243,23 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
     )
 
 
-def test_the_audited_snapshot_has_exactly_three_documented_differences_no_fourth(
+def test_the_audited_snapshot_has_exactly_five_documented_differences_no_sixth(
     feed_audited, operator_policy, frozen_config
 ):
-    """Pin the three difference categories down by name and by count, so
-    a future change that widens or narrows any of them fails here
-    first, loudly, rather than inside the entry-by-entry test above.
+    """Pin the difference categories down by name and by count, so a
+    future change that widens or narrows any of them fails here first,
+    loudly, rather than inside the entry-by-entry test above.
 
-    A fourth category existed: nine Cline Aliases fell back to the
-    generic prefix because the audited snapshot declares no response
-    envelope key. The operator's Policy now declares it, so the Generator
-    reproduces the frozen prefix for those nine. Check 4 below asserts
-    that closure rather than the old gap.
+    One category is a closure rather than a gap: nine Cline Aliases fell
+    back to the generic prefix because the audited snapshot declares no
+    response envelope key. The operator's Policy now declares it, so the
+    Generator reproduces the frozen prefix for those nine. Check 4 asserts
+    that closure.
+
+    Check 5 is the newest: limit metadata, injected wherever the Feed
+    states a Stated Limit. It is deliberately NOT folded into the cost
+    check, because the two modules disagree about a native litellm prefix
+    on purpose (ADR 0006).
     """
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     generated = {e["model_name"]: e for e in result.config["model_list"]}
@@ -232,20 +271,68 @@ def test_the_audited_snapshot_has_exactly_three_documented_differences_no_fourth
         assert frozen[alias]["litellm_params"]["model"].startswith("anthropic/")
         assert generated[alias]["litellm_params"]["model"].startswith("openai/")
 
-    # 2. Cost metadata injected: every entry carrying it in `generated`
-    # but not in `frozen`, and only where the Feed meters in tokens
-    # (asserted indirectly here: the frozen config carries none at
-    # all, so any generated `model_info` is new).
-    cost_injected = {
+    # 2. Cost metadata injected wherever the Feed meters in tokens. The
+    # frozen config carries no `model_info` at all, so any generated one
+    # is new. Cost and limits are injected independently, so select the
+    # entries by the keys they actually carry rather than assuming every
+    # new `model_info` is a cost injection.
+    info_injected = {
         alias
         for alias, entry in generated.items()
         if alias in frozen and entry.get("model_info") and not frozen[alias].get("model_info")
+    }
+    assert info_injected, "expected at least one metadata injection"
+    cost_injected = {
+        alias for alias in info_injected if COST_KEYS & set(generated[alias]["model_info"])
     }
     assert cost_injected, "expected at least one cost-metadata injection"
     for alias in cost_injected:
         info = generated[alias]["model_info"]
         assert "input_cost_per_token" in info
         assert "output_cost_per_token" in info
+
+    # 5. Limit metadata injected wherever the Feed states a Stated Limit.
+    # This is a separate category from cost, not a widening of it: an
+    # Offering with a native litellm prefix receives limits and no cost
+    # metadata, because `cost_model_info` suppresses itself for a native
+    # prefix while `limits_model_info` deliberately does not (ADR 0006).
+    # At least one such entry must exist, or the divergence has silently
+    # stopped happening.
+    limit_injected = {
+        alias for alias in info_injected if LIMIT_KEYS & set(generated[alias]["model_info"])
+    }
+    assert limit_injected, "expected at least one limit-metadata injection"
+    for alias in limit_injected:
+        info = generated[alias]["model_info"]
+        stated = LIMIT_KEYS & set(info)
+        assert all(isinstance(info[key], int) and info[key] > 0 for key in stated)
+        # Never written, whatever the Feed states.
+        assert "max_tokens" not in info
+
+    # ADR 0006's divergence, asserted in the one direction that states it:
+    # an entry whose `litellm_params` carries a NATIVE litellm prefix (the
+    # marker is a missing `api_base`) receives limits and no cost. Note
+    # the converse is not true — cost is also absent when the Feed states
+    # no rate or meters in something other than tokens — so this selects
+    # on the prefix, not on the absence of cost.
+    native_prefix_with_limits = {
+        alias
+        for alias in limit_injected
+        if "api_base" not in generated[alias]["litellm_params"]
+    }
+    assert native_prefix_with_limits, (
+        "expected at least one native-prefix entry carrying limits; if none "
+        "remains, ADR 0006's divergence from cost_model_info is untested"
+    )
+    for alias in native_prefix_with_limits:
+        assert not COST_KEYS & set(generated[alias]["model_info"]), (
+            "cost_model_info must still suppress itself for a native prefix"
+        )
+
+    # Every injected key belongs to one of the two categories. This is
+    # what makes "no sixth difference" true rather than merely untested.
+    for alias in info_injected:
+        assert set(generated[alias]["model_info"]).issubset(COST_KEYS | LIMIT_KEYS)
 
     # 3. Exactly the seven Aliases in RENAMED_ALIASES change name.
     assert len(RENAMED_ALIASES) == 7

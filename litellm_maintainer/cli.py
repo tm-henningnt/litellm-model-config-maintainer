@@ -328,6 +328,9 @@ def _apply_safety_rail_and_write(
     if result.report.custom_provider_map_conflict is not None:
         print(redact(f"WARNING: {result.report.custom_provider_map_conflict}", mapping))
 
+    for collision in result.report.limit_collisions:
+        print(redact(f"WARNING: {collision.message}", mapping))
+
     envelope_downgrades = detect_envelope_downgrades(previous_config, result.config)
     if envelope_downgrades:
         print(

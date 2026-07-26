@@ -232,6 +232,7 @@ def test_build_confirm_probe_runs_a_real_probe_and_folds_it_into_health_state(
         provider_model_id="some-model",
         capabilities=("tool_use",),
         endpoint={"model": "acme/some-model"},
+        limits={},
         pricing={"kind": "free"},
         availability={"status": "available"},
         quality={"coding_score": 30},

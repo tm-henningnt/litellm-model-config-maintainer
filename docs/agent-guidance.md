@@ -113,6 +113,48 @@ Two consequences follow, and `client_advisory` states both:
 record, so they name only what changed on the last run, not the full
 history of drift.
 
+## Asking for reasoning
+
+Send `reasoning_effort` on the request. Pass one of `low`, `medium`,
+`high`, `xhigh` or `max`. The proxy pins no value, so the choice is
+yours on every call.
+
+litellm translates the parameter for the provider it dials. For the
+Claude 5 family it becomes adaptive thinking plus an effort level.
+Anthropic's own default on that family is `high`, so send a value only
+when you want a different depth.
+
+Sending it never fails. The proxy sets `litellm_settings.drop_params:
+true`, so litellm discards the parameter for a model that does not accept
+it rather than refusing the call. You therefore do not need a capability
+check before you send it.
+
+Read a row's `capabilities` for `reasoning` when you want to know whether
+the depth will change anything. A Discovered row takes that list from the
+Feed. A Declared row carries a list only when the operator stated one. An
+empty list on a Declared row means "not stated", never "not supported".
+
+Two caveats. A higher effort spends more output tokens, so raise
+`max_tokens` with it. And no command here reports how much thinking a
+model did before you call it.
+
+## Reading a model's Stated Limit
+
+Each Route carries `context_tokens` and `max_output_tokens`. Both are
+Stated Limits: a figure a source stated, never one this project derived
+from a model name. The Feed states them for a Discovered Offering. The
+operator states them for a Declared Offering.
+
+A `null` means no source stated the figure. Read it as unknown, never as
+small. Do not fall back to a remembered default. litellm's own fallback
+asserts 200000 tokens for any Claude-shaped model it does not know. That
+figure is wrong for every current Claude model except Haiku.
+
+An Alias may exist only so your client budgets the right window. A
+`[1m]` suffix names the same model and sends the same request as the
+plain Alias. It exists because some clients read their context budget out
+of the model name. See CONTEXT.md, "Client-Facing Variant".
+
 ## What can I spend through right now
 
 ```

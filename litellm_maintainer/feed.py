@@ -29,6 +29,7 @@ class Offering:
     provider_model_id: str
     capabilities: tuple[str, ...]
     endpoint: dict[str, Any]
+    limits: dict[str, Any]
     pricing: dict[str, Any]
     availability: dict[str, Any]
     quality: dict[str, Any]
@@ -38,6 +39,16 @@ class Offering:
     @property
     def coding_score(self) -> float | None:
         return self.quality.get("coding_score")
+
+    @property
+    def context_tokens(self) -> int | None:
+        """The context window the Feed states, or `None` when it states none."""
+        return self.limits.get("context_tokens")
+
+    @property
+    def max_output_tokens(self) -> int | None:
+        """The maximum output the Feed states, or `None` when it states none."""
+        return self.limits.get("max_output_tokens")
 
     @property
     def visibility(self) -> str | None:
@@ -119,6 +130,7 @@ def _parse_offering(raw: dict[str, Any]) -> Offering:
         provider_model_id=raw.get("provider_model_id", provider_model_id),
         capabilities=tuple(raw.get("capabilities", [])),
         endpoint=dict(raw.get("endpoint", {})),
+        limits=dict(raw.get("limits") or {}),
         pricing=dict(raw.get("pricing", {})),
         availability=dict(raw.get("availability", {})),
         quality=dict(raw.get("quality", {})),

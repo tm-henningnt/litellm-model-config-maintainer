@@ -36,6 +36,7 @@ from litellm_maintainer.policy import Policy, load_policy, parse_policy
 # 2026-07-26) and one newly-admitted Discovered Offering, unrelated to
 # the seat change (see that constant's docstring).
 from test_translate import (
+    CLIENT_FACING_VARIANT_ALIASES,
     DIRECT_CHATGPT_ALIASES_RETIRED,
     UNWITHHELD_OPENROUTER_ALIAS,
     HY3_PREVIEW_ALIAS,
@@ -204,10 +205,14 @@ def test_every_alias_in_the_frozen_config_is_reproduced_except_the_seven_renamed
 
     frozen_aliases = {e["model_name"] for e in frozen_config["model_list"]}
     expected_aliases = {RENAMED_ALIASES.get(alias, alias) for alias in frozen_aliases}
-    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
+    new_aliases = (
+        SEAT_ALIASES
+        | CLIENT_FACING_VARIANT_ALIASES
+        | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
+    )
     denied_aliases = personal_plan_denied_aliases(operator_policy)
 
-    assert len(new_aliases) == 14
+    assert len(new_aliases) == 17
     assert len(denied_aliases) == 9
     assert denied_aliases <= expected_aliases
     assert new_aliases <= generated_aliases

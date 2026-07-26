@@ -93,6 +93,7 @@ DECLARED_KEYS = {
     "supersedes",
     "model_info",
     "group",
+    "capabilities",
 }
 PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
 SCHEDULE_KEYS = {"enabled", "interval_minutes", "require_proxy", "maximum_staleness_hours"}
@@ -260,6 +261,18 @@ class DeclaredOffering:
     on. A Discovered Offering takes its heading from the Feed's provider
     name instead; only a Declared Offering needs this, because the Feed
     names no provider for one.
+
+    `capabilities` is what the operator states this Offering can do. The
+    Feed publishes a capability list for a Discovered Offering; it
+    publishes nothing at all for a Declared one, so a Guidance Row for a
+    direct vendor entry claimed no capabilities and an agent could not
+    tell that the strongest models the proxy serves support reasoning.
+    It is read by `guidance` alone and never reaches Generated Config,
+    because litellm has no such key. Empty by default: a Policy that
+    states none claims none.
+
+    `model_info` carries this Offering's Stated Limit, among anything
+    else litellm accepts there. It reaches Generated Config verbatim.
     """
 
     alias: str
@@ -269,6 +282,7 @@ class DeclaredOffering:
     supersedes: str | None = None
     model_info: dict[str, Any] | None = None
     group: str | None = None
+    capabilities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -519,6 +533,7 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
     group = raw.get("group")
     if group is not None:
         group = _require_str(group, f"{prefix}.group")
+    capabilities = _parse_declared_capabilities(raw.get("capabilities"), prefix)
     return DeclaredOffering(
         alias=alias,
         litellm_params=dict(litellm_params),
@@ -527,6 +542,22 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
         supersedes=supersedes,
         model_info=model_info,
         group=group,
+        capabilities=capabilities,
+    )
+
+
+def _parse_declared_capabilities(raw: Any, prefix: str) -> tuple[str, ...]:
+    """The capabilities a Declared Offering states, as a tuple of strings.
+
+    Returns an empty tuple when the Policy states none, so a Declared
+    Offering that claims nothing is indistinguishable from one written
+    before this key existed.
+    """
+    if raw is None:
+        return ()
+    items = _require_list(raw, f"{prefix}.capabilities")
+    return tuple(
+        _require_str(item, f"{prefix}.capabilities[{i}]") for i, item in enumerate(items)
     )
 
 

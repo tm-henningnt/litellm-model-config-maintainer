@@ -447,11 +447,14 @@ def test_the_operator_policy_reproduces_every_alias_in_the_frozen_config():
         for a in _expected_aliases()
         if a not in declared_aliases and a not in retired_direct_chatgpt
     ]
-    # 4 direct-Claude entries plus the 12 ChatGPT worker seats. The 6
-    # direct `chatgpt/` entries were retired on 2026-07-26; they are in
-    # the frozen config, so `discovered_aliases` (drawn from the frozen
-    # file) must not expect them either.
-    assert len(declared_aliases) == 16
+    # 4 direct-Claude entries, 3 Client-Facing Variants of them (added
+    # 2026-07-26: one `[1m]` Alias per 1M model, so a client budgets the
+    # whole window — CONTEXT.md, "Client-Facing Variant"), plus the 12
+    # ChatGPT worker seats. The 6 direct `chatgpt/` entries were retired
+    # on 2026-07-26; they are in the frozen config, so
+    # `discovered_aliases` (drawn from the frozen file) must not expect
+    # them either.
+    assert len(declared_aliases) == 4 + 3 + 12
     assert len(discovered_aliases) == 68
 
     # The operator renamed seven Aliases on 2026-07-25, to get one

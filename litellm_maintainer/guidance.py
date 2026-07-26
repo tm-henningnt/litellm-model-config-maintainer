@@ -43,7 +43,7 @@ from litellm_maintainer.entitlements import (
 from litellm_maintainer.feed import Feed, Offering
 from litellm_maintainer.notify import PreviousRunState
 from litellm_maintainer.plan import PlanReport
-from litellm_maintainer.policy import Policy
+from litellm_maintainer.policy import DeclaredOffering, Policy
 from litellm_maintainer.reduce import OfferingHealth
 
 # Consumers parse this output, so it carries its own version. Raise it
@@ -134,6 +134,10 @@ class GuidanceRow:
     scores: dict[str, float | None]
     routes: tuple[Route, ...]
     capabilities: tuple[str, ...] = ()
+    # Whether `capabilities` came from the operator's Policy rather than
+    # from the Feed. Only a Declared Offering sets it. `why` states the
+    # source, so a caller cannot mistake one for the other.
+    capabilities_are_operator_stated: bool = False
 
     @property
     def best_route(self) -> Route | None:
@@ -176,6 +180,8 @@ class GuidanceRow:
             parts.append("billed to the calling client's own credential")
         else:
             parts.append("unpriced, so treat it as billable")
+        if self.capabilities and self.capabilities_are_operator_stated:
+            parts.append("capabilities stated by the operator, not the Feed")
         alternatives = sum(1 for r in self.routes if r.available) - 1
         if alternatives > 0:
             parts.append(f"{alternatives} further Route(s) if this one refuses")
@@ -348,8 +354,8 @@ def derive(
                 entitlement=rule.entitlement if rule is not None else "per_model",
                 input_usd_per_1m_tokens=offering.pricing.get("input_usd_per_1m_tokens"),
                 output_usd_per_1m_tokens=offering.pricing.get("output_usd_per_1m_tokens"),
-                context_tokens=(offering.raw.get("limits") or {}).get("context_tokens"),
-                max_output_tokens=(offering.raw.get("limits") or {}).get("max_output_tokens"),
+                context_tokens=offering.context_tokens,
+                max_output_tokens=offering.max_output_tokens,
                 reason=record.reason if record is not None else None,
                 refills_at=record.reset_at if record is not None else None,
                 last_success_at=record.last_success_at if record is not None else None,
@@ -363,10 +369,17 @@ def derive(
     # model offered, and it carries no Feed record at all. Each becomes
     # its own row with no score, so the score ordering puts it last while
     # the answer still admits it exists.
+    declared_by_alias: dict[str, DeclaredOffering] = {}
     for declared in policy.declared:
         if declared.alias not in report.admitted and declared.alias not in report.excluded:
             continue
         record = health.get(declared.alias)
+        declared_by_alias[declared.alias] = declared
+        # The Stated Limit of a Declared Offering is whatever the operator
+        # wrote in `model_info`, which reaches Generated Config verbatim.
+        # Reading it back here keeps the guidance answer and the config
+        # stating one figure, not two.
+        stated = declared.model_info or {}
         rows_by_model.setdefault(declared.alias, []).append(
             Route(
                 alias=declared.alias,
@@ -375,6 +388,8 @@ def derive(
                 cost_basis=PASSTHROUGH if declared.passthrough_auth else UNKNOWN_BASIS,
                 available=declared.alias in report.admitted,
                 entitlement="declared",
+                context_tokens=stated.get("max_input_tokens"),
+                max_output_tokens=stated.get("max_output_tokens"),
                 reason=record.reason if record is not None else None,
                 refills_at=record.reset_at if record is not None else None,
                 last_success_at=record.last_success_at if record is not None else None,
@@ -385,7 +400,10 @@ def derive(
     for model_key, routes in rows_by_model.items():
         if model_key not in offering_by_model:
             # A Declared Offering. It has no Feed record, so it has no
-            # score and no capability list. Say so rather than guess.
+            # score. Its capabilities are the operator's own statement, or
+            # empty when the operator stated none: guess neither.
+            declared = declared_by_alias.get(model_key)
+            capabilities = declared.capabilities if declared is not None else ()
             rows.append(
                 GuidanceRow(
                     canonical_model_id=model_key,
@@ -393,6 +411,8 @@ def derive(
                     score=None,
                     scores={name: None for name in AXES},
                     routes=tuple(routes),
+                    capabilities=capabilities,
+                    capabilities_are_operator_stated=bool(capabilities),
                 )
             )
             continue

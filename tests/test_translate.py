@@ -89,6 +89,19 @@ SEAT_ALIASES = {
 # fine", so re-adding one has to change this set.
 DIRECT_CHATGPT_ALIASES_RETIRED = {f"claude-{model}" for model in SEAT_MODELS}
 
+# The Client-Facing Variants, added 2026-07-26. One `[1m]` Alias per 1M
+# model. Each reaches the same Offering with the same wire request as its
+# plain sibling: the provider never sees the suffix, and no beta header is
+# involved. It exists because Claude Code reads its own context budget out
+# of the Alias name, so the plain Alias made it budget 200000 tokens
+# against a model that accepts 1000000. See CONTEXT.md, "Client-Facing
+# Variant", and ADR 0007.
+#
+# `claude-haiku-4-5` has no variant: it accepts 200000 tokens, which is
+# what litellm's own map already states.
+ONE_MILLION_MODELS = ("claude-sonnet-5", "claude-opus-5", "claude-fable-5")
+CLIENT_FACING_VARIANT_ALIASES = {f"{alias}[1m]" for alias in ONE_MILLION_MODELS}
+
 # `openrouter:qwen/qwen3-coder:free` was a Withheld line: the vendor
 # retired the free slug and a direct call returns 404. The Feed dropped
 # the Offering on 2026-07-26, so `doctor` reported the line as stale and
@@ -590,10 +603,12 @@ def test_declared_offerings_pass_through_verbatim(operator_policy, feed_audited)
     result = plan(feed=feed_audited, policy=operator_policy, health={}, now=NOW)
     entries = {e["model_name"]: e for e in result.config["model_list"]}
 
-    # 4 direct-Claude entries plus the 12 ChatGPT worker seats
+    # 4 direct-Claude entries, 3 Client-Facing Variants of them
+    # (CLIENT_FACING_VARIANT_ALIASES), plus the 12 ChatGPT worker seats
     # (SEAT_ALIASES). The 6 direct `chatgpt/` entries were retired: see
     # DIRECT_CHATGPT_ALIASES_RETIRED.
-    assert len(operator_policy.declared) == 16
+    assert len(operator_policy.declared) == 4 + 3 + 12
+    assert CLIENT_FACING_VARIANT_ALIASES <= set(entries)
     assert not [d for d in operator_policy.declared if d.litellm_params["model"].startswith("chatgpt/")]
     for declared in operator_policy.declared:
         entry = entries[declared.alias]
@@ -680,10 +695,14 @@ def test_the_operator_policy_reproduces_78_aliases_with_four_differences_and_fou
     for old_name, new_name in RENAMED_ALIASES.items():
         frozen[new_name] = frozen.pop(old_name)
 
-    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
+    new_aliases = (
+        SEAT_ALIASES
+        | CLIENT_FACING_VARIANT_ALIASES
+        | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
+    )
     denied_aliases = personal_plan_denied_aliases(operator_policy)
     retired = DIRECT_CHATGPT_ALIASES_RETIRED
-    assert len(new_aliases) == 14
+    assert len(new_aliases) == 17
     assert len(denied_aliases) == 9
     assert len(retired) == 6
     # The denied and the retired Aliases were both reproduced in the
@@ -694,7 +713,8 @@ def test_the_operator_policy_reproduces_78_aliases_with_four_differences_and_fou
     assert denied_aliases.isdisjoint(new_aliases)
     assert retired.isdisjoint(new_aliases)
 
-    assert len(generated) == 78 + 13 - 9 - 6 + 1  # +1: UNWITHHELD_OPENROUTER_ALIAS
+    # +3: CLIENT_FACING_VARIANT_ALIASES. +1: UNWITHHELD_OPENROUTER_ALIAS.
+    assert len(generated) == 78 + 13 + 3 - 9 - 6 + 1
     assert new_aliases <= set(generated)
     assert denied_aliases.isdisjoint(set(generated))
     assert retired.isdisjoint(set(generated))
@@ -727,7 +747,11 @@ def test_no_alias_translates_to_a_different_model_than_the_frozen_config(
     for old_name, new_name in RENAMED_ALIASES.items():
         frozen[new_name] = frozen.pop(old_name)
 
-    new_aliases = SEAT_ALIASES | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
+    new_aliases = (
+        SEAT_ALIASES
+        | CLIENT_FACING_VARIANT_ALIASES
+        | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
+    )
     mismatched_model_prefix = {
         name
         for name, params in generated.items()

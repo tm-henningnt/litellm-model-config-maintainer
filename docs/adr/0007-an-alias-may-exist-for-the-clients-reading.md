@@ -1,0 +1,76 @@
+# An Alias may exist for the client's reading alone
+
+The Policy declares `claude-opus-5[1m]` beside `claude-opus-5`. Both
+Aliases reach the same Offering and send the same request. Anthropic
+never sees the difference. We call such an Alias a **Client-Facing
+Variant**. This record states why one is not a duplicate.
+
+## What the suffix is, and what it is not
+
+It is not an Anthropic model ID. Anthropic's own model list names
+`claude-opus-5` and nothing else. Claude Opus 5, Claude Sonnet 5 and
+Claude Fable 5 each accept 1M input tokens. That figure is both the
+default and the maximum. Anthropic's documentation states plainly that no
+smaller context variant exists.
+
+It is not a beta header either. The `context-1m-2025-08-07` beta applies
+to an earlier generation. On this family the window needs no header, and
+we send none.
+
+It is what Claude Code calls its 1M-budget variant. The operator's
+Claude Code settings hold `model: opus[1m]`, which resolves to
+`claude-opus-5[1m]`.
+
+Never put the suffix in `litellm_params.model`. litellm strips a bracket
+suffix only on the Bedrock path; on the Anthropic path it reaches the
+provider verbatim. It also defeats the cost-map lookup: measured,
+`claude-opus-5[1m]` resolves to 200000/64000 from the regex rule ADR 0006
+describes, while `claude-opus-5` resolves to 1000000/128000.
+
+## Why a separate Alias rather than one
+
+The client decides its own context budget, and it decides from the name
+it asked for. Ask the proxy for `claude-opus-5` and Claude Code budgets
+200,000 tokens, then compacts almost every turn against a model that
+accepts 1,000,000. The operator reported exactly that symptom.
+
+The proxy cannot correct a client's arithmetic. It can only offer a name
+the client reads the way the operator intends. So a Client-Facing
+Variant records the client's reading. It changes nothing about the call.
+
+## The assumption, stated plainly
+
+This decision rests on one claim. **Claude Code derives its context
+budget from the Alias name, not from an internal table of first-party
+model IDs.** We did not verify that claim before we wrote the Aliases.
+
+The operator chose to build first and verify at the end. The check is to
+point Claude Code at the proxy with model `claude-opus-5[1m]` and read
+`/context`.
+
+If that reading is 1M, this record stands. If it is 200k, the claim is
+false and this record is wrong. Retract it. Remove the three
+Client-Facing Variants and the CONTEXT.md term. Nothing else in the
+Stated Limit work depends on it: ADR 0006 rests only on measured facts.
+
+## Consequences
+
+Two Aliases that differ only this way must state the same Stated Limit.
+litellm holds one cost-map entry per `litellm_params.model`, so whichever
+entry registers last defines both. Measured twice: a sibling that stated
+a Stated Limit replaced its partner's correct figures, and a sibling that
+stated none inherited its partner's. `generate` warns when two such
+Aliases disagree.
+
+The plain Alias therefore states its Stated Limit explicitly, even though
+litellm resolves it correctly on its own. Without the declaration the
+reported figure would come from whichever sibling registered last, which
+is an accident rather than a decision.
+
+A model whose window litellm already states correctly gets no
+Client-Facing Variant. `claude-haiku-4-5` accepts 200,000 tokens, which
+is what a client budgets for it anyway.
+
+The Alias count grows with the client's vocabulary, not with the
+provider's. A future client that reads some other suffix needs its own
+Client-Facing Variant. This record is the precedent for adding one.

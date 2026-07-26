@@ -79,6 +79,115 @@ every Alias that loses the handler on this run. Read it: the aliases still
 resolve, and errors still look normal, so nothing else reports the fault
 until a call succeeds.
 
+## litellm guesses a Claude context window, then the proxy nulls it
+
+Warning: a model absent from litellm's cost map does not report an
+unknown context window. It reports a wrong one.
+
+litellm's cost map ships a `fallback_generalizations` block. Each rule
+pairs a regex with a `model_info`. The rule `claude-family-baseline`
+matches `claude-[a-z]+-\d+(?:[-.]\d+)?` and asserts
+`max_input_tokens: 200000` and `max_output_tokens: 64000`.
+
+Measured 2026-07-26:
+
+| `litellm_params.model` | exact map | resolves to |
+| --- | --- | --- |
+| `anthropic/claude-opus-5` | hit | 1000000 / 128000 |
+| `openrouter/anthropic/claude-opus-5` | miss | 200000 / 64000 |
+| `cline/anthropic/claude-opus-5` | miss | 200000 / 64000 |
+| `openai/claude-gpt-5.6-sol` | miss | 200000 / 64000 |
+
+Read the last row twice. Our Alias convention prefixes every name with
+`claude-`, so the worker model `claude-gpt-5.6-sol` matches the Claude
+rule. A ChatGPT model inherits a figure about a Claude model.
+
+Inside the proxy the symptom changes again. `Router` startup calls
+`register_model` for every deployment. That writes an all-null cost-map
+entry for a model which is not already an exact key. A rule runs only
+after an exact lookup misses, so the null entry shadows the regex:
+
+```
+before Router():  "openrouter/anthropic/claude-opus-5" in model_cost -> False
+after  Router():  -> True, {max_input_tokens: None, max_output_tokens: None}
+```
+
+So the same route reports 200000 outside the proxy and nothing inside it.
+Neither figure is the Feed's.
+
+To fix it, state the Stated Limit in `model_info`. The Generator does
+this for every Discovered Offering the Feed describes. Declare it by hand
+for a Declared Offering. Read ADR 0006 first.
+
+## model_info registers globally, so two Aliases contaminate each other
+
+Warning: an Alias that states no Stated Limit can still report one. It
+inherits its sibling's.
+
+litellm holds one cost-map entry per `litellm_params.model`. Two entries
+that share that string share one Stated Limit. The entry registered last
+defines both.
+
+Measured 2026-07-26 with two deployments on one model string. The first
+stated 400000/100000 and the second stated nothing. Both reported
+400000/100000. A second test replaced a correct exact-map entry with a
+sibling's figures. The plain `anthropic/claude-opus-5` then reported
+204800/32768.
+
+State the same Stated Limit on every Alias that shares a model string, or
+state none. Two cases exist here already: the two ChatGPT worker seats
+per model, and a Client-Facing Variant with its plain sibling.
+
+`generate` prints a warning naming both Aliases, the shared model string,
+both figures and which Alias wins. It stays silent when they agree.
+
+## A Stated Limit reports; it does not refuse traffic
+
+The Generator writes no `router_settings` block, and
+`enable_pre_call_checks` stays off. This is deliberate.
+
+With that switch on, the router counts the tokens of every request and
+raises `ContextWindowExceededError` when the count exceeds
+`model_info.max_input_tokens`. A Stated Limit then decides whether a call
+runs, not only what a listing says. So a wrong figure from the Feed
+becomes an outage instead of a wrong number.
+
+Keep a Stated Limit as metadata. It feeds the model listing,
+`/model/info`, `/model_group/info` and budget reservation. It changes no
+request.
+
+The switch has a second effect. The router's own invalid-parameter
+deployment filter runs only when `drop_params` is false. This proxy sets
+`drop_params: true`, so that filter is already inactive.
+
+## The [1m] suffix belongs in an Alias, never in litellm_params.model
+
+Warning: `[1m]` is not an Anthropic model ID. Anthropic's model list
+names `claude-opus-5` and no bracketed form.
+
+Claude Opus 5, Claude Sonnet 5 and Claude Fable 5 accept 1M input tokens
+as the default and the maximum. There is no smaller variant and no
+`context-1m` beta header to send.
+
+`[1m]` is what Claude Code calls its 1M-budget variant. The client reads
+its own context budget out of the model name it asked for. Ask the proxy
+for `claude-opus-5` and Claude Code budgets 200000 tokens, then compacts
+against a model that accepts 1000000.
+
+Put the suffix in the Alias. Route the Alias to the plain model:
+
+```yaml
+- alias: "claude-opus-5[1m]"
+  litellm_params:
+    model: "anthropic/claude-opus-5"
+```
+
+Never put it in `litellm_params.model`. litellm strips a bracket suffix
+only on the Bedrock path. On the Anthropic path it reaches the provider
+verbatim. It also defeats the cost-map lookup: `claude-opus-5[1m]`
+resolves to 200000/64000 through the regex rule above, while
+`claude-opus-5` resolves to 1000000/128000.
+
 ## The proxy environment can differ from your .env file
 
 `load_dotenv()` does not overwrite a variable that already exists in the

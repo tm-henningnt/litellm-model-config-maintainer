@@ -72,7 +72,7 @@ leaves; a new field does not raise it.
 | `display_name` | human name from the feed |
 | `score` | score on the requested axis; `null` for a declared offering |
 | `scores` | all four axes, each possibly `null` |
-| `capabilities` | feed capability strings, e.g. `chat`, `coding`, `tool_use` |
+| `capabilities` | capability strings, e.g. `chat`, `coding`, `tool_use`, `reasoning`. From the feed for a discovered row; from the operator's Policy for a declared row, whose `why` says so. Empty on a declared row means "not stated", never "not supported" |
 | `callable_now` | true when at least one route is available |
 | `why` | one sentence built from this row's own inputs |
 | `routes` | every route, sorted available-first then cheapest |
@@ -93,8 +93,8 @@ last but is always present — never dropped.
 | `rate_is_list_price` | true for `free` and `flat_rate`: the rate is a list price, not a bill |
 | `input_usd_per_1m_tokens` | may be `null` |
 | `output_usd_per_1m_tokens` | may be `null` |
-| `context_tokens` | context window, may be `null` |
-| `max_output_tokens` | may be `null` |
+| `context_tokens` | context window, may be `null`. A Stated Limit: the Feed states it for a discovered route, the operator for a declared one. `null` means no source stated it — read it as unknown, never as small |
+| `max_output_tokens` | may be `null`, same source rule as `context_tokens` |
 | `reason` | why it is unavailable; `null` when available |
 | `refills_at` | ISO time the refusal said it clears; `null` when none stated |
 

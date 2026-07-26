@@ -302,10 +302,12 @@ def test_the_worklist_for_the_operators_real_policy_is_pinned():
     worklist = build_worklist(feed=feed, policy=policy, health=health, now=NOW)
 
     assert len(worklist.targets) == 72
-    # The 4 direct-Claude Aliases. The 6 direct ChatGPT Aliases were
-    # also Passthrough Auth and were retired on 2026-07-26, so they no
-    # longer reach this list.
-    assert len(worklist.skipped_passthrough) == 4
+    # The 4 direct-Claude Aliases, plus the 3 Client-Facing Variants of
+    # them (added 2026-07-26). A variant is Passthrough Auth for the same
+    # reason its plain sibling is, so the Prober skips it too. The 6
+    # direct ChatGPT Aliases were also Passthrough Auth and were retired
+    # on 2026-07-26, so they no longer reach this list.
+    assert len(worklist.skipped_passthrough) == 4 + 3
 
     # None of the nine personal-plan-denied Offerings is in the
     # worklist, by name — a closed, named check, not "the count moved".
