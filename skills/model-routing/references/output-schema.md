@@ -1,0 +1,196 @@
+# Output schema and flags
+
+Reference for parsing `litellm-maintainer` output programmatically. Read
+`SKILL.md` first; this page only adds detail.
+
+## Contents
+
+- [Command surface](#command-surface)
+- [guidance JSON](#guidance-json)
+- [entitlements JSON](#entitlements-json)
+- [doctor](#doctor)
+- [Exit codes](#exit-codes)
+- [Vocabulary](#vocabulary)
+
+## Command surface
+
+Shared flags on `guidance`, `entitlements` and `doctor`:
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `--policy` | `<home>/policy.yaml` | the operator's declaration |
+| `--feed` | `<home>/feed.json` | the model catalogue |
+| `--home` | `$LITELLM_MAINTAINER_HOME`, else `~/.config/litellm-maintainer` | instance directory |
+| `--format` | `text` | `text`, `json` or `markdown` |
+| `--json` | — | shorthand for `--format json` |
+| `--env` | `.env.local` when present | file whose values are redacted from output |
+
+`guidance` adds:
+
+| Flag | Default | Notes |
+| --- | --- | --- |
+| `--for` | `coding` | `coding`, `reasoning`, `agentic`, `speed` |
+| `--prefer` | none | `free` or `flat_rate`; sorts into a cost tier before score |
+| `--limit` | none | caps rows; the cap is announced in `warnings` |
+
+`doctor` adds `--proxy-base` (default `http://localhost:4000`).
+
+`--format markdown` exists so a scheduled task can write a page into a project:
+`litellm-maintainer guidance --for coding --format markdown > docs/models.md`.
+The redirect is the caller's; these commands never write a file themselves.
+
+## guidance JSON
+
+```json
+{
+  "schema_version": "1",
+  "axis": "coding",
+  "prefer": null,
+  "derived_at": "2026-07-26T08:14:25.799242+00:00",
+  "feed_generated_at": "2026-07-25T04:24:25.512Z",
+  "warnings": [],
+  "client_advisory": {
+    "note": "An Alias listed here is callable by exact id even when ...",
+    "added_last_run": ["claude-zen-laguna-s-2-1-free"],
+    "removed_last_run": [
+      {"alias": "claude-pass-glm-5-2", "offering_id": "cline-pass:cline-pass/glm-5.2",
+       "reason": "quota_exhausted", "refills_at": "2026-07-27T00:00:00+00:00"}
+    ]
+  },
+  "rows": [...]
+}
+```
+
+Pin `schema_version` if you parse this. It rises when a field changes meaning or
+leaves; a new field does not raise it.
+
+### A row
+
+| Field | Notes |
+| --- | --- |
+| `canonical_model_id` | the model, e.g. `z-ai/glm-5.2`. For a declared offering, its alias. |
+| `display_name` | human name from the feed |
+| `score` | score on the requested axis; `null` for a declared offering |
+| `scores` | all four axes, each possibly `null` |
+| `capabilities` | feed capability strings, e.g. `chat`, `coding`, `tool_use` |
+| `callable_now` | true when at least one route is available |
+| `why` | one sentence built from this row's own inputs |
+| `routes` | every route, sorted available-first then cheapest |
+
+Rows sort by `score` descending. A row with no score on the requested axis sorts
+last but is always present — never dropped.
+
+### A route
+
+| Field | Notes |
+| --- | --- |
+| `alias` | **what you send to the proxy as the model id** |
+| `offering_id` | `<provider>:<provider_model_id>`, the feed's own id |
+| `provider_id` | feed provider, or `declared` for an operator-declared entry |
+| `cost_basis` | `free`, `flat_rate`, `metered`, `passthrough`, `unknown` |
+| `entitlement` | `shared_pool`, `per_model`, or `declared` |
+| `available` | callable right now |
+| `rate_is_list_price` | true for `free` and `flat_rate`: the rate is a list price, not a bill |
+| `input_usd_per_1m_tokens` | may be `null` |
+| `output_usd_per_1m_tokens` | may be `null` |
+| `context_tokens` | context window, may be `null` |
+| `max_output_tokens` | may be `null` |
+| `reason` | why it is unavailable; `null` when available |
+| `refills_at` | ISO time the refusal said it clears; `null` when none stated |
+
+Route order is available-first, then cost basis ascending
+(`free`, `flat_rate`, `passthrough`, `metered`, `unknown`), then most recently
+answered. Availability outranks cost on purpose: a failover list whose first
+entry cannot be called is not a failover list.
+
+### Reason values
+
+From the classifier, on both routes and entitlement entries:
+
+| `reason` | Waiting helps? |
+| --- | --- |
+| `quota_exhausted` | yes, if `refills_at` is set |
+| `rate_limited` | yes, shortly |
+| `plan_entitlement_refused` | no — the plan does not include this model |
+| `authentication_failed` | no — a human must fix a credential |
+| `identifier_gone` | no — the model id no longer exists |
+| `gateway_error`, `timeout` | yes, transient |
+| `malformed_response` | no — needs an operator |
+
+## entitlements JSON
+
+```json
+{
+  "schema_version": "1",
+  "derived_at": "...",
+  "feed_generated_at": "...",
+  "warnings": [],
+  "entitlements": [
+    {"provider_id": "qwencloud-token-plan",
+     "entitlement": "shared_pool",
+     "state": "dry",
+     "cost_basis": "flat_rate",
+     "cost_bases": ["flat_rate"],
+     "answering": 0, "unavailable": 6, "in_scope": 6,
+     "withheld": 9, "candidates": 0,
+     "earliest_refill_at": "2026-07-29T21:45:00+00:00",
+     "unavailable_offerings": [
+       {"offering_id": "qwencloud-token-plan:glm-5.2",
+        "alias": "claude-qwen-token-plan-glm-5.2",
+        "reason": "quota_exhausted", "bucket": "self_healing",
+        "refills_at": "2026-07-29T21:45:00+00:00"}]}
+  ],
+  "declared": {"answering": 22, "in_scope": 22, "unavailable": []}
+}
+```
+
+| Field | Notes |
+| --- | --- |
+| `state` | `healthy` (all answering), `degraded` (some), `dry` (none), `empty` (policy admits none) |
+| `cost_basis` | the single basis, or `null` when the provider mixes several |
+| `cost_bases` | every basis present |
+| `answering` / `unavailable` / `in_scope` | counts of admitted offerings |
+| `withheld` | offerings the operator deliberately holds back; never probed |
+| `candidates` | offerings awaiting the operator's approval; not offered |
+| `earliest_refill_at` | soonest refill among the unavailable; `null` when none stated |
+| `declared` | operator-declared offerings, which have no provider |
+
+`state` is arithmetic over measured offerings. It is never a prediction: a
+`shared_pool` provider with three models still answering reports `degraded`,
+not `dry`, even though one pool feeds them all.
+
+## doctor
+
+Text by default, `--json` for structured. Each check has `name`, `ok`, `detail`
+and, when failed, a `remedy` naming the exact command.
+
+Check names: `policy.parses`, `credential.<provider>`, `feed_document.age`,
+`proxy.reachable`, `health_state.populated`, `health_state.probed.<provider>`,
+`withheld.<offering_id>`.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | success; for `doctor`, every check passed |
+| 1 | a refusal the tool explains on stderr: unreadable feed, invalid or missing policy, unknown axis, unknown `--prefer`, or any failed `doctor` check |
+| 2 | argparse rejected the command line itself |
+
+A missing or invalid policy prints the path it looked at and names `init`.
+
+## Vocabulary
+
+The project uses these words precisely; reusing them keeps you legible to the
+operator and to the tool's own output.
+
+| Term | Means |
+| --- | --- |
+| Offering | one provider-specific way to call a model |
+| Alias | the name a client asks the proxy for; what you put in the model field |
+| Canonical Model | the underlying model an offering exposes; one model, several routes |
+| Entitlement | the operator's spending relationship with one provider |
+| Route | one alias reaching a row's model, with its cost and health |
+| Excluded | measured as unusable, so left out of the config; clears on a probe or a clock |
+| Withheld | the operator chose not to use it; only a human clears it |
+| Candidate | clears the structural filters but has no quality score; awaits approval |
+| Declared Offering | an offering the operator wrote by hand; the feed does not publish it |

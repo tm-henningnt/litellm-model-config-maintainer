@@ -72,12 +72,135 @@ data, so a careless `git add` cannot publish it.
 [docs/gotchas.md](./docs/gotchas.md) lists the provider and litellm traps
 we hit. Two of them cost a day each. Read it before you add a provider.
 
+## Set it up with an agent
+
+You can do the setup by hand from
+[docs/getting-started.md](./docs/getting-started.md). You can also hand it
+to a coding agent. Clone this repository, open an agent in it, and paste
+the prompt below.
+
+The prompt makes the agent read the design documents first. It then
+checks what this machine already has, so a part-built or fully working
+instance is not overwritten. It ends by installing the `model-routing`
+skill and writing your routing rules.
+
+An existing installation is the common case. The prompt handles it: the
+agent reports what it found and asks where to start, and you can send it
+straight to the routing rules.
+
+````
+Set up litellm-model-config-maintainer with me. Some of this may already
+be done on this machine. Find out before you change anything.
+
+Read these files before you do anything else:
+
+- CONTEXT.md — the vocabulary. Use these terms exactly as defined.
+- docs/getting-started.md — the install path. Follow its order.
+- docs/gotchas.md — the provider traps. Two of them cost a day each.
+- docs/agent-guidance.md — the `guidance` and `entitlements` commands.
+- skills/model-routing/SKILL.md — the skill you will install at the end.
+
+Step 0. Find out what already exists. Run these. They only read.
+
+    command -v litellm-maintainer
+    echo "${LITELLM_MAINTAINER_HOME:-$HOME/.config/litellm-maintainer}"
+    ls "${LITELLM_MAINTAINER_HOME:-$HOME/.config/litellm-maintainer}"
+    litellm-maintainer doctor
+    ls ~/.claude/skills/model-routing .claude/skills/model-routing
+
+`doctor` gives most of the answer in one command. It checks the Policy,
+every credential, the Feed's age, whether the proxy answers, and which
+providers no Probe has reached. Each failed check names the command that
+fixes it. Read its output rather than guessing from the file listing.
+
+Then report, as a short table: which of steps 1 to 10 are already done,
+which failed a check, and which are missing. Ask me where to start.
+
+Never run a step whose result already exists. `init` and `generate` both
+overwrite; running them on a working instance destroys real work. A
+failed `doctor` check is a repair, not a reinstall — run the one command
+that check names and nothing more.
+
+If I tell you I only want the routing guidance, do step 0, then go
+straight to step 11.
+
+Otherwise walk me through the steps below, one per turn. Show me the
+exact command, run it after I confirm, then show me its output before you
+continue. Stop and ask whenever a step needs a decision only I can make:
+my feed URL, which providers to admit, which credentials I hold.
+
+1.  Install the tool and the litellm proxy. Confirm both run.
+2.  Set LITELLM_MAINTAINER_HOME. Create the directory.
+3.  Fetch a Feed Document. Ask me for the URL.
+4.  Write a starter Policy with `init`. Read it back to me. Explain what
+    it admits per provider before I keep it.
+5.  Ask me which credential variables I hold. Write them to the env file
+    the proxy sources. Never write a credential into this repository.
+6.  Validate the Policy. Fix what it reports.
+7.  Run `probe --dry-run` first and show me the worklist. Then probe one
+    provider live with `--provider` so the first sweep stays cheap.
+8.  Generate the config. Report what it admitted, what it withheld, and
+    what awaits my approval.
+9.  Point the proxy at the Generated Config. Start the proxy. Run
+    `smoke`. A passing smoke check is the only proof the config works.
+10. Run `doctor` again. It must exit 0 before you call the setup done.
+    Compare it against the step 0 run and tell me what changed.
+
+Then install the skill and write my routing rules. Do this part even when
+steps 1 to 10 were already done:
+
+11. Ask me whether the skill belongs to every project
+    (`~/.claude/skills/`) or only this one (`.claude/skills/`). Copy
+    `skills/model-routing/` there. Say whether it replaced an existing
+    copy, and tell me if the two differed.
+12. Run `litellm-maintainer guidance --for coding --json` once yourself
+    and read its `warnings` array. A "stale catalogue" warning means the
+    rankings come from an old Feed. Tell me, and offer `fetch`, before you
+    write anything that quotes a score.
+13. Ask me where the routing rules belong: my global agent instructions,
+    or this project's.
+14. Write the rules. They must tell an agent to run
+    `litellm-maintainer guidance --for <axis> --json` before it picks a
+    model, to add `--prefer free` or `--prefer flat_rate` for bulk work,
+    and to read each row's route list as a failover order. Do not write a
+    table of model names into the rules. A hardcoded table is the exact
+    failure the skill exists to prevent.
+15. Keep the rules short. Long instructions load into every session and
+    cost context. Point at the skill; do not restate it.
+16. If I ask for a snapshot to read myself, write one with
+    `litellm-maintainer guidance --for coding --format markdown` to its
+    own file. Put today's date and the word "snapshot" on its first line,
+    so nobody mistakes it for live data.
+
+Rules for you, throughout:
+
+- Never write my policy, my state, or my credentials into this
+  repository. They live in $LITELLM_MAINTAINER_HOME.
+- Never run the `policy` write verbs yourself. Print the command and let
+  me run it. Those are my decisions.
+- Report every failure with its output. Do not tell me a step passed
+  unless you saw it pass.
+````
+
+### The skill
+
+[skills/model-routing/](./skills/model-routing/) holds the skill this
+repository distributes. It teaches an agent to answer "which model, and
+how do I reach it" from `guidance` and `entitlements` rather than from a
+cached model list. Install it by copying the directory:
+
+```
+cp -R skills/model-routing ~/.claude/skills/     # every project
+cp -R skills/model-routing .claude/skills/       # this project only
+```
+
 ## Repository layout
 
 ```
 policy.example.yaml         a worked example to copy
 providers/                  custom litellm provider handlers
 scripts/                    direct and proxy model checks
+skills/model-routing/       the routing skill, for a coding agent
 docs/getting-started.md     install and first run, one path
 docs/operations.md          the jobs you repeat
 docs/agent-guidance.md      guidance and entitlements, for an orchestrating agent
