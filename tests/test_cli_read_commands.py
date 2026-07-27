@@ -273,3 +273,44 @@ def test_a_stale_feed_document_warns_inside_the_answer(tmp_path, capsys):
     answer = json.loads(capsys.readouterr().out)
 
     assert any("stale" in w for w in answer["warnings"])
+
+
+def test_guidance_min_context_reaches_the_transform(tmp_path, capsys):
+    """The flag narrows the answer and the output explains what it dropped."""
+    import json
+
+    from litellm_maintainer.cli import main
+
+    policy_path = Path("/Users/hentol/.config/litellm-maintainer/policy.yaml")
+    feed_path = Path("/Users/hentol/.config/litellm-maintainer/feed.json")
+
+    exit_code = main(
+        [
+            "guidance", "--feed", str(feed_path), "--policy", str(policy_path),
+            "--for", "coding", "--json", "--min-context", "999999999",
+        ]
+    )
+
+    assert exit_code == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["rows"] == []
+    assert any("999999999" in w for w in document["warnings"]), (
+        "an empty answer must say why it is empty"
+    )
+
+
+def test_guidance_refuses_a_non_positive_min_context(tmp_path, capsys):
+    from litellm_maintainer.cli import main
+
+    policy_path = Path("/Users/hentol/.config/litellm-maintainer/policy.yaml")
+    feed_path = Path("/Users/hentol/.config/litellm-maintainer/feed.json")
+
+    exit_code = main(
+        [
+            "guidance", "--feed", str(feed_path), "--policy", str(policy_path),
+            "--for", "coding", "--min-context", "0",
+        ]
+    )
+
+    assert exit_code == 1
+    assert "min_context" in capsys.readouterr().err

@@ -57,6 +57,30 @@ precise, and the code uses them.
 - **Refuses** to write an implausible result. It keeps snapshots.
 - **Answers** what you can spend through right now, and which model to
   use for a task, via `entitlements` and `guidance`.
+- **States each model's token limits**, from what the source states, so a
+  caller reading `/v1/models` is told the real window rather than a guess.
+  See [ADR 0006](./docs/adr/0006-a-stated-limit-comes-from-a-source.md).
+
+### One feature you probably do not need
+
+Some clients derive their context budget from the model **name** rather
+than from the token limits the proxy reports. Such a client asks for a 1M
+model, budgets 200,000 tokens, and compacts against a window it could have
+used.
+
+For those, the Generator can add a **Client-Facing Variant**: a second
+Alias for the same model, carrying a suffix the client recognises. It sends
+an identical request; only the name differs.
+
+This is opt-in and off by default. Omit `client_facing_variants` from your
+Policy and none is generated. **If your harness honours the proxy's
+`model_info`, leave it out.** You need nothing here. The feature would only
+double some of your Alias names.
+
+Read [ADR 0007](./docs/adr/0007-an-alias-may-exist-for-the-clients-reading.md)
+before you enable it. It records what was measured and on which client. It
+also records the one real hazard: a wider budget is a claim about the
+client, never about the provider.
 
 ## Your data stays out of this repository
 

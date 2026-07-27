@@ -73,12 +73,19 @@ the field is what you mean. Write this term when the fact is.
 
 **Client-Facing Variant**:
 An Alias that reaches the same Offering with the same wire request as
-another Alias. It exists because a calling client reads its own context
-budget out of the Alias name. The provider never sees the difference.
+another Alias. It exists for a client that derives its context budget
+from the Alias name instead of from the Stated Limit the proxy reports.
+The provider never sees the difference.
+
+Optional, and off unless Policy asks for it. A client that honours
+`model_info` needs none: it reads the Stated Limit and budgets correctly
+from the plain Alias.
+
 Two Aliases that differ only this way must state the same Stated Limit,
-because litellm holds one entry per model string — see ADR 0007. That a
-client reads the name this way is the operator's claim, not something
-this project measured.
+because litellm holds one entry per model string — see ADR 0007. A
+Declared Offering states which Alias it widens; nothing is inferred from
+a name. That a client reads a name this way is measured per client, never
+assumed.
 _Avoid_: duplicate, alias variant, 1m alias (write the full term; "the
 variant" alone reads as any second copy)
 

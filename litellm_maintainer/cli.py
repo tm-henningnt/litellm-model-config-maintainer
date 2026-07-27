@@ -925,6 +925,7 @@ def cmd_guidance(args: argparse.Namespace) -> int:
             axis=args.axis,
             prefer=args.prefer,
             previous=previous,
+            min_context=args.min_context,
             warnings=tuple(warnings),
         )
     except guidance_module.GuidanceError as exc:
@@ -1972,6 +1973,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Show at most this many models. The cap is stated in the output.",
+    )
+    guidance_parser.add_argument(
+        "--min-context",
+        type=int,
+        default=None,
+        dest="min_context",
+        help=(
+            "Show only Routes that hold at least this many input tokens. A "
+            "Route stating no window is excluded rather than assumed small, "
+            "and the output states how many were dropped and why."
+        ),
     )
     guidance_parser.set_defaults(func=cmd_guidance)
 

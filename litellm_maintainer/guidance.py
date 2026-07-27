@@ -27,7 +27,7 @@ the CLI's job.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -318,6 +318,7 @@ def derive(
     prefer: str | None = None,
     previous: PreviousRunState | None = None,
     limit: int | None = None,
+    min_context: int | None = None,
     warnings: tuple[str, ...] = (),
 ) -> Guidance:
     """Build the ranked answer. Pure: reads values, returns a value.
@@ -334,6 +335,14 @@ def derive(
         raise GuidanceError(
             f"'{prefer}' is not a preferable cost basis. Use one of "
             f"{sorted(PREFERABLE_BASES)}"
+        )
+    if min_context is not None and (
+        isinstance(min_context, bool)
+        or not isinstance(min_context, int)
+        or min_context <= 0
+    ):
+        raise GuidanceError(
+            f"'min_context' must be a positive integer, got {min_context!r}"
         )
     axis_field = AXES[axis]
 
@@ -479,6 +488,11 @@ def derive(
             )
         )
 
+    if min_context is not None:
+        rows, filter_warning = _narrow_to_window(rows, min_context)
+        if filter_warning is not None:
+            warnings = warnings + (filter_warning,)
+
     rows.sort(key=lambda row: _row_sort_key(row, prefer=prefer))
     if limit is not None:
         rows = rows[:limit]
@@ -493,6 +507,53 @@ def derive(
         derived_at=now,
         prefer=prefer,
         warnings=warnings,
+    )
+
+
+def _narrow_to_window(
+    rows: list[GuidanceRow], min_context: int
+) -> tuple[list[GuidanceRow], str | None]:
+    """Keep only the Routes that hold `min_context` tokens.
+
+    Filters ROUTES and then drops a row with none left, rather than
+    filtering rows and keeping their narrow Routes. A Route order doubles as
+    a failover order, so a surviving narrow Route would invite a caller to
+    fail over into something too small for the work the filter asked about.
+
+    A Route stating no window does not qualify. ADR 0006 says absence reads
+    as unknown rather than small, and that still holds — but a filter has to
+    decide, and handing back an unmeasured Route as though it qualified is
+    the more expensive error. Counted apart from the too-narrow ones so the
+    warning can say "unstated" rather than implying "too small".
+
+    Returns the surviving rows and one warning line, or `None` when the
+    filter removed nothing.
+    """
+    kept: list[GuidanceRow] = []
+    too_narrow = 0
+    unstated = 0
+    dropped_rows = 0
+    for row in rows:
+        survivors = []
+        for route in row.routes:
+            if route.context_tokens is None:
+                unstated += 1
+            elif route.context_tokens < min_context:
+                too_narrow += 1
+            else:
+                survivors.append(route)
+        if survivors:
+            kept.append(replace(row, routes=tuple(survivors)))
+        else:
+            dropped_rows += 1
+
+    if not (too_narrow or unstated or dropped_rows):
+        return kept, None
+    return kept, (
+        f"minimum context {min_context}: {len(kept)} of {len(rows)} row(s) "
+        f"remain. Dropped {dropped_rows} row(s), and {too_narrow} Route(s) "
+        f"stating a smaller window plus {unstated} Route(s) stating none. A "
+        "Route stating no window is excluded rather than assumed small."
     )
 
 
