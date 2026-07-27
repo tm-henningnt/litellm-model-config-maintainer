@@ -43,7 +43,7 @@ The redirect is the caller's; these commands never write a file themselves.
 
 ```json
 {
-  "schema_version": "1",
+  "schema_version": "2",
   "axis": "coding",
   "prefer": null,
   "derived_at": "2026-07-26T08:14:25.799242+00:00",
@@ -68,7 +68,7 @@ leaves; a new field does not raise it.
 
 | Field | Notes |
 | --- | --- |
-| `canonical_model_id` | the model, e.g. `z-ai/glm-5.2`. For a declared offering, its alias. |
+| `canonical_model_id` | the model, e.g. `z-ai/glm-5.2`. For a declared offering, its alias. A declared offering that states it is a variant of another gets no row of its own: it appears as that row's route `wide_alias`. |
 | `display_name` | human name from the feed |
 | `score` | score on the requested axis; `null` for a declared offering |
 | `scores` | all four axes, each possibly `null` |
@@ -95,6 +95,7 @@ last but is always present — never dropped.
 | `output_usd_per_1m_tokens` | may be `null` |
 | `context_tokens` | context window, may be `null`. A Stated Limit: the Feed states it for a discovered route, the operator for a declared one. `null` means no source stated it — read it as unknown, never as small |
 | `max_output_tokens` | may be `null`, same source rule as `context_tokens` |
+| `wide_alias` | **the alias to send when you want the full `context_tokens`**; `null` when there is none, which means `alias` is all there is. Some clients derive their context budget from the model name, so dispatching to `alias` can budget far less than `context_tokens` states. Never build this yourself by appending a suffix: it is an operator setting, and a guess breaks when they change it |
 | `reason` | why it is unavailable; `null` when available |
 | `refills_at` | ISO time the refusal said it clears; `null` when none stated |
 
@@ -121,7 +122,7 @@ From the classifier, on both routes and entitlement entries:
 
 ```json
 {
-  "schema_version": "1",
+  "schema_version": "2",
   "derived_at": "...",
   "feed_generated_at": "...",
   "warnings": [],

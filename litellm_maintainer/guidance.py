@@ -48,7 +48,10 @@ from litellm_maintainer.reduce import OfferingHealth
 
 # Consumers parse this output, so it carries its own version. Raise it
 # when a field changes meaning or leaves.
-SCHEMA_VERSION = "1"
+# Raised to "2" on 2026-07-27: a Route gained `wide_alias`, and a
+# hand-declared Client-Facing Variant folds into its sibling's row rather
+# than forming one of its own. Both change the shape a consumer parses.
+SCHEMA_VERSION = "2"
 
 # The axes are the Feed's own score names, so this module invents no
 # taxonomy of its own. A caller asking for an axis the Feed does not
@@ -92,6 +95,13 @@ class Route:
     output_usd_per_1m_tokens: float | None = None
     context_tokens: int | None = None
     max_output_tokens: int | None = None
+    # The Alias to dispatch to when the caller wants the full
+    # `context_tokens`. `None` when no Client-Facing Variant exists, which
+    # means the plain Alias is all there is. Read from the run report's
+    # derived pairs, or from a Declared Offering's own statement — never by
+    # appending or stripping a suffix, because the suffix is an operator
+    # setting. See CONTEXT.md, "Client-Facing Variant", and ADR 0007.
+    wide_alias: str | None = None
     reason: str | None = None
     refills_at: datetime | None = None
     last_success_at: datetime | None = None
@@ -119,6 +129,7 @@ class Route:
             "output_usd_per_1m_tokens": self.output_usd_per_1m_tokens,
             "context_tokens": self.context_tokens,
             "max_output_tokens": self.max_output_tokens,
+            "wide_alias": self.wide_alias,
             "reason": self.reason,
             "refills_at": self.refills_at.isoformat() if self.refills_at else None,
         }
@@ -326,6 +337,35 @@ def derive(
         )
     axis_field = AXES[axis]
 
+    # Alias -> the Client-Facing Variant that yields its full window. Read
+    # from what the Generator reported, so the Generated Config and this
+    # answer cannot disagree about which Aliases exist.
+    wide_by_alias = dict(report.client_facing_variants)
+    # A hand-declared Client-Facing Variant states which Alias it widens.
+    # Fold the pair the same way: the named Alias keeps the row, and the
+    # variant becomes that row's `wide_alias`. Nothing is inferred from a
+    # name. A variant whose sibling this run did not admit grants nothing,
+    # so it is reported rather than shown as a model of its own.
+    declared_variant_of: dict[str, str] = {}
+    orphan_variants: list[str] = []
+    admitted_or_excluded = set(report.admitted) | set(report.excluded)
+    for _declared in policy.declared:
+        if _declared.variant_of is None:
+            continue
+        if _declared.variant_of in admitted_or_excluded:
+            wide_by_alias[_declared.variant_of] = _declared.alias
+            declared_variant_of[_declared.alias] = _declared.variant_of
+        elif _declared.alias in admitted_or_excluded:
+            orphan_variants.append(_declared.alias)
+            declared_variant_of[_declared.alias] = _declared.variant_of
+    if orphan_variants:
+        warnings = warnings + tuple(
+            f"{alias!r} states it is a Client-Facing Variant of "
+            f"{declared_variant_of[alias]!r}, which this run did not offer, so "
+            "it reaches no Guidance Row."
+            for alias in sorted(orphan_variants)
+        )
+
     rows_by_model: dict[str, list[Route]] = {}
     offering_by_model: dict[str, list[Offering]] = {}
 
@@ -356,6 +396,7 @@ def derive(
                 output_usd_per_1m_tokens=offering.pricing.get("output_usd_per_1m_tokens"),
                 context_tokens=offering.context_tokens,
                 max_output_tokens=offering.max_output_tokens,
+                wide_alias=wide_by_alias.get(alias),
                 reason=record.reason if record is not None else None,
                 refills_at=record.reset_at if record is not None else None,
                 last_success_at=record.last_success_at if record is not None else None,
@@ -372,6 +413,11 @@ def derive(
     declared_by_alias: dict[str, DeclaredOffering] = {}
     for declared in policy.declared:
         if declared.alias not in report.admitted and declared.alias not in report.excluded:
+            continue
+        # A Client-Facing Variant contributes no row and no Route of its
+        # own: it is the same Offering under a second name, already folded
+        # onto its sibling's Route above.
+        if declared.alias in declared_variant_of:
             continue
         record = health.get(declared.alias)
         declared_by_alias[declared.alias] = declared
@@ -390,6 +436,7 @@ def derive(
                 entitlement="declared",
                 context_tokens=stated.get("max_input_tokens"),
                 max_output_tokens=stated.get("max_output_tokens"),
+                wide_alias=wide_by_alias.get(declared.alias),
                 reason=record.reason if record is not None else None,
                 refills_at=record.reset_at if record is not None else None,
                 last_success_at=record.last_success_at if record is not None else None,

@@ -101,6 +101,7 @@ DECLARED_KEYS = {
     "model_info",
     "group",
     "capabilities",
+    "variant_of",
 }
 PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
 SCHEDULE_KEYS = {"enabled", "interval_minutes", "require_proxy", "maximum_staleness_hours"}
@@ -290,6 +291,15 @@ class DeclaredOffering:
     model_info: dict[str, Any] | None = None
     group: str | None = None
     capabilities: tuple[str, ...] = ()
+    # The Alias this one is a Client-Facing Variant of. Set it on the
+    # variant, naming its plain sibling. `guidance` then folds the pair into
+    # one Guidance Row instead of reporting one model twice, and the variant
+    # becomes that row's Route's `wide_alias`.
+    #
+    # Stated, never inferred. The suffix that marks a variant is an operator
+    # setting (`client_facing_variants.suffix`), so pairing by name would
+    # break the moment it changed. `None` for an ordinary Declared Offering.
+    variant_of: str | None = None
 
 
 @dataclass(frozen=True)
@@ -577,6 +587,14 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
     if group is not None:
         group = _require_str(group, f"{prefix}.group")
     capabilities = _parse_declared_capabilities(raw.get("capabilities"), prefix)
+    variant_of = raw.get("variant_of")
+    if variant_of is not None:
+        variant_of = _require_str(variant_of, f"{prefix}.variant_of")
+        if variant_of == alias:
+            raise PolicyError(
+                f"'{prefix}.variant_of' names its own Alias {alias!r}. A "
+                "Client-Facing Variant names the plain Alias it widens."
+            )
     return DeclaredOffering(
         alias=alias,
         litellm_params=dict(litellm_params),
@@ -586,6 +604,7 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
         model_info=model_info,
         group=group,
         capabilities=capabilities,
+        variant_of=variant_of,
     )
 
 
@@ -606,7 +625,18 @@ def _parse_declared_capabilities(raw: Any, prefix: str) -> tuple[str, ...]:
 
 def _parse_declared(raw: Any) -> tuple[DeclaredOffering, ...]:
     raw = _require_list(raw, "declared")
-    return tuple(_parse_declared_offering(i, item) for i, item in enumerate(raw))
+    declared = tuple(_parse_declared_offering(i, item) for i, item in enumerate(raw))
+    # A `variant_of` naming an Alias no Declared Offering defines is a typo.
+    # Refuse it here: left alone it produces exactly the duplicate Guidance
+    # Row that this key exists to remove, which is a silent failure.
+    aliases = {d.alias for d in declared}
+    for index, entry in enumerate(declared):
+        if entry.variant_of is not None and entry.variant_of not in aliases:
+            raise PolicyError(
+                f"'declared[{index}].variant_of' names {entry.variant_of!r}, "
+                "which no Declared Offering defines"
+            )
+    return declared
 
 
 def _parse_pacing_entry(provider_id: str, raw: Any) -> Pacing:
