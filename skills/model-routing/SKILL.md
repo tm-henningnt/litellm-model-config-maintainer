@@ -114,13 +114,40 @@ passthrough route cost 2.93 USD. `unknown` may be money, so treat it as money.
 `--limit` caps the rows; the output states what it dropped, so a capped list
 never reads as the whole picture.
 
+### Read the source of every figure
+
+A row carries `score_source` and each route carries `rate_source`. Three values:
+`feed`, `reference`, `operator`.
+
+`reference` means the operator named the same model where the feed DOES publish
+it, so the feed's numbers came through a mirror. Rank a `reference` score exactly
+as you rank a `feed` score — a quality score describes the model, and the model
+is the same. Read a `reference` RATE differently: it is what another vendor
+charges, so it ranks the relative burn and never states your bill.
+
+A limit is never borrowed. `context_tokens` always describes the route you will
+actually call. A ChatGPT seat states 350000 where the feed states 1050000 for the
+same model on the vendor's API, and the seat's figure is the one that refuses.
+
 ### An unscored row is not a weak row
 
-Some rows have `score: null` and `provider_id: "declared"`. These are models the
-operator declared by hand because the upstream feed does not cover them — often
-direct vendor entries, which are frequently the strongest models on the proxy.
-They sort last only because there is no score to sort them by. Their `why` says
-so. Judge them yourself; do not read "unscored" as "bad".
+Some rows have `score: null`, `score_source: null` and `provider_id: "declared"`.
+These are models the operator declared by hand because the upstream feed does not
+cover them, with no mirror to borrow a score from — often direct vendor entries,
+which are frequently the strongest models on the proxy. They sort last only
+because there is no score to sort them by. Their `why` says so. Judge them
+yourself; do not read "unscored" as "bad".
+
+### `flat_rate` is not free at the margin
+
+`rate_is_list_price: true` marks a rate as a list price, never an amount billed.
+Do not sum it into an invoice. Read it as a burn rate: a subscription pool holds a
+finite allowance, and one model can draw on it 50 times faster than another for a
+few points of score. Measured 2026-07-28 on one pool, 15.00 per 1M output tokens
+against 0.28 — 53.6 times the burn for 34% more score.
+
+Price the output, not the task. Spend the top band on a small, high-leverage
+output. Never on bulk code.
 
 ## Know what is exhausted
 

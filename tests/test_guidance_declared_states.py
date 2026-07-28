@@ -20,9 +20,8 @@ from __future__ import annotations
 
 import pytest
 
-from litellm_maintainer import guidance
 from litellm_maintainer.plan import plan
-from litellm_maintainer.policy import PolicyError, parse_policy
+from litellm_maintainer.policy import PolicyError
 from tests.test_guidance_declared import DIRECT, NOW, _derive, _feed, _policy
 
 WITH_LIMITS = {

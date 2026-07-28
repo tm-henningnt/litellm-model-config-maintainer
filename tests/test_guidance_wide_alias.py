@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from litellm_maintainer import guidance
 from litellm_maintainer.feed import load_feed
 from litellm_maintainer.plan import PlanReport, plan
-from litellm_maintainer.policy import load_policy, parse_policy
+from litellm_maintainer.policy import load_policy
 from tests.conftest import FIXTURES
 from tests.test_guidance_declared import _feed, _policy
 
@@ -101,7 +101,9 @@ def test_the_schema_version_rose_for_the_new_field():
     answer = _derive()
 
     assert answer.as_dict()["schema_version"] == guidance.SCHEMA_VERSION
-    assert guidance.SCHEMA_VERSION == "2"
+    # "3" since 2026-07-28: `score_source` and `rate_source` joined the
+    # shape a consumer parses. See ADR 0011.
+    assert guidance.SCHEMA_VERSION == "3"
 
 
 # --- Pinned against the real Feed and the real Policy -------------------

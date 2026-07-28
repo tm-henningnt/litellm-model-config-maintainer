@@ -180,12 +180,31 @@ def _health_state_populated_check(health: dict[str, OfferingHealth]) -> Check:
 
 
 def _probed_checks(policy: Policy, feed: Feed, health: dict[str, OfferingHealth]) -> list[Check]:
+    """One check per provider whose Offerings a Probe can actually reach.
+
+    Read the Prober's OWN worklist source, not every Offering the Feed
+    publishes for the provider. A Withheld Offering is never probed —
+    "only a human clears those" (CONTEXT.md, "Prober") — so demanding a
+    Health State record for one asks for a Probe that never runs, and the
+    remedy it prints ("run the probe command") cannot work.
+
+    Measured 2026-07-28: `cline-pass` publishes 11 Offerings and Policy
+    Withholds all 11, so this check failed with no action able to clear
+    it. One permanent false failure hides the real ones behind it, which
+    is the whole cost.
+    """
+    from litellm_maintainer.prober import _discovered_admitted
+
+    probeable = set(_discovered_admitted(feed, policy))
     checks: list[Check] = []
     for provider_id in sorted(policy.providers):
-        offering_ids = tuple(o.id for o in feed.offerings_for(provider_id))
+        offering_ids = tuple(
+            o.id for o in feed.offerings_for(provider_id) if o.id in probeable
+        )
         if not offering_ids:
-            # No Offering to probe: the credential check above already
-            # names a provider the Feed does not cover.
+            # Nothing a Probe can reach. Either the Feed does not cover
+            # this provider — the credential check above already names
+            # that — or Policy admits none of its Offerings.
             continue
         name = f"health_state.probed.{provider_id}"
         if any(offering_id in health for offering_id in offering_ids):
@@ -247,6 +266,50 @@ def _withheld_checks(policy: Policy, feed: Feed) -> list[Check]:
                     ok=False,
                     detail=f"{offering_id!r} is Withheld, but the Feed no longer publishes it.",
                     remedy=f"remove {offering_id!r} from policy.withheld",
+                )
+            )
+    return checks
+
+
+def _reference_model_checks(policy: Policy, feed: Feed) -> list[Check]:
+    """One check per Declared Offering naming a Reference Model.
+
+    A Reference Model the Feed no longer publishes yields no score, and
+    `guidance` only warns about it. The failure is silent in the place it
+    matters: the row still appears, still answers, and simply sorts last
+    as though the model were unrated. Report it here, where a stale Policy
+    line is what the reader is looking for.
+    """
+    checks: list[Check] = []
+    for declared in policy.declared:
+        if declared.reference_model is None:
+            continue
+        name = f"declared.{declared.alias}.reference_model"
+        if feed.offerings_for_canonical_model(declared.reference_model):
+            checks.append(
+                Check(
+                    name=name,
+                    ok=True,
+                    detail=(
+                        f"{declared.reference_model!r} is still published by the "
+                        "Feed, so the row carries a score."
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"{declared.alias!r} names Reference Model "
+                        f"{declared.reference_model!r}, which the Feed does not "
+                        "publish, so its row carries no score."
+                    ),
+                    remedy=(
+                        f"check the Canonical Model id against the Feed, then "
+                        f"correct or remove reference_model on {declared.alias!r}"
+                    ),
                 )
             )
     return checks
@@ -433,6 +496,7 @@ def diagnose(
     checks.append(_health_state_populated_check(health))
     checks.extend(_probed_checks(policy, feed, health))
     checks.extend(_withheld_checks(policy, feed))
+    checks.extend(_reference_model_checks(policy, feed))
     checks.extend(_litellm_patch_checks(litellm_patches))
     checks.extend(_journal_callback_checks(served_configs or {}))
     checks.append(_tick_installed_check(tick_installed, tick_plist_path))

@@ -32,12 +32,33 @@ stops at the first Route that answers.
 Rows themselves rank by the requested axis, highest first. Routes within
 a row never mix into that ranking; the two orderings stay separate.
 
+## Read the source of every figure
+
+A row states `score_source`. Each Route states `rate_source`. Three
+values:
+
+- `feed` — an Offering this proxy serves, as the Feed states it.
+- `reference` — a **Reference Model**: the same model served elsewhere.
+  The operator named the Canonical Model id, and the Feed's numbers for it
+  come through. Nothing here was measured against the Route you will call.
+- `operator` — the operator wrote it in Policy.
+
+Rank on a `reference` score exactly as you rank a `feed` score: a quality
+score describes the model, and the model is the same. Read a `reference`
+RATE differently — it is what another vendor charges, so it ranks the
+relative burn and never states your bill.
+
+A limit is never borrowed. `context_tokens` on a Route always describes
+that Route's own endpoint. A ChatGPT seat states 350000 where the Feed
+states 1050000 for the same model on the vendor's API, and the seat's
+figure is the one that refuses.
+
 ## An unscored row is not a weak row
 
-The Feed does not publish a Declared Offering, so the Feed states no
-score for it. A Declared Offering still gets a row. Its `score` is
-`null`, its `provider_id` is `declared`, and its `why` says the operator
-declared it.
+The Feed does not publish a Declared Offering, so the Feed scores it only
+through a Reference Model. Without one, its `score` is `null`, its
+`provider_id` is `declared`, its `score_source` is `null`, and its `why`
+says the operator declared it.
 
 Such a row ranks last, because the sort has no score to place it by.
 Do not read that position as a verdict. A direct vendor entry is often
@@ -45,11 +66,23 @@ the strongest model the proxy serves, and it is exactly the kind of
 Offering the Feed does not cover. Rank an unscored row with your own
 knowledge of the model it names.
 
-Its `cost_basis` is `passthrough` when the calling client supplies the
-credential, and `unknown` when the proxy holds the credential and the
-Feed states no rate. Its `entitlement` reads `declared`, which is the
-third value that field takes; the other two, `shared_pool` and
-`per_model`, apply to a provider the Feed publishes.
+Its `cost_basis` is whatever Policy states. Without a statement it is
+`passthrough` when the calling client supplies the credential, and
+`unknown` when the proxy holds the credential and the Feed states no rate.
+Its `entitlement` reads `declared`, which is the third value that field
+takes; the other two, `shared_pool` and `per_model`, apply to a provider
+the Feed publishes.
+
+## A flat-rate Route is not free at the margin
+
+`rate_is_list_price` is `true` on a `free` or `flat_rate` Route. The rate
+beside it is a list price, so never sum it into an invoice. Read it as a
+burn rate instead: a subscription pool holds a finite allowance, and one
+model can draw on it 50 times faster than another for a few points of
+score.
+
+Price the output, not the task. Cost scales with tokens produced, so a
+short answer from a top model is cheap and a long one is not.
 
 ## Bulk work: --prefer
 
@@ -83,15 +116,16 @@ The top level carries:
 - `rows`: the ranked list.
 
 Each row carries `canonical_model_id`, `display_name`, `score` (on the
-requested axis, `null` if unscored), `scores` (every axis this row
-carries), `capabilities`, `callable_now`, `why` (one line stating why the
-row ranks where it does), and `routes`.
+requested axis, `null` if unscored), `score_source`, `scores` (every axis
+this row carries), `capabilities`, `callable_now`, `why` (one line stating
+why the row ranks where it does), and `routes`.
 
 Each route carries `alias`, `offering_id`, `provider_id`, `cost_basis`,
 `entitlement`, `available`, `rate_is_list_price`,
-`input_usd_per_1m_tokens`, `output_usd_per_1m_tokens`, `context_tokens`,
-`max_output_tokens`, `reason`, and `refills_at`. `reason` and
-`refills_at` are set only when the Route currently refuses.
+`input_usd_per_1m_tokens`, `output_usd_per_1m_tokens`, `rate_source`,
+`context_tokens`, `max_output_tokens`, `wide_alias`, `exhausted`,
+`recommendable`, `reason`, and `refills_at`. `reason` and `refills_at` are
+set only when the Route currently refuses.
 
 ## The Client Advisory
 

@@ -39,7 +39,6 @@ reports.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -47,7 +46,7 @@ from typing import Any, Callable
 from litellm_maintainer.classify import ANSWERED, INCONCLUSIVE, Outcome, classify
 from litellm_maintainer.feed import Feed, Offering
 from litellm_maintainer.naming import alias_for
-from litellm_maintainer.sse import StreamedRead, read_stream
+from litellm_maintainer.sse import read_stream
 from litellm_maintainer.policy import Policy
 from litellm_maintainer.prober import (
     TransportResponse,

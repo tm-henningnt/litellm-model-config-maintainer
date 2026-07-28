@@ -737,13 +737,12 @@ def cmd_probe(args: argparse.Namespace) -> int:
         return 1
     now = datetime.now(timezone.utc)
 
-    from litellm_maintainer.paths import health_path, journal_path
+    from litellm_maintainer.paths import health_path
 
     home = Path(args.home) if args.home else None
     h_path = health_path(home)
     prior_health = read_health(h_path)
     _report_skipped_health_records(prior_health, mapping)
-    j_path = journal_path(home)
 
     try:
         worklist = build_worklist(

@@ -395,6 +395,46 @@ We found three kinds of disagreement, all on entries the catalogue marked
 A benchmark score also proves nothing about reachability. A model can
 score well and still be a dead identifier.
 
+The reverse also happens. A provider's own `/v1/models` can omit a model
+it serves. Measured 2026-07-28 against `https://ai.gdm.se/api/v1`: the
+list held 8 ids, two of them chat models. Two ids absent from the list,
+`minimax-m3` and `qwen35-397b-a17b`, each answered a chat completion with
+HTTP 200 and a real reply.
+
+So do not read a provider's model list as its roster. Read it as a hint,
+and confirm a model with one call. This is why a Declared Offering is the
+operator's statement and never a discovery: nothing here polls that
+endpoint to decide what the proxy serves.
+
+## A refusal can state a limit the model list omits
+
+A provider that publishes no window often names it in an error. Ask for an
+impossible output and read the 400:
+
+```
+curl -s -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"model":"<id>","messages":[{"role":"user","content":"hi"}],"max_tokens":99999999}' \
+  "$BASE_URL/chat/completions"
+```
+
+Measured 2026-07-28 against `https://ai.gdm.se/api/v1`, whose `/v1/models`
+carries no limits at all:
+
+```
+{"error":"Backend error: max_tokens=99999999 cannot be greater than
+ max_model_len=max_total_tokens=1048576. ..."}
+```
+
+All four models answered this way, and every figure matched the Feed
+mirror's `context_tokens` exactly. One call per model, no bisection.
+
+Two cautions. Read where the message puts the number: `max_total_tokens`
+is ONE budget for input plus output, so it is not a `max_output_tokens`,
+and stating it as one promises a full-window reply to a caller who also
+sent input. And read the error's own shape — this host returns a bare
+string under `error`, not the usual `error.message`, so a `jq
+'.error.message'` prints `null` and the limit looks absent.
+
 ## Model identifiers need normalisation per provider
 
 Providers state ids in their own form. Gemini reports

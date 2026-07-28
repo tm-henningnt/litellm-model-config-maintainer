@@ -267,8 +267,12 @@ def test_the_worklist_for_the_operators_real_policy_is_pinned():
     # guessed (`build_worklist` against `feed-current.json` and the
     # operator's real Policy, empty Health State).
     #
-    # 72, not the earlier 68, and not the 81 of a moment ago. Three
+    # 76, not the earlier 68, and not the 81 of a moment ago. Four
     # things changed it in total, all measured, not guessed:
+    #
+    # 0. +4: the GDM Declared Offerings, re-enabled 2026-07-28 once the
+    #    billing terms were confirmed. This proxy holds `GDM_API_KEY`, so
+    #    they are not Passthrough Auth and the Prober probes all four.
     #
     # 1. +12: the ChatGPT worker seats added 2026-07-26. They are
     #    ordinary Declared Offerings, NOT Passthrough Auth — this proxy
@@ -287,7 +291,7 @@ def test_the_worklist_for_the_operators_real_policy_is_pinned():
     #    denial, HTTP 403 on every call). The Prober skips a Withheld
     #    Offering (CONTEXT.md, "Prober": "only a human clears those"),
     #    so `build_worklist` must never put one of these nine in
-    #    `targets`. 81 - 9 = 72.
+    #    `targets`. 81 - 9 + 4 = 76.
     #
     # The earlier 72-before-the-seats already accounted for the four
     # direct Claude Declared Offerings being marked Passthrough Auth on
@@ -302,7 +306,7 @@ def test_the_worklist_for_the_operators_real_policy_is_pinned():
 
     worklist = build_worklist(feed=feed, policy=policy, health=health, now=NOW)
 
-    assert len(worklist.targets) == 72
+    assert len(worklist.targets) == 76
     # The 4 direct-Claude Aliases. Their 3 Client-Facing Variants are
     # NOT counted separately: this list is keyed by `health_key`, and a
     # variant shares one record with the Alias it widens, because it is
@@ -323,14 +327,17 @@ def test_the_worklist_for_the_operators_real_policy_is_pinned():
     # No Declared Offering in the worklist is Passthrough Auth — a
     # Passthrough Auth Declared Offering belongs in
     # `skipped_passthrough`, never in `targets`. The 12 ChatGPT worker
-    # seats ARE legitimate non-passthrough Declared targets (`offering`
-    # is None because they carry no Feed id; `declared` names them).
+    # seats and the 4 GDM entries ARE legitimate non-passthrough Declared
+    # targets (`offering` is None because they carry no Feed id;
+    # `declared` names them).
     declared_targets = [t for t in worklist.targets if t.offering is None]
-    assert len(declared_targets) == 12
+    assert len(declared_targets) == 12 + 4
     for target in declared_targets:
         assert target.declared is not None
         assert target.declared.passthrough_auth is False
-        assert target.declared.alias.startswith(("claude-chatgpt1-", "claude-chatgpt2-"))
+        assert target.declared.alias.startswith(
+            ("claude-chatgpt1-", "claude-chatgpt2-", "claude-gdm-")
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -450,11 +450,12 @@ def test_the_operator_policy_reproduces_every_alias_in_the_frozen_config():
     # 4 direct-Claude entries, 3 Client-Facing Variants of them (added
     # 2026-07-26: one `[1m]` Alias per 1M model, so a client budgets the
     # whole window — CONTEXT.md, "Client-Facing Variant"), plus the 12
-    # ChatGPT worker seats. The 6 direct `chatgpt/` entries were retired
-    # on 2026-07-26; they are in the frozen config, so
-    # `discovered_aliases` (drawn from the frozen file) must not expect
-    # them either.
-    assert len(declared_aliases) == 4 + 3 + 12
+    # ChatGPT worker seats, plus the 4 GDM entries re-enabled on 2026-07-28
+    # and 1 Client-Facing Variant of the only GDM model wide enough to need
+    # one. The 6 direct `chatgpt/` entries were retired on 2026-07-26; they
+    # are in the frozen config, so `discovered_aliases` (drawn from the
+    # frozen file) must not expect them either.
+    assert len(declared_aliases) == 4 + 3 + 12 + 4 + 1
     assert len(discovered_aliases) == 68
 
     # The operator renamed seven Aliases on 2026-07-25, to get one

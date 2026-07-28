@@ -43,7 +43,7 @@ The redirect is the caller's; these commands never write a file themselves.
 
 ```json
 {
-  "schema_version": "2",
+  "schema_version": "3",
   "axis": "coding",
   "prefer": null,
   "derived_at": "2026-07-26T08:14:25.799242+00:00",
@@ -68,9 +68,10 @@ leaves; a new field does not raise it.
 
 | Field | Notes |
 | --- | --- |
-| `canonical_model_id` | the model, e.g. `z-ai/glm-5.2`. For a declared offering, its alias. A declared offering that states it is a variant of another gets no row of its own: it appears as that row's route `wide_alias`. |
+| `canonical_model_id` | the model, e.g. `z-ai/glm-5.2`. For a declared offering, its alias — unless it names a **reference model**, in which case its route joins that model's row. A declared offering that states it is a variant of another gets no row of its own: it appears as that row's route `wide_alias`. |
 | `display_name` | human name from the feed |
-| `score` | score on the requested axis; `null` for a declared offering |
+| `score` | score on the requested axis; `null` for a declared offering with no reference model |
+| `score_source` | `feed` (an offering this proxy serves), `reference` (the same model served elsewhere, named by the operator), or `null`. Rank a `reference` score exactly as you rank a `feed` score: a score describes the model, and the model is the same |
 | `scores` | all four axes, each possibly `null` |
 | `capabilities` | capability strings, e.g. `chat`, `coding`, `tool_use`, `reasoning`. From the feed for a discovered row; from the operator's Policy for a declared row, whose `why` says so. Empty on a declared row means "not stated", never "not supported" |
 | `callable_now` | true when at least one route is **recommendable** (available AND not exhausted) |
@@ -95,7 +96,8 @@ last but is always present — never dropped.
 | `rate_is_list_price` | true for `free` and `flat_rate`: the rate is a list price, not a bill |
 | `input_usd_per_1m_tokens` | may be `null` |
 | `output_usd_per_1m_tokens` | may be `null` |
-| `context_tokens` | context window, may be `null`. A Stated Limit: the Feed states it for a discovered route, the operator for a declared one. `null` means no source stated it — read it as unknown, never as small |
+| `rate_source` | `feed`, `reference`, `operator`, or `null`. A `reference` rate is what ANOTHER vendor charges for the same model: read it as relative burn, never as your bill |
+| `context_tokens` | context window, may be `null`. A Stated Limit: the Feed states it for a discovered route, the operator for a declared one. A reference model NEVER supplies one — this figure always describes the route you will call. `null` means no source stated it — read it as unknown, never as small |
 | `max_output_tokens` | may be `null`, same source rule as `context_tokens` |
 | `wide_alias` | **the alias to send when you want the full `context_tokens`**; `null` when there is none, which means `alias` is all there is. Some clients derive their context budget from the model name, so dispatching to `alias` can budget far less than `context_tokens` states. Never build this yourself by appending a suffix: it is an operator setting, and a guess breaks when they change it |
 | `reason` | why it is unavailable or exhausted; `null` when neither |

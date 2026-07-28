@@ -82,6 +82,24 @@ SEAT_ALIASES = {
     f"claude-chatgpt{seat}-{model}" for seat in (1, 2) for model in SEAT_MODELS
 }
 
+# The four GDM Aliases (ai.gdm.se), re-enabled 2026-07-28 once the billing
+# terms were confirmed: one fixed-rate plan, fair use, so `flat_rate`. The
+# frozen config holds all four commented out, so each is a new Alias here.
+# `minimax-m3` and `qwen35-397b-a17b` are new lines; the host's
+# `/v1/models` omits both while both answer a completion.
+GDM_ALIASES = {
+    "claude-gdm-gemma4-31b-it",
+    "claude-gdm-gpt-oss-120b",
+    "claude-gdm-minimax-m3",
+    "claude-gdm-qwen35-397b-a17b",
+}
+
+# The one hand-declared Client-Facing Variant among them: `minimax-m3` is
+# the only GDM model at or above `minimum_context_tokens`. Named here, and
+# excluded from `derived_variant_aliases` below, so a variant the Generator
+# stops DERIVING cannot hide behind a variant the operator DECLARED.
+GDM_VARIANT_ALIASES = {"claude-gdm-minimax-m3[1m]"}
+
 # The six direct `chatgpt/` Declared Offerings the frozen config held.
 # The operator retired them on 2026-07-26: every ChatGPT model is now
 # reached through a worker seat, so the Policy declares no `chatgpt/`
@@ -114,7 +132,9 @@ def derived_variant_aliases(generated) -> set[str]:
     return {
         name
         for name in generated
-        if name.endswith(VARIANT_SUFFIX) and name not in CLIENT_FACING_VARIANT_ALIASES
+        if name.endswith(VARIANT_SUFFIX)
+        and name not in CLIENT_FACING_VARIANT_ALIASES
+        and name not in GDM_VARIANT_ALIASES
     }
 
 # `openrouter:qwen/qwen3-coder:free` was a Withheld line: the vendor
@@ -619,10 +639,11 @@ def test_declared_offerings_pass_through_verbatim(operator_policy, feed_audited)
     entries = {e["model_name"]: e for e in result.config["model_list"]}
 
     # 4 direct-Claude entries, 3 Client-Facing Variants of them
-    # (CLIENT_FACING_VARIANT_ALIASES), plus the 12 ChatGPT worker seats
-    # (SEAT_ALIASES). The 6 direct `chatgpt/` entries were retired: see
-    # DIRECT_CHATGPT_ALIASES_RETIRED.
-    assert len(operator_policy.declared) == 4 + 3 + 12
+    # (CLIENT_FACING_VARIANT_ALIASES), the 12 ChatGPT worker seats
+    # (SEAT_ALIASES), the 4 GDM entries (GDM_ALIASES) and 1 GDM variant
+    # (GDM_VARIANT_ALIASES). The 6 direct `chatgpt/` entries were retired:
+    # see DIRECT_CHATGPT_ALIASES_RETIRED.
+    assert len(operator_policy.declared) == 4 + 3 + 12 + 4 + 1
     assert CLIENT_FACING_VARIANT_ALIASES <= set(entries)
     assert not [d for d in operator_policy.declared if d.litellm_params["model"].startswith("chatgpt/")]
     for declared in operator_policy.declared:
@@ -718,20 +739,23 @@ def test_the_operator_policy_reproduces_78_aliases_with_four_differences_and_fou
 
     new_aliases = (
         SEAT_ALIASES
+        | GDM_ALIASES
+        | GDM_VARIANT_ALIASES
         | CLIENT_FACING_VARIANT_ALIASES
         | derived_variant_aliases(generated)
         | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
     )
     denied_aliases = personal_plan_denied_aliases(operator_policy)
     retired = DIRECT_CHATGPT_ALIASES_RETIRED
-    # 14 hand-named new Aliases + 3 hand-declared Claude variants + every
-    # variant the Generator DERIVES from the Feed. The derived count follows
-    # the Feed, so it is stated as a composition rather than as a number: a
-    # Feed revision that widens one model changes it. It must not be zero,
-    # or the derivation silently stopped.
+    # 14 hand-named new Aliases + 4 GDM Aliases + 1 hand-declared GDM
+    # variant + 3 hand-declared Claude variants + every variant the
+    # Generator DERIVES from the Feed. The derived count follows the Feed,
+    # so it is stated as a composition rather than as a number: a Feed
+    # revision that widens one model changes it. It must not be zero, or
+    # the derivation silently stopped.
     derived_variants = derived_variant_aliases(generated)
     assert derived_variants, "the Generator derived no Client-Facing Variant"
-    assert len(new_aliases) == 17 + len(derived_variants)
+    assert len(new_aliases) == 17 + 4 + 1 + len(derived_variants)
     assert len(denied_aliases) == 9
     assert len(retired) == 6
     # The denied and the retired Aliases were both reproduced in the
@@ -743,8 +767,9 @@ def test_the_operator_policy_reproduces_78_aliases_with_four_differences_and_fou
     assert retired.isdisjoint(new_aliases)
 
     # +3: CLIENT_FACING_VARIANT_ALIASES. +1: UNWITHHELD_OPENROUTER_ALIAS.
+    # +4: GDM_ALIASES, re-enabled 2026-07-28. +1: GDM_VARIANT_ALIASES.
     # + the variants the Generator derives from the Feed, counted above.
-    assert len(generated) == 78 + 13 + 3 - 9 - 6 + 1 + len(derived_variants)
+    assert len(generated) == 78 + 13 + 3 - 9 - 6 + 1 + 4 + 1 + len(derived_variants)
     assert new_aliases <= set(generated)
     assert denied_aliases.isdisjoint(set(generated))
     assert retired.isdisjoint(set(generated))
@@ -779,6 +804,8 @@ def test_no_alias_translates_to_a_different_model_than_the_frozen_config(
 
     new_aliases = (
         SEAT_ALIASES
+        | GDM_ALIASES
+        | GDM_VARIANT_ALIASES
         | CLIENT_FACING_VARIANT_ALIASES
         | derived_variant_aliases(generated)
         | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}

@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from litellm_maintainer.doctor import Check, Diagnosis, diagnose, render_text
+from litellm_maintainer.doctor import Diagnosis, diagnose, render_text
 from litellm_maintainer.feed import parse_feed
 from litellm_maintainer.litellm_patches import REQUIRED_PATCHES, inspect_patches
 from litellm_maintainer.policy import parse_policy
@@ -176,6 +176,26 @@ def test_provider_with_no_health_state_record_produces_a_failed_check_naming_it(
     assert "openrouter" in check.detail
 
 
+def test_a_provider_whose_every_offering_is_withheld_produces_no_probed_check(feed):
+    """A Withheld Offering is never probed, so demanding a Health State
+    record for one asks for a Probe that never runs.
+
+    Measured 2026-07-28: `cline-pass` publishes 11 Offerings and Policy
+    Withholds all 11, so this check failed permanently and its remedy
+    could not clear it. One false failure hides the real ones behind it.
+    """
+    policy = parse_policy(
+        _policy_raw(withheld={"openrouter:vendor/coder-large": "renewal unconfirmed"})
+    )
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["health"] = {}
+    diagnosis = diagnose(**kwargs)
+
+    assert not [
+        c for c in diagnosis.checks if c.name == "health_state.probed.openrouter"
+    ]
+
+
 def test_withheld_entry_for_offering_absent_from_feed_produces_a_failed_check(feed):
     policy = parse_policy(
         _policy_raw(withheld={"openrouter:vendor/no-longer-published": "reason"})
@@ -186,6 +206,70 @@ def test_withheld_entry_for_offering_absent_from_feed_produces_a_failed_check(fe
         c for c in diagnosis.checks if c.name == "withheld.openrouter:vendor/no-longer-published"
     )
     assert check.ok is False
+
+
+def _declared_with_reference(reference_model):
+    return [
+        {
+            "alias": "claude-seat",
+            "reference_model": reference_model,
+            "litellm_params": {
+                "model": "openai/seat",
+                "api_base": "http://127.0.0.1:4011/v1",
+            },
+        }
+    ]
+
+
+def _feed_with_canonical_model(canonical_model_id):
+    raw = _feed_raw()
+    raw["models"][0]["canonical_model"] = {"id": canonical_model_id}
+    return parse_feed(raw)
+
+
+def test_a_reference_model_the_feed_still_publishes_produces_a_passing_check():
+    policy = parse_policy(
+        _policy_raw(declared=_declared_with_reference("vendor/coder-large"))
+    )
+    feed = _feed_with_canonical_model("vendor/coder-large")
+    diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
+
+    check = next(
+        c for c in diagnosis.checks if c.name == "declared.claude-seat.reference_model"
+    )
+    assert check.ok is True
+
+
+def test_a_reference_model_the_feed_dropped_produces_a_failed_check_naming_it():
+    """`guidance` only warns about this one, and the row still answers, so
+    the lost score is invisible where it matters. This is where a stale
+    Policy line is meant to be read."""
+    policy = parse_policy(
+        _policy_raw(declared=_declared_with_reference("vendor/renamed-upstream"))
+    )
+    feed = _feed_with_canonical_model("vendor/coder-large")
+    diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
+
+    check = next(
+        c for c in diagnosis.checks if c.name == "declared.claude-seat.reference_model"
+    )
+    assert check.ok is False
+    assert "vendor/renamed-upstream" in check.detail
+    assert check.remedy is not None
+    assert "reference_model" in check.remedy
+
+
+def test_a_declared_offering_naming_no_reference_model_produces_no_such_check(feed):
+    policy = parse_policy(
+        _policy_raw(
+            declared=[
+                {"alias": "claude-seat", "litellm_params": {"model": "anthropic/seat"}}
+            ]
+        )
+    )
+    diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
+
+    assert not [c for c in diagnosis.checks if c.name.endswith(".reference_model")]
 
 
 def test_every_failed_check_carries_a_non_empty_remedy(policy, feed):

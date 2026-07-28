@@ -14,9 +14,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from litellm_maintainer.feed import load_feed, parse_feed
-from litellm_maintainer.policy import Pacing, load_policy, parse_policy
+from litellm_maintainer.policy import load_policy, parse_policy
 from litellm_maintainer.prober import TransportResponse
-from litellm_maintainer.reduce import HealthState, OfferingHealth
+from litellm_maintainer.reduce import OfferingHealth
 from litellm_maintainer.smoke import (
     RuleCheck,
     SmokeEntry,
@@ -470,7 +470,7 @@ def test_inconclusive_and_failed_use_different_words_in_the_rendered_line():
 
 
 def test_the_proxy_credential_never_appears_in_a_rendered_line(monkeypatch):
-    from litellm_maintainer.redact import build_redaction_map, redact
+    from litellm_maintainer.redact import redact
 
     monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-super-secret-master-key-value")
 
@@ -791,10 +791,15 @@ def test_the_operator_policy_gains_a_smoke_rule_for_the_chatgpt_worker_seats():
     assert not [e for e in entries if e.alias.startswith("claude-gpt-")]
 
     assert "declared:openai" in grouped
+    # 12 worker seats plus the 4 GDM entries (re-enabled 2026-07-28). Both
+    # dial a generic `openai/` prefix with an explicit `api_base`, so both
+    # group under one rule. The GDM host is remote where a seat is on
+    # localhost, which changes nothing about the rule.
     seat_entries = grouped["declared:openai"]
-    assert len(seat_entries) == 12
+    assert len(seat_entries) == 12 + 4
     assert all(
-        e.alias.startswith(("claude-chatgpt1-", "claude-chatgpt2-")) for e in seat_entries
+        e.alias.startswith(("claude-chatgpt1-", "claude-chatgpt2-", "claude-gdm-"))
+        for e in seat_entries
     )
 
 

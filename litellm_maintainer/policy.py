@@ -90,6 +90,23 @@ FEED_KEYS = {"url", "credential_env", "maximum_age_hours"}
 SHARED_POOL = "shared_pool"
 PER_MODEL = "per_model"
 VALID_ENTITLEMENTS = {SHARED_POOL, PER_MODEL}
+
+# What using an Offering costs us. These are the terms an orchestrator
+# reasons in: a flat-rate call costs no marginal money but drains a
+# window, a metered call bills, a passthrough call bills the caller's own
+# credential.
+#
+# The names live here, not in `entitlements`, because a Declared Offering
+# states its own cost basis in Policy: the Feed publishes no pricing kind
+# for an Offering it does not publish at all. `entitlements` imports them
+# from here and re-exports them, so an existing
+# `from litellm_maintainer.entitlements import FREE` keeps working.
+FREE = "free"
+FLAT_RATE = "flat_rate"
+METERED = "metered"
+PASSTHROUGH = "passthrough"
+UNKNOWN_BASIS = "unknown"
+VALID_COST_BASES = {FREE, FLAT_RATE, METERED, PASSTHROUGH, UNKNOWN_BASIS}
 NAMING_KEYS = {"provider_labels", "alias_overrides", "alias_prefix"}
 PROXY_SETTINGS_KEYS = {"general_settings", "litellm_settings"}
 DECLARED_KEYS = {
@@ -105,7 +122,11 @@ DECLARED_KEYS = {
     "entitlement",
     "entitlement_pool",
     "sub_allowance",
+    "reference_model",
+    "cost_basis",
+    "pricing",
 }
+DECLARED_PRICING_KEYS = {"input_usd_per_1m_tokens", "output_usd_per_1m_tokens"}
 PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
 SCHEDULE_KEYS = {"enabled", "interval_minutes", "require_proxy", "maximum_staleness_hours"}
 SAFETY_KEYS = {"maximum_removal_share", "snapshot_count"}
@@ -284,6 +305,10 @@ class DeclaredOffering:
 
     `model_info` carries this Offering's Stated Limit, among anything
     else litellm accepts there. It reaches Generated Config verbatim.
+
+    `reference_model`, `cost_basis` and `pricing` give a caller the
+    numbers it needs to weigh this Offering against a Feed one. See each
+    field below, and ADR 0011.
     """
 
     alias: str
@@ -327,6 +352,45 @@ class DeclaredOffering:
     # without encoding the percentage, which the provider can change
     # without telling us.
     sub_allowance: bool = False
+
+    # The Canonical Model id in the Feed that serves the SAME model as
+    # this Offering. `guidance` then folds this Offering's Route onto that
+    # model's Guidance Row, so the row carries the Feed's score, display
+    # name and capabilities, and this Route is ranked against every other
+    # model rather than sorted last for want of a number.
+    #
+    # Stated, never inferred from the Alias or the model string: the
+    # operator names the Alias and the Feed names the Canonical Model, and
+    # the two agree by accident at best. `claude-chatgpt1-gpt-5.6-sol`
+    # reaches `openai/gpt-5.6-sol`, and no rule derives one from the
+    # other.
+    #
+    # A Reference Model NEVER supplies a limit. This endpoint's window is
+    # its own: the ChatGPT seats accept about 350,000 tokens where the
+    # Feed's API mirror states 1,050,000. See ADR 0006 and ADR 0011.
+    reference_model: str | None = None
+
+    # What calling this Offering costs, in the five terms
+    # `VALID_COST_BASES` names. The Feed publishes no pricing kind for an
+    # Offering it does not publish, so without this every Declared
+    # Offering read `unknown` — which an agent is told to treat as spend.
+    # A fixed-rate host is `flat_rate`, and a caller that reads that stops
+    # avoiding capacity already paid for.
+    #
+    # `None` keeps the earlier rule: `passthrough` when
+    # `passthrough_auth` is set, `unknown` otherwise.
+    cost_basis: str | None = None
+
+    # The token rates to report for this Offering, USD per 1,000,000
+    # tokens, as `{"input_usd_per_1m_tokens": …,
+    # "output_usd_per_1m_tokens": …}`. It overrides a Reference Model's
+    # rates, which belong to another vendor serving the same model.
+    #
+    # On a `free` or `flat_rate` Offering these state the RELATIVE burn on
+    # a pool, never an amount billed. `guidance` marks that with
+    # `rate_is_list_price`, the same distinction `pricing.py` writes into
+    # the Generated Config.
+    pricing: dict[str, float] | None = None
 
     @property
     def health_key(self) -> str:
@@ -658,6 +722,18 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
             "set 'entitlement_pool', or 'entitlement: shared_pool' if the "
             "credential already groups it."
         )
+    reference_model = raw.get("reference_model")
+    if reference_model is not None:
+        reference_model = _require_str(reference_model, f"{prefix}.reference_model")
+    cost_basis = raw.get("cost_basis")
+    if cost_basis is not None:
+        cost_basis = _require_str(cost_basis, f"{prefix}.cost_basis")
+        if cost_basis not in VALID_COST_BASES:
+            raise PolicyError(
+                f"'{prefix}.cost_basis' must be one of "
+                f"{sorted(VALID_COST_BASES)}, got {cost_basis!r}"
+            )
+    pricing = _parse_declared_pricing(raw.get("pricing"), prefix)
     return DeclaredOffering(
         alias=alias,
         litellm_params=dict(litellm_params),
@@ -671,7 +747,43 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
         entitlement=entitlement,
         entitlement_pool=entitlement_pool,
         sub_allowance=sub_allowance,
+        reference_model=reference_model,
+        cost_basis=cost_basis,
+        pricing=pricing,
     )
+
+
+def _parse_declared_pricing(raw: Any, prefix: str) -> dict[str, float] | None:
+    """The token rates a Declared Offering states, or `None`.
+
+    Both rates are required together. One rate alone reads as "input is
+    free" to a caller comparing two models, which is a wrong answer rather
+    than a missing one, so it is refused here.
+    """
+    if raw is None:
+        return None
+    raw = _require_dict(raw, f"{prefix}.pricing")
+    _reject_unknown_keys(raw, DECLARED_PRICING_KEYS, f"{prefix}.pricing")
+    missing = sorted(DECLARED_PRICING_KEYS - set(raw))
+    if missing:
+        raise PolicyError(
+            f"'{prefix}.pricing' states one rate and not the other; "
+            f"{missing} is missing. A caller comparing two models reads a "
+            "missing rate as zero, so state both or neither."
+        )
+    rates: dict[str, float] = {}
+    for key in sorted(DECLARED_PRICING_KEYS):
+        value = raw[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise PolicyError(
+                f"'{prefix}.pricing.{key}' must be a number, got {value!r}"
+            )
+        if value < 0:
+            raise PolicyError(
+                f"'{prefix}.pricing.{key}' must not be negative, got {value!r}"
+            )
+        rates[key] = float(value)
+    return rates
 
 
 def _parse_declared_capabilities(raw: Any, prefix: str) -> tuple[str, ...]:
@@ -913,6 +1025,15 @@ def describe_policy(policy: Policy) -> str:
             detail += " proxy_authenticated=true"
         if declared.supersedes:
             detail += f" supersedes={declared.supersedes}"
+        if declared.reference_model:
+            detail += f" reference_model={declared.reference_model}"
+        if declared.cost_basis:
+            detail += f" cost_basis={declared.cost_basis}"
+        if declared.pricing:
+            detail += (
+                f" pricing={declared.pricing['input_usd_per_1m_tokens']:g}"
+                f"/{declared.pricing['output_usd_per_1m_tokens']:g} per 1M"
+            )
         lines.append(f"  {declared.alias}: {detail}")
 
     lines.append("Pacing:")

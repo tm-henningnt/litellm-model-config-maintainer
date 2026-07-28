@@ -52,7 +52,11 @@ from litellm_maintainer.reduce import OfferingHealth
 # Raised to "2" on 2026-07-27: a Route gained `wide_alias`, and a
 # hand-declared Client-Facing Variant folds into its sibling's row rather
 # than forming one of its own. Both change the shape a consumer parses.
-SCHEMA_VERSION = "2"
+# Raised to "3" on 2026-07-28: a row gained `score_source` and a Route
+# gained `rate_source`, and a Declared Offering naming a Reference Model
+# folds onto that model's row instead of forming an unscored row of its
+# own. See ADR 0011.
+SCHEMA_VERSION = "3"
 
 # The axes are the Feed's own score names, so this module invents no
 # taxonomy of its own. A caller asking for an axis the Feed does not
@@ -77,6 +81,24 @@ PREFERABLE_BASES = (FREE, FLAT_RATE)
 # fact instead of leaving the field empty.
 DECLARED_PROVIDER = "declared"
 
+# Where a number came from. A caller weighs a Feed figure against an
+# operator's figure differently, so the answer never presents one as the
+# other. See ADR 0011.
+#
+# `feed`      — an Offering this proxy serves, as the Feed states it.
+# `reference` — a Reference Model: the same model served elsewhere, whose
+#               numbers the Feed does state. The rate is another vendor's.
+# `operator`  — the operator wrote it in Policy.
+SOURCE_FEED = "feed"
+SOURCE_REFERENCE = "reference"
+SOURCE_OPERATOR = "operator"
+
+# The pricing kind a Reference Model's rate may be read from. A free
+# mirror states 0.00, which describes that mirror's promotion rather than
+# the model's rate, so reading it would report every model with a free
+# tier as costless everywhere. Only a `paid` Offering states a rate.
+_REFERENCE_RATE_PRICING_KIND = "paid"
+
 
 class GuidanceError(ValueError):
     """A caller asked for something this module cannot answer."""
@@ -94,6 +116,12 @@ class Route:
     entitlement: str
     input_usd_per_1m_tokens: float | None = None
     output_usd_per_1m_tokens: float | None = None
+    # Where the two rates above came from: `SOURCE_FEED`,
+    # `SOURCE_REFERENCE`, `SOURCE_OPERATOR`, or `None` when no rate is
+    # stated. A `reference` rate is what ANOTHER vendor charges for the
+    # same model, so it states the relative burn and never this Route's
+    # bill. See ADR 0011.
+    rate_source: str | None = None
     context_tokens: int | None = None
     max_output_tokens: int | None = None
     # The Alias to dispatch to when the caller wants the full
@@ -152,6 +180,7 @@ class Route:
             "rate_is_list_price": self.rate_is_list_price,
             "input_usd_per_1m_tokens": self.input_usd_per_1m_tokens,
             "output_usd_per_1m_tokens": self.output_usd_per_1m_tokens,
+            "rate_source": self.rate_source,
             "context_tokens": self.context_tokens,
             "max_output_tokens": self.max_output_tokens,
             "wide_alias": self.wide_alias,
@@ -176,6 +205,17 @@ class GuidanceRow:
     # from the Feed. Only a Declared Offering sets it. `why` states the
     # source, so a caller cannot mistake one for the other.
     capabilities_are_operator_stated: bool = False
+    # Where this row's `scores` block came from: `SOURCE_FEED` when the
+    # Feed publishes an Offering this proxy serves, `SOURCE_REFERENCE` when
+    # every Route here is Declared and the numbers come from a Reference
+    # Model the proxy does NOT serve, and `None` when the Feed states
+    # nothing about this model at all. See ADR 0011.
+    #
+    # It describes the SOURCE, never the presence, of a figure. A row can
+    # read `reference` and still carry `score: None` on the requested
+    # axis: the Feed scores most of the catalogue on `coding` and almost
+    # none of it on `speed`.
+    score_source: str | None = None
 
     @property
     def best_route(self) -> Route | None:
@@ -201,12 +241,26 @@ class GuidanceRow:
         if route is None:
             return "no Route answers right now; every Route is excluded"
         parts = []
-        if self.score is not None:
+        if self.score is not None and self.score_source == SOURCE_REFERENCE:
+            # The score describes the model, and the model is the same one.
+            # The Route is not the one the Feed scored, so say so: nothing
+            # here was measured against THIS endpoint.
+            parts.append(
+                f"scores {self.score:g} on the requested axis, read from the "
+                "same model served elsewhere, so treat it as a reference"
+            )
+        elif self.score is not None:
             parts.append(f"scores {self.score:g} on the requested axis")
-        elif route.entitlement == "declared":
+        elif route.entitlement == "declared" and self.score_source is None:
             # Not a gap in the Feed: the operator declared this Offering
             # because the Feed does not cover it. Ranking it last is a
             # consequence of having no score, not a judgement about it.
+            #
+            # `score_source is None` is the test, not the Route's
+            # entitlement alone. A Declared Offering naming a Reference
+            # Model IS scored by the Feed, and can still carry no score on
+            # ONE axis — `speed` is unscored on most of the catalogue. That
+            # row must not claim the Feed covers nothing about it.
             parts.append(
                 "declared by the operator, so the Feed does not score it; "
                 "rank it yourself"
@@ -235,6 +289,7 @@ class GuidanceRow:
             "canonical_model_id": self.canonical_model_id,
             "display_name": self.display_name,
             "score": self.score,
+            "score_source": self.score_source,
             "scores": dict(self.scores),
             "capabilities": list(self.capabilities),
             "callable_now": self.callable_now,
@@ -479,6 +534,7 @@ def derive(
                 entitlement=rule.entitlement if rule is not None else "per_model",
                 input_usd_per_1m_tokens=offering.pricing.get("input_usd_per_1m_tokens"),
                 output_usd_per_1m_tokens=offering.pricing.get("output_usd_per_1m_tokens"),
+                rate_source=SOURCE_FEED,
                 context_tokens=offering.context_tokens,
                 max_output_tokens=offering.max_output_tokens,
                 wide_alias=wide_by_alias.get(alias),
@@ -498,7 +554,14 @@ def derive(
     # model offered, and it carries no Feed record at all. Each becomes
     # its own row with no score, so the score ordering puts it last while
     # the answer still admits it exists.
-    declared_by_alias: dict[str, DeclaredOffering] = {}
+    #
+    # A Declared Offering naming a Reference Model is keyed under that
+    # Canonical Model instead, so its Route joins the model's row. Both
+    # ChatGPT seats reach `openai/gpt-5.6-sol`, so they become two Routes
+    # of one row rather than two unscored rows. See ADR 0011.
+    declared_by_model: dict[str, DeclaredOffering] = {}
+    reference_offerings: dict[str, tuple[Offering, ...]] = {}
+    unknown_references: dict[str, str] = {}
     for declared in policy.declared:
         if declared.alias not in report.admitted and declared.alias not in report.excluded:
             continue
@@ -508,20 +571,37 @@ def derive(
         if declared.alias in declared_variant_of:
             continue
         record = health.get(declared.alias)
-        declared_by_alias[declared.alias] = declared
+        model_key = declared.alias
+        mirrors: tuple[Offering, ...] = ()
+        if declared.reference_model is not None:
+            mirrors = feed.offerings_for_canonical_model(declared.reference_model)
+            if mirrors:
+                model_key = declared.reference_model
+                reference_offerings.setdefault(model_key, mirrors)
+            else:
+                # The Feed publishes no such Canonical Model. Report it and
+                # keep the Alias's own row: a typo here would otherwise
+                # remove the score it was written to add, with no symptom.
+                unknown_references[declared.alias] = declared.reference_model
+        declared_by_model.setdefault(model_key, declared)
         # The Stated Limit of a Declared Offering is whatever the operator
         # wrote in `model_info`, which reaches Generated Config verbatim.
         # Reading it back here keeps the guidance answer and the config
-        # stating one figure, not two.
+        # stating one figure, not two. A Reference Model never supplies it:
+        # the mirror's window belongs to the mirror's endpoint (ADR 0006).
         stated = declared.model_info or {}
-        rows_by_model.setdefault(declared.alias, []).append(
+        input_rate, output_rate, rate_source = _declared_rates(declared, mirrors)
+        rows_by_model.setdefault(model_key, []).append(
             Route(
                 alias=declared.alias,
                 offering_id=declared.alias,
                 provider_id=DECLARED_PROVIDER,
-                cost_basis=PASSTHROUGH if declared.passthrough_auth else UNKNOWN_BASIS,
+                cost_basis=_declared_cost_basis(declared),
                 available=declared.alias in report.admitted,
                 entitlement="declared",
+                input_usd_per_1m_tokens=input_rate,
+                output_usd_per_1m_tokens=output_rate,
+                rate_source=rate_source,
                 context_tokens=stated.get("max_input_tokens"),
                 max_output_tokens=stated.get("max_output_tokens"),
                 wide_alias=wide_by_alias.get(declared.alias),
@@ -534,13 +614,32 @@ def derive(
             )
         )
 
+    if unknown_references:
+        warnings = warnings + tuple(
+            f"{alias!r} names Reference Model "
+            f"{unknown_references[alias]!r}, which this Feed Document does not "
+            "publish, so the row carries no score. Check the Canonical Model "
+            "id against the Feed."
+            for alias in sorted(unknown_references)
+        )
+
     rows: list[GuidanceRow] = []
     for model_key, routes in rows_by_model.items():
-        if model_key not in offering_by_model:
-            # A Declared Offering. It has no Feed record, so it has no
-            # score. Its capabilities are the operator's own statement, or
-            # empty when the operator stated none: guess neither.
-            declared = declared_by_alias.get(model_key)
+        declared = declared_by_model.get(model_key)
+        # Three sources of a score, in order. An Offering this proxy serves
+        # wins: it is the one the Feed scored AND the one that answers. A
+        # Reference Model is second: the same model, scored on another
+        # provider's Route. Neither exists for a Declared Offering that
+        # names no Reference Model, and its row stays unscored.
+        offerings = offering_by_model.get(model_key)
+        score_source: str | None = SOURCE_FEED
+        if offerings is None:
+            offerings = list(reference_offerings.get(model_key, ()))
+            score_source = SOURCE_REFERENCE if offerings else None
+
+        if not offerings:
+            # Its capabilities are the operator's own statement, or empty
+            # when the operator stated none: guess neither.
             capabilities = declared.capabilities if declared is not None else ()
             rows.append(
                 GuidanceRow(
@@ -548,17 +647,28 @@ def derive(
                     display_name=model_key,
                     score=None,
                     scores={name: None for name in AXES},
-                    routes=tuple(routes),
+                    routes=tuple(sorted(routes, key=_route_sort_key)),
                     capabilities=capabilities,
                     capabilities_are_operator_stated=bool(capabilities),
+                    score_source=None,
                 )
             )
             continue
-        offerings = offering_by_model[model_key]
         scores = {
             name: _best_score(offerings, field_name) for name, field_name in AXES.items()
         }
         first = offerings[0]
+        # The operator's own capability list wins over the Feed's on a
+        # Reference Model row: the operator states what THIS endpoint
+        # serves, and a host can serve one model with tool use disabled.
+        operator_stated = bool(
+            declared is not None
+            and declared.capabilities
+            and score_source == SOURCE_REFERENCE
+        )
+        capabilities = (
+            declared.capabilities if operator_stated else first.capabilities  # type: ignore[union-attr]
+        )
         rows.append(
             GuidanceRow(
                 canonical_model_id=model_key,
@@ -566,7 +676,9 @@ def derive(
                 score=_best_score(offerings, axis_field),
                 scores=scores,
                 routes=tuple(sorted(routes, key=_route_sort_key)),
-                capabilities=first.capabilities,
+                capabilities=capabilities,
+                capabilities_are_operator_stated=operator_stated,
+                score_source=score_source,
             )
         )
 
@@ -637,6 +749,62 @@ def _narrow_to_window(
         f"stating a smaller window plus {unstated} Route(s) stating none. A "
         "Route stating no window is excluded rather than assumed small."
     )
+
+
+def _declared_cost_basis(declared: DeclaredOffering) -> str:
+    """What calling a Declared Offering costs.
+
+    The operator's own statement wins. Without one, the earlier rule
+    stands: `passthrough` when the caller supplies the credential,
+    `unknown` otherwise. `unknown` is the honest default — an agent is
+    told to treat it as spend — but it is wrong about a fixed-rate host,
+    which is why Policy can now say so.
+    """
+    if declared.cost_basis is not None:
+        return declared.cost_basis
+    return PASSTHROUGH if declared.passthrough_auth else UNKNOWN_BASIS
+
+
+def _declared_rates(
+    declared: DeclaredOffering, mirrors: tuple[Offering, ...]
+) -> tuple[float | None, float | None, str | None]:
+    """One Declared Offering's token rates, and where they came from.
+
+    The operator's `pricing` block wins: it describes the endpoint the
+    proxy actually dials. A Reference Model's rate is second, and it is
+    another vendor's price for the same model — useful for ranking the
+    relative burn, never a bill.
+
+    Reads the CHEAPEST paid mirror. Mirrors of one model disagree: on
+    2026-07-28 `openai/gpt-5.6-terra` read 1.25/7.50 through one provider
+    and 2.50/15.00 through another, and the lower pair matched the
+    vendor's own published price. A free mirror is skipped entirely
+    (`_REFERENCE_RATE_PRICING_KIND`): its 0.00 describes a promotion, not
+    the model.
+    """
+    if declared.pricing is not None:
+        return (
+            declared.pricing["input_usd_per_1m_tokens"],
+            declared.pricing["output_usd_per_1m_tokens"],
+            SOURCE_OPERATOR,
+        )
+    priced = [
+        (
+            offering.pricing.get("input_usd_per_1m_tokens"),
+            offering.pricing.get("output_usd_per_1m_tokens"),
+        )
+        for offering in mirrors
+        if offering.pricing_kind == _REFERENCE_RATE_PRICING_KIND
+    ]
+    candidates = [
+        (in_rate, out_rate)
+        for in_rate, out_rate in priced
+        if in_rate is not None and out_rate is not None
+    ]
+    if not candidates:
+        return None, None, None
+    input_rate, output_rate = min(candidates, key=lambda pair: (pair[1], pair[0]))
+    return input_rate, output_rate, SOURCE_REFERENCE
 
 
 def _best_score(offerings: list[Offering], axis_field: str) -> float | None:
@@ -711,9 +879,24 @@ def build_advisory(
 
 
 def _alias_for(policy: Policy, report: PlanReport, offering_id: str) -> str | None:
+    """The Alias for an id the Previous-run record holds.
+
+    A Declared Offering's id IS its Alias: it has no Feed id, so `plan`
+    records it under the Alias itself (CONTEXT.md, "Health Key"). Return it
+    verbatim.
+
+    Deriving one instead ran the naming rule over a finished Alias and
+    produced a name that does not exist. Measured 2026-07-28, when two GDM
+    Aliases were added: the Client Advisory named
+    `claude-claude-gdm-minimax-m3-`. The Advisory's whole purpose is to
+    tell a caller which Alias it may now call, so a mangled name there is
+    worse than no name.
+    """
     alias = report.aliases.get(offering_id)
     if alias is not None:
         return alias
+    if any(d.alias == offering_id for d in policy.declared):
+        return offering_id
     try:
         return naming.alias_for(policy, offering_id)
     except Exception:  # noqa: BLE001 - an Alias we cannot derive is not reportable
@@ -744,6 +927,8 @@ def render_text(guidance: Guidance) -> str:
 
     for index, row in enumerate(guidance.rows, start=1):
         score = f"{row.score:g}" if row.score is not None else "unscored"
+        if row.score_source == SOURCE_REFERENCE:
+            score += " (reference)"
         lines.append(f"{index}. {row.canonical_model_id}  {guidance.axis}={score}")
         lines.append(f"   why: {row.why}")
         for position, route in enumerate(row.routes, start=1):
@@ -752,6 +937,9 @@ def render_text(guidance: Guidance) -> str:
                 f"   {position}. {route.alias}  {route.cost_basis}  "
                 f"{route.provider_id}  {state}"
             )
+            rate = _rate_note(route)
+            if rate:
+                detail += f"  {rate}"
             if route.refills_at is not None:
                 detail += f"  refills {route.refills_at.isoformat()}"
             lines.append(detail)
@@ -759,6 +947,27 @@ def render_text(guidance: Guidance) -> str:
 
     lines.extend(_advisory_lines(guidance.advisory))
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _rate_note(route: Route) -> str:
+    """One Route's token rate, in USD per 1M tokens in/out, or "".
+
+    States the source too. A `flat_rate` Route draws on a window rather
+    than a wallet, and its rate says how FAST — 15.00 per 1M output tokens
+    and 0.28 per 1M drain the same subscription at 54 times the pace. An
+    operator reading a ranked list needs that beside the score, or the
+    strongest model looks free.
+    """
+    if route.input_usd_per_1m_tokens is None or route.output_usd_per_1m_tokens is None:
+        return ""
+    note = (
+        f"{route.input_usd_per_1m_tokens:g}/{route.output_usd_per_1m_tokens:g} per 1M"
+    )
+    if route.rate_is_list_price:
+        note += " (list)"
+    if route.rate_source and route.rate_source != SOURCE_FEED:
+        note += f" [{route.rate_source}]"
+    return note
 
 
 def _advisory_lines(advisory: ClientAdvisory) -> list[str]:
@@ -794,6 +1003,8 @@ def render_markdown(guidance: Guidance) -> str:
 
     for index, row in enumerate(guidance.rows, start=1):
         score = f"{row.score:g}" if row.score is not None else "unscored"
+        if row.score_source == SOURCE_REFERENCE:
+            score += " (reference)"
         lines.append(f"## {index}. `{row.canonical_model_id}` — {guidance.axis} {score}")
         lines.append("")
         # Not `str.capitalize()`: it lowercases every other character, so
@@ -801,14 +1012,15 @@ def render_markdown(guidance: Guidance) -> str:
         # their case.
         lines.append(row.why[:1].upper() + row.why[1:] + ".")
         lines.append("")
-        lines.append("| # | Alias | Cost | Provider | State |")
-        lines.append("| --- | --- | --- | --- | --- |")
+        lines.append("| # | Alias | Cost | Rate per 1M | Provider | State |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
         for position, route in enumerate(row.routes, start=1):
             state = "available" if route.available else (route.reason or "excluded")
             if route.refills_at is not None:
                 state += f" (refills `{route.refills_at.isoformat()}`)"
             lines.append(
                 f"| {position} | `{route.alias}` | {route.cost_basis} | "
+                f"{_rate_note(route) or 'unstated'} | "
                 f"`{route.provider_id}` | {state} |"
             )
         lines.append("")

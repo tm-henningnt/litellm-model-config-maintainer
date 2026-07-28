@@ -290,6 +290,70 @@ declared:
     litellm_params:
       model: "anthropic/example-1m-model"
 
+  # ── Giving a Declared Offering numbers a caller can weigh ──
+  #
+  # The Feed does not publish this route, so it states no score, no rate
+  # and no pricing kind. All three gaps are about the FEED's coverage,
+  # never about the model, and left alone they sort the strongest models
+  # on the proxy last and report them as billable. See ADR 0011.
+  #
+  # `reference_model` names the Canonical Model id the Feed publishes for
+  # the SAME model. The Route then joins that model's Guidance Row and the
+  # row carries the Feed's score, display name and capabilities.
+  #
+  # Read the id off the Feed. Never derive it from the Alias:
+  #
+  #   jq -r '.models[] | select(.id|test("gpt-5.6-sol")) |
+  #     [.id, .canonical_model.id, .quality.coding_score] | @tsv' feed.json
+  #
+  # WARNING: a Reference Model supplies NO limit. A score describes the
+  # model; a limit describes the endpoint. State this endpoint's own
+  # window in `model_info`, from a measurement (ADR 0006). Below, the seat
+  # accepts 350000 tokens where the Feed states 1050000 for the same model
+  # on the vendor's API.
+  #
+  # `cost_basis` is one of free, flat_rate, metered, passthrough, unknown.
+  # Without it a Declared Offering reads `passthrough` when
+  # `passthrough_auth` is set and `unknown` otherwise, and an agent is
+  # told to treat `unknown` as spend. Say `flat_rate` for a subscription
+  # or a fixed-rate host, so a caller stops avoiding capacity already paid
+  # for.
+  #
+  # `pricing` states the token rates, USD per 1,000,000 tokens. Both rates
+  # or neither. It overrides the Reference Model's rates, which belong to
+  # another vendor serving the same model. On a `free` or `flat_rate`
+  # Offering these state the RELATIVE burn on a pool, never an amount
+  # billed: a subscription holds a finite allowance, and one model can
+  # draw on it 50 times faster than another. Omit `pricing` to inherit the
+  # cheapest paid mirror's rate, which is the usual choice for a
+  # subscription seat reaching a public model.
+  - alias: "claude-example-seat-model"
+    reference_model: "example-vendor/example-model"
+    cost_basis: "flat_rate"
+    model_info:
+      max_input_tokens: 350000
+    litellm_params:
+      model: "openai/example-seat-model"
+      api_base: "http://127.0.0.1:4011/v1"
+      api_key: "os.environ/EXAMPLE_SEAT_WORKER_KEY"
+
+  # A private host on a fixed-rate plan. The operator states the rate,
+  # because the plan's rate is not the public mirror's price.
+  - alias: "claude-example-private-host-model"
+    reference_model: "example-vendor/example-model"
+    cost_basis: "flat_rate"
+    pricing:
+      input_usd_per_1m_tokens: 0.25
+      output_usd_per_1m_tokens: 0.50
+    # One credential bills every Offering on this host, so one quota
+    # exhaustion makes the rest worth MEASURING. It Excludes none of them
+    # (ADR 0004), and the credential identifies the pool (ADR 0009).
+    entitlement: shared_pool
+    litellm_params:
+      model: "openai/example-private-host-model"
+      api_base: "https://example-private-host.invalid/api/v1"
+      api_key: "os.environ/EXAMPLE_PRIVATE_HOST_API_KEY"
+
   # A declaration that supersedes a Feed Offering the operator prefers
   # to call directly rather than through the Feed's own routing.
   - alias: "claude-example-superseding-model"

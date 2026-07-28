@@ -18,7 +18,6 @@ test catches the rule's removal, where one was run.
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,7 +25,7 @@ import pytest
 import yaml
 
 from litellm_maintainer.cli import main
-from litellm_maintainer.generate import read_previous_config, write_config
+from litellm_maintainer.generate import write_config
 from litellm_maintainer.safety import (
     MINIMUM_PLAUSIBLE_OFFERING_COUNT,
     SafetyError,

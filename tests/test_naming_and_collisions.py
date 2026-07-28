@@ -39,6 +39,8 @@ from test_translate import (
     CLIENT_FACING_VARIANT_ALIASES,
     derived_variant_aliases,
     DIRECT_CHATGPT_ALIASES_RETIRED,
+    GDM_ALIASES,
+    GDM_VARIANT_ALIASES,
     UNWITHHELD_OPENROUTER_ALIAS,
     HY3_PREVIEW_ALIAS,
     RENAMED_ALIASES,
@@ -208,6 +210,8 @@ def test_every_alias_in_the_frozen_config_is_reproduced_except_the_seven_renamed
     expected_aliases = {RENAMED_ALIASES.get(alias, alias) for alias in frozen_aliases}
     new_aliases = (
         SEAT_ALIASES
+        | GDM_ALIASES
+        | GDM_VARIANT_ALIASES
         | CLIENT_FACING_VARIANT_ALIASES
         | derived_variant_aliases(generated_aliases)
         | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
@@ -221,7 +225,7 @@ def test_every_alias_in_the_frozen_config_is_reproduced_except_the_seven_renamed
     # or the derivation silently stopped.
     derived_variants = derived_variant_aliases(generated_aliases)
     assert derived_variants, "the Generator derived no Client-Facing Variant"
-    assert len(new_aliases) == 17 + len(derived_variants)
+    assert len(new_aliases) == 17 + 4 + 1 + len(derived_variants)
     assert len(denied_aliases) == 9
     assert denied_aliases <= expected_aliases
     assert new_aliases <= generated_aliases

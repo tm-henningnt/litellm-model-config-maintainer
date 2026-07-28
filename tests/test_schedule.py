@@ -11,16 +11,19 @@ spec's "What makes a good test here".
 from __future__ import annotations
 
 import inspect
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import yaml
 
+import litellm_maintainer.cli as cli_module
 import litellm_maintainer.schedule as schedule_module
+from litellm_maintainer.cli import build_parser, main
+from litellm_maintainer.plan import PlanReport, PlanResult
 from litellm_maintainer.policy import Schedule, load_policy
 from litellm_maintainer.reduce import HealthState, OfferingHealth
 from litellm_maintainer.schedule import (
-    Decision,
     build_plist_spec,
     due,
     health_state_age,
@@ -394,12 +397,6 @@ def test_install_never_calls_launchctl_it_only_prints_the_command(tmp_path: Path
 
 
 # --- the `run` command: chaining, --dry-run, and CLI-level install ------
-
-import json
-
-import litellm_maintainer.cli as cli_module
-from litellm_maintainer.cli import build_parser, main
-from litellm_maintainer.plan import PlanReport, PlanResult
 
 
 def _run_policy_raw(*, require_proxy: bool = False) -> dict:

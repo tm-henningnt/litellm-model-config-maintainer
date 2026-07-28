@@ -478,10 +478,11 @@ def test_as_dict_carries_schema_version_and_the_client_advisory_block():
 
     document = guidance.as_dict()
 
-    # Raised to "2" on 2026-07-27 when a Route gained `wide_alias`. Pinned
-    # to a literal rather than to the constant, so a bump has to be
-    # deliberate: a consumer parses against this value.
-    assert document["schema_version"] == "2"
+    # Raised to "2" on 2026-07-27 when a Route gained `wide_alias`, and to
+    # "3" on 2026-07-28 when a row gained `score_source` and a Route gained
+    # `rate_source`. Pinned to a literal rather than to the constant, so a
+    # bump has to be deliberate: a consumer parses against this value.
+    assert document["schema_version"] == "3"
     assert document["client_advisory"]["added_last_run"] == ["claude-a"]
 
 

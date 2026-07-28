@@ -31,17 +31,23 @@ from typing import Any
 from litellm_maintainer import naming
 from litellm_maintainer.feed import Feed
 from litellm_maintainer.plan import PlanReport
-from litellm_maintainer.policy import PER_MODEL, SHARED_POOL, Policy
+from litellm_maintainer.policy import (  # noqa: F401 - re-exported, see below
+    FLAT_RATE,
+    FREE,
+    METERED,
+    PASSTHROUGH,
+    PER_MODEL,
+    SHARED_POOL,
+    UNKNOWN_BASIS,
+    VALID_COST_BASES,
+    Policy,
+)
 from litellm_maintainer.reduce import OfferingHealth
 
-# What using an Offering costs us, derived from the Feed's own pricing
-# kind. These are the terms an orchestrator reasons in: a flat-rate call
-# costs no marginal money but drains a window, a metered call bills.
-FREE = "free"
-FLAT_RATE = "flat_rate"
-METERED = "metered"
-PASSTHROUGH = "passthrough"
-UNKNOWN_BASIS = "unknown"
+# The five cost bases are defined in `litellm_maintainer.policy`, because
+# a Declared Offering states its own basis there. They are re-exported
+# here, where the Entitlement view reads them, so every existing
+# `from litellm_maintainer.entitlements import FLAT_RATE` keeps working.
 
 # The Feed's pricing kind to our cost basis. `subscription_included` is
 # flat rate: `pricing.py` already marks its token rate a list price and

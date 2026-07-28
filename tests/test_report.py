@@ -26,7 +26,6 @@ from litellm_maintainer.report import (
     append_run_log,
     print_status,
     profile_picks,
-    run_log_line,
     status_lines,
 )
 from test_translate import PERSONAL_PLAN_DENIED_OFFERING_IDS
@@ -118,7 +117,7 @@ def test_status_prints_an_excluded_offering_with_its_reason_and_expected_return(
 
     lines = status_lines(policy=policy, health=health, report=report, now=NOW)
 
-    excluded_line = next(l for l in lines if l.strip().startswith("qwencloud-token-plan:glm-5"))
+    excluded_line = next(line for line in lines if line.strip().startswith("qwencloud-token-plan:glm-5"))
     assert "quota_exhausted" in excluded_line
     assert "2026-07-29T21:45:00" in excluded_line
 
@@ -132,7 +131,7 @@ def test_status_says_plainly_when_an_excluded_offering_has_no_expected_return():
 
     lines = status_lines(policy=policy, health=health, report=report, now=NOW)
 
-    excluded_line = next(l for l in lines if l.strip().startswith("groq:some-model"))
+    excluded_line = next(line for line in lines if line.strip().startswith("groq:some-model"))
     assert "no expected return" in excluded_line
     # An empty field is never printed for the missing reset time.
     assert excluded_line.strip().endswith("no expected return")
@@ -482,12 +481,14 @@ def test_offered_counts_and_names_declared_offerings_alongside_discovered(
     assert len(result.report.admitted) + len(
         result.report.client_facing_variants
     ) == entry_count
-    # the operator's pinned number: 74 + 12 ChatGPT worker seats + 3
-    # Client-Facing Variants (CLIENT_FACING_VARIANT_ALIASES) - 9
-    # personal-plan-denied Qwen Token Plan Offerings - 6 retired direct
-    # ChatGPT Aliases (DIRECT_CHATGPT_ALIASES_RETIRED)
+    # the operator's pinned number: 74 + 12 ChatGPT worker seats + 4 GDM
+    # entries (re-enabled 2026-07-28) + 1 hand-declared GDM Client-Facing
+    # Variant + 3 Client-Facing Variants
+    # (CLIENT_FACING_VARIANT_ALIASES) - 9 personal-plan-denied Qwen Token
+    # Plan Offerings - 6 retired direct ChatGPT Aliases
+    # (DIRECT_CHATGPT_ALIASES_RETIRED)
     # + one entry per derived Client-Facing Variant.
-    assert entry_count == 74 + 12 + 3 - 9 - 6 + len(
+    assert entry_count == 74 + 12 + 4 + 1 + 3 - 9 - 6 + len(
         result.report.client_facing_variants
     )
 
@@ -767,7 +768,7 @@ def test_a_gone_offering_is_reported_with_advice_to_remove_it_from_policy():
 
     lines = status_lines(policy=policy, health=health, report=report, now=NOW)
 
-    gone_line = next(l for l in lines if l.strip().startswith("acme:retired-model"))
+    gone_line = next(line for line in lines if line.strip().startswith("acme:retired-model"))
     assert "acme:retired-model" in gone_line
     assert "remove" in gone_line.lower()
     assert "policy" in gone_line.lower()

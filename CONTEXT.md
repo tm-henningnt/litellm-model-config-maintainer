@@ -301,7 +301,8 @@ the model; its Routes name the Aliases. A Discovered Offering's row is
 its Canonical Model, never its Alias, because most Canonical Models
 have several Routes and a flat list of Aliases would repeat one model
 before naming a second. A Declared Offering has no Canonical Model, so
-its row is its Alias and carries no score.
+its row is its Alias and carries no score — unless it names a Reference
+Model, which joins it to that model's row.
 _Avoid_: recommendation, suggestion, pick
 
 **Route**:
@@ -310,6 +311,29 @@ reached, with its Entitlement and its current health. Routes within a
 row are ordered by what they cost, cheapest first, so the order doubles
 as a failover order.
 _Avoid_: option, path, deployment
+
+**Reference Model**:
+The Canonical Model in the Feed that serves the same model as a Declared
+Offering. The operator names it in Policy. The Declared Offering's Route
+then joins that model's Guidance Row, and the row takes the Feed's score,
+display name and capabilities from the Reference Model.
+A Reference Model supplies no limit. A score describes the model, and the
+model is the same; a limit describes the endpoint, and the endpoint is
+not. The ChatGPT seats accept about 350,000 tokens where the Feed states
+1,050,000 for the same model on the vendor's API. See ADR 0006 and ADR
+0011.
+A Reference Model's rate is what another vendor charges. It ranks the
+relative burn; it never states this Route's bill.
+_Avoid_: proxy model, equivalent, alias target
+
+**Source of a figure**:
+Where one number in a guidance answer came from: `feed` (an Offering this
+proxy serves), `reference` (a Reference Model) or `operator` (the operator
+wrote it in Policy). A row states `score_source` and each Route states
+`rate_source`.
+A caller weighs the three differently, so the answer never presents one
+as another.
+_Avoid_: origin, provenance, confidence
 
 **Client Advisory**:
 The part of a guidance answer that describes the drift between the

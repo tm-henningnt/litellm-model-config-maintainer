@@ -36,6 +36,8 @@ from test_translate import (
     CLIENT_FACING_VARIANT_ALIASES,
     derived_variant_aliases,
     DIRECT_CHATGPT_ALIASES_RETIRED,
+    GDM_ALIASES,
+    GDM_VARIANT_ALIASES,
     UNWITHHELD_OPENROUTER_ALIAS,
     HY3_PREVIEW_ALIAS,
     OPENCODE_GO_MOVED_ALIASES,
@@ -131,6 +133,8 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
     frozen = _frozen_entries_by_renamed_alias(frozen_config)
     new_aliases = (
         SEAT_ALIASES
+        | GDM_ALIASES
+        | GDM_VARIANT_ALIASES
         | CLIENT_FACING_VARIANT_ALIASES
         | derived_variant_aliases(generated)
         | {HY3_PREVIEW_ALIAS, UNWITHHELD_OPENROUTER_ALIAS}
@@ -144,7 +148,7 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
     # or the derivation silently stopped.
     derived_variants = derived_variant_aliases(generated)
     assert derived_variants, "the Generator derived no Client-Facing Variant"
-    assert len(new_aliases) == 17 + len(derived_variants)
+    assert len(new_aliases) == 17 + 4 + 1 + len(derived_variants)
     assert len(denied_aliases) == 9
     assert denied_aliases <= set(frozen)
     assert denied_aliases.isdisjoint(new_aliases)
@@ -153,9 +157,10 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
     )
 
     # 6 retired (DIRECT_CHATGPT_ALIASES_RETIRED), 1 re-admitted when its
-    # stale Withheld line was pruned (UNWITHHELD_OPENROUTER_ALIAS).
+    # stale Withheld line was pruned (UNWITHHELD_OPENROUTER_ALIAS), 4
+    # re-enabled on 2026-07-28 (GDM_ALIASES).
     # + the variants the Generator derives from the Feed, counted above.
-    assert len(generated) == 78 + 13 + 3 - 9 - 6 + 1 + len(derived_variants)
+    assert len(generated) == 78 + 13 + 3 - 9 - 6 + 1 + 4 + 1 + len(derived_variants)
     assert new_aliases <= set(generated)
     assert DIRECT_CHATGPT_ALIASES_RETIRED.isdisjoint(set(generated)), (
         "a retired direct chatgpt/ Alias must never reach the Generated Config"
@@ -182,7 +187,11 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
         # from the frozen config. Each must reach the SAME model string
         # as its plain sibling, with no extra `litellm_params` — the
         # suffix is for the client, never for the provider.
-        if alias in CLIENT_FACING_VARIANT_ALIASES or alias in derived_variants:
+        if (
+            alias in CLIENT_FACING_VARIANT_ALIASES
+            or alias in GDM_VARIANT_ALIASES
+            or alias in derived_variants
+        ):
             plain = alias.removesuffix("[1m]")
             assert (
                 generated_entry["litellm_params"] == generated[plain]["litellm_params"]
@@ -194,6 +203,16 @@ def test_the_audited_snapshot_reproduces_the_frozen_config_entry_by_entry(
         # `HY3_PREVIEW_ALIAS`'s docstring in test_translate.py.
         if alias == HY3_PREVIEW_ALIAS:
             assert generated_entry["litellm_params"]["model"] == "openai/hy3-preview"
+            continue
+
+        # Difference 8: the four GDM Aliases. The frozen config holds all
+        # four commented out, so there is no frozen entry to diff against.
+        # Each must dial ai.gdm.se under the generic `openai/` prefix; a
+        # bare model id would misroute the call to OpenAI itself.
+        if alias in GDM_ALIASES:
+            params = generated_entry["litellm_params"]
+            assert params["model"].startswith("openai/")
+            assert params["api_base"] == "https://ai.gdm.se/api/v1"
             continue
 
         # Re-admitted when its stale Withheld line was pruned, so it is

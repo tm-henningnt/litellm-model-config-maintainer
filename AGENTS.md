@@ -2,6 +2,19 @@
 
 Conventions for agent tools working in this repository.
 
+## Lint
+
+```
+ruff check .
+```
+
+The rules are stated in `pyproject.toml`, never inherited from the
+installed ruff's defaults. Ruff 0.15.12 and 0.16.0 disagree by 219
+findings on this tree, so an unstated rule set gates nothing.
+
+Selected: `E`, `F`, `W`. Keep this at zero findings. Adopting another rule
+family is a deliberate sweep — say so in the commit, and do it on its own.
+
 ## Agent skills
 
 ### Issue tracker
