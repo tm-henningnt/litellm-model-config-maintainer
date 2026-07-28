@@ -17,6 +17,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from litellm_maintainer.codexbar import CodexbarIdentity, CodexbarReading, CodexbarWindow
 from litellm_maintainer.entitlements import (
     FLAT_RATE,
     FREE,
@@ -29,6 +30,7 @@ from litellm_maintainer.entitlements import (
     render_text,
 )
 from litellm_maintainer.feed import Feed, parse_feed
+from litellm_maintainer.headroom import HeadroomRecord, HeadroomState
 from litellm_maintainer.plan import PlanReport
 from litellm_maintainer.policy import parse_policy
 from litellm_maintainer.reduce import OfferingHealth
@@ -324,3 +326,312 @@ def test_as_dict_carries_schema_version():
     # yielded before and `declared` now duplicates them. Pinned to a literal
     # rather than to the constant, so a bump has to be deliberate.
     assert document["schema_version"] == "2"
+
+
+# --- Headroom (ticket 04) ----------------------------------------------------
+#
+# `derive`'s `headroom_state` is optional and defaults to `None`, so every
+# test above this line still describes an Entitlement view with no Headroom
+# read at all: `headroom` is `None` for every entry, exactly as before this
+# ticket. These tests cover what changes once a `HeadroomState` is supplied.
+
+# `derive` now publishes a stored record only when Policy still declares its
+# Allowance AND the record's own `source` still matches (defect 2). Every
+# test below that expects a populated `headroom` passes this alongside
+# `_record`'s own default `source`, `f"codexbar:{allowance_id}/"`.
+MAPPED_HEADROOM_SOURCES = {"provider:prov": "codexbar:provider:prov/"}
+
+
+def _record(
+    allowance_id: str,
+    *,
+    primary: CodexbarWindow | None = None,
+    secondary: CodexbarWindow | None = None,
+    tertiary: CodexbarWindow | None = None,
+    updated_at: str | None = "2026-07-26T11:00:00Z",
+    read_at: str = "2026-07-26T11:59:00Z",
+) -> HeadroomRecord:
+    return HeadroomRecord(
+        allowance_id=allowance_id,
+        source=f"codexbar:{allowance_id}/",
+        reading=CodexbarReading(
+            provider="prov",
+            identity=CodexbarIdentity(provider_id="prov", account_email="operator@example.com"),
+            primary=primary,
+            secondary=secondary,
+            tertiary=tertiary,
+            extra_windows=(),
+            updated_at=updated_at,
+            error=None,
+        ),
+        read_at=read_at,
+    )
+
+
+def test_an_allowance_with_no_headroom_record_publishes_no_headroom():
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(providers={"prov": _provider_rule()})
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=HeadroomState()
+    )
+
+    assert view.entitlements[0].headroom is None
+    assert view.entitlements[0].as_dict()["headroom"] is None
+
+
+def test_a_record_with_no_windows_at_all_publishes_no_headroom():
+    # Measured 2026-07-28: OpenRouter and DeepSeek both answer with primary,
+    # secondary and tertiary all null. This must never read as 0% used.
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(providers={"prov": _provider_rule()})
+    report = PlanReport(admitted=("prov:a",))
+    state = HeadroomState(records={"provider:prov": _record("provider:prov")})
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    assert view.entitlements[0].headroom is None
+
+
+def test_a_record_where_every_window_is_void_publishes_no_headroom():
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(
+                    used_percent=100, window_minutes=300, resets_at="2026-07-26T11:30:00Z"
+                ),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(providers={"prov": _provider_rule()})
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    assert view.entitlements[0].headroom is None
+
+
+def test_a_live_binding_window_is_published_on_its_allowance():
+    # ClinePass's own shape (measured 2026-07-28): two 0% windows and one
+    # fully-drawn one. The Allowance must bind on the worst one, 100%, and
+    # never on a named window that happens to read free.
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=0, window_minutes=300, resets_at=None),
+                secondary=CodexbarWindow(used_percent=0, window_minutes=10080, resets_at=None),
+                tertiary=CodexbarWindow(
+                    used_percent=100, window_minutes=43200, resets_at="2026-08-03T10:19:34Z"
+                ),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()}, headroom={"sources": MAPPED_HEADROOM_SOURCES}
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    headroom = view.entitlements[0].headroom
+    assert headroom is not None
+    assert headroom.binding.used_percent == 100
+    assert headroom.binding.resets_at == "2026-08-03T10:19:34Z"
+    # The void-free tertiary window is live in the full window set too.
+    assert headroom.tertiary is not None
+    assert headroom.tertiary.used_percent == 100
+    assert headroom.tertiary.void is False
+
+
+def test_a_void_window_reports_no_used_share_in_the_full_window_set():
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(
+                    used_percent=100, window_minutes=300, resets_at="2026-07-26T11:30:00Z"
+                ),
+                secondary=CodexbarWindow(used_percent=10, window_minutes=10080, resets_at=None),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()}, headroom={"sources": MAPPED_HEADROOM_SOURCES}
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    headroom = view.entitlements[0].headroom
+    assert headroom is not None
+    assert headroom.primary is not None
+    assert headroom.primary.void is True
+    assert headroom.primary.used_percent is None
+    # The Binding Window is the live one: secondary at 10%.
+    assert headroom.binding.used_percent == 10
+
+
+def test_age_is_computed_from_codexbars_own_timestamp_never_ours():
+    # `read_at` (ours) is far newer than `updated_at` (codexbar's). Age
+    # must track codexbar's clock, not ours, per the headroom spec.
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=10, window_minutes=300, resets_at=None),
+                updated_at="2026-07-26T09:00:00Z",
+                read_at="2026-07-26T11:59:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()}, headroom={"sources": MAPPED_HEADROOM_SOURCES}
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    headroom = view.entitlements[0].headroom
+    assert headroom is not None
+    # NOW is 2026-07-26T12:00:00Z; updated_at is 09:00:00Z: 3 hours.
+    assert headroom.age_seconds == 3 * 3600.0
+    assert headroom.updated_at == "2026-07-26T09:00:00Z"
+    assert headroom.read_at == "2026-07-26T11:59:00Z"
+
+
+def test_render_text_shows_the_binding_figure():
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=82, window_minutes=10080, resets_at=None),
+                updated_at="2026-07-26T09:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()}, headroom={"sources": MAPPED_HEADROOM_SOURCES}
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    text = render_text(view)
+
+    assert "headroom: 82%" in text
+
+
+def test_render_markdown_shows_the_binding_figure():
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=82, window_minutes=10080, resets_at=None),
+                updated_at="2026-07-26T09:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()}, headroom={"sources": MAPPED_HEADROOM_SOURCES}
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    markdown = render_markdown(view)
+
+    assert "82%" in markdown
+
+
+def test_render_text_omits_the_headroom_line_when_there_is_none():
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(providers={"prov": _provider_rule()})
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+
+    assert "headroom:" not in render_text(view)
+
+
+# --- Defect 2: a stored Reading must not survive its source leaving Policy -
+
+
+def test_a_record_for_an_allowance_no_longer_declared_publishes_no_headroom():
+    """The operator's real case: Gemini was mapped 2026-07-28 and unmapped
+    2026-07-29 because its figure's meaning was unknown. `refresh_headroom`
+    prunes on its own schedule; `derive` must not trust a stale record in
+    the meantime, whatever `refresh_headroom` has or has not gotten to."""
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=1440, resets_at=None),
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    # No `headroom` block at all: Policy no longer declares this Allowance.
+    policy = _policy(providers={"prov": _provider_rule()})
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    assert view.entitlements[0].headroom is None
+
+
+def test_a_remapped_source_publishes_no_headroom_until_a_fresh_reading_matches():
+    """The stored record's `source` still names the OLD codexbar identity.
+    Policy now points this Allowance at a different one -- a remap, not a
+    removal. The old Reading must not keep publishing under the new name."""
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=1440, resets_at=None),
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        headroom={
+            "sources": {
+                "provider:prov": "codexbar:provider:prov/new-account@example.com"
+            }
+        },
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    assert view.entitlements[0].headroom is None

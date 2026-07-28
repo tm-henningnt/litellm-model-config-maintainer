@@ -81,6 +81,103 @@ litellm-maintainer probe --feed $LITELLM_MAINTAINER_HOME/feed.json --policy $LIT
 
 Add `--provider <provider-id>` to force only one provider.
 
+## Install the headroom-refresh job
+
+You mapped an Allowance to a codexbar source in `headroom.sources`, and
+you want Headroom State to stay current on its own.
+
+```
+litellm-maintainer headroom install --policy $LITELLM_MAINTAINER_HOME/policy.yaml --target-dir ~/Library/LaunchAgents
+```
+
+This writes a SECOND launchd job, separate from the scheduled tick. It
+runs `headroom refresh` on Policy's `headroom.interval_minutes`, 15
+minutes by default. It never runs `run`, and it never blocks the tick
+or the Observation Journal watcher: `headroom refresh` takes Headroom
+State's own lock, never the maintainer lock.
+
+The command prints the file it wrote and a `launchctl` command. Run
+that command yourself to register the job:
+
+```
+launchctl load -w ~/Library/LaunchAgents/no.tallmaker.litellm-maintainer.headroom-refresh.plist
+```
+
+Pass `--env` with the absolute path to your credential file. Without
+it, codexbar may resolve no credential, since launchd runs a job from
+`/`.
+
+When `headroom.sources` is empty, `install` writes no job. If a job
+from an earlier Policy is still on disk, it says so and names the file,
+rather than leaving an orphaned job unmentioned.
+
+Verify the job runs by reading Headroom State's own timestamp after a
+few intervals:
+
+```
+cat $LITELLM_MAINTAINER_HOME/state/headroom.json
+```
+
+`read_at` on each record should advance between reads, with no command
+run by hand.
+
+To remove the job:
+
+```
+litellm-maintainer headroom uninstall --target-dir ~/Library/LaunchAgents
+```
+
+This prints the `launchctl unload` command first, then removes the
+plist file. Run the printed command yourself; `uninstall` never calls
+`launchctl`.
+
+## Fix a rotted Headroom mapping
+
+`doctor` failed a `headroom.*` check, or `guidance`/`entitlements` printed
+a warning that a mapped Allowance's Headroom stopped refreshing.
+
+```
+litellm-maintainer doctor --policy $LITELLM_MAINTAINER_HOME/policy.yaml --env .env.local
+```
+
+Always pass `--env`. Without it every credential reports missing, and
+the real findings hide among the false ones.
+
+Read the failing check's `remedy` line. It names the exact fix:
+
+- `headroom.mapped.<allowance_id>` FAILED, "matches no Reading": codexbar
+  renamed the provider or the account logged out. Run
+  `codexbar --format json` by hand, read the identity it states now, and
+  correct `headroom.sources.<allowance_id>` in Policy.
+- `headroom.mapped.<allowance_id>` FAILED, "matches N Readings": a second
+  account appeared and the key no longer discriminates it from the
+  first. Name the account explicitly:
+  `headroom.sources.<allowance_id>: "codexbar:<providerID>/<accountEmail>"`.
+- `headroom.binary` FAILED: install the binary named in
+  `headroom.command`, or correct that field.
+- `headroom.sub_allowance_window.<alias>` FAILED: codexbar stopped
+  publishing the named window. Run `codexbar --format json`, read this
+  Reading's `extraRateWindows`, and correct `sub_allowance_window` on the
+  Declared Offering.
+- `headroom.refresh_interval` FAILED: you edited
+  `headroom.interval_minutes` and did not re-install the job. Run:
+
+```
+litellm-maintainer headroom install --policy $LITELLM_MAINTAINER_HOME/policy.yaml --target-dir ~/Library/LaunchAgents
+```
+
+Then reload the job with the `launchctl` command `install` prints.
+
+A `guidance` or `entitlements` warning naming a stale Headroom, with no
+matching `doctor` failure, points at the refresh job itself rather than
+the mapping: check that `no.tallmaker.litellm-maintainer.headroom-refresh`
+is loaded (`launchctl list | grep headroom-refresh`), and read
+`state/headroom-refresh.err.log` for what it last reported.
+
+A warning naming an allowance that has "never been refreshed" is
+ordinary right after you first declare it: give the job one interval to
+run, then check again.
+
 ## Read status
 
 You want to see what the Generated Config currently offers, and why

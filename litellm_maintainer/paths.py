@@ -82,6 +82,28 @@ def lock_path(home: Path | None = None) -> Path:
     return instance_home(home) / "state" / "maintainer.lock"
 
 
+def headroom_path(home: Path | None = None) -> Path:
+    """Return the path to Headroom State.
+
+    Written only by `headroom refresh`. See CONTEXT.md, "Headroom
+    State".
+    """
+    return instance_home(home) / "state" / "headroom.json"
+
+
+def headroom_lock_path(home: Path | None = None) -> Path:
+    """Return the path to Headroom State's own lock.
+
+    `headroom refresh` reads, merges and writes Headroom State, so
+    ADR 0002's read-modify-write rule applies here too. This lock is
+    never the maintainer lock at `lock_path`: codexbar takes 21-31
+    seconds to answer, and holding the maintainer lock that long would
+    queue the Observation Journal watcher behind a codexbar sweep. See
+    ADR 0002.
+    """
+    return instance_home(home) / "state" / "headroom.lock"
+
+
 def ensure_instance_dirs(home: Path | None = None) -> None:
     """Create the instance directory tree.
 

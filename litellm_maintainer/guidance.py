@@ -45,6 +45,13 @@ from litellm_maintainer.entitlements import (
 )
 from litellm_maintainer.classify import REASON_QUOTA_EXHAUSTED
 from litellm_maintainer.feed import Feed, Offering
+from litellm_maintainer.headroom import (
+    format_age,
+    format_used_percent,
+    HeadroomState,
+    reading_age_seconds,
+    route_binding_window,
+)
 from litellm_maintainer.notify import PreviousRunState
 from litellm_maintainer.plan import PlanReport
 from litellm_maintainer.policy import DeclaredOffering, Policy
@@ -69,7 +76,10 @@ from litellm_maintainer.reduce import OfferingHealth
 #
 # A purely additive field does NOT bump. `allowance_id` and `fair_use`
 # arrived on 2026-07-28 and this stayed "3", because a consumer that
-# ignores them parses exactly what it parsed before.
+# ignores them parses exactly what it parsed before. `headroom` arrived
+# the same way, on the same day (ticket 05): `null` for a Route whose
+# Allowance has no source, exactly the value every Route published before
+# it existed.
 #
 # The rule matters in one direction especially: a downstream client pins
 # major 3 and fails loudly on anything else, so a bump it was not told
@@ -116,6 +126,16 @@ SOURCE_FEED = "feed"
 SOURCE_REFERENCE = "reference"
 SOURCE_OPERATOR = "operator"
 
+# Why a Route is not `recommendable`. A caller reads this to tell a fact
+# from a report: an observed refusal names `NOT_RECOMMENDED_EXHAUSTED`,
+# a Reading through a mapping that can rot names
+# `NOT_RECOMMENDED_HEADROOM`, and an Excluded Offering names
+# `NOT_RECOMMENDED_HEALTH`. See ADR 0010, the headroom spec (decision 7
+# in ticket 08's issue), and CONTEXT.md, "Exhausted".
+NOT_RECOMMENDED_EXHAUSTED = "exhausted"
+NOT_RECOMMENDED_HEADROOM = "headroom"
+NOT_RECOMMENDED_HEALTH = "health"
+
 # The pricing kind a Reference Model's rate may be read from. A free
 # mirror states 0.00, which describes that mirror's promotion rather than
 # the model's rate, so reading it would report every model with a free
@@ -125,6 +145,43 @@ _REFERENCE_RATE_PRICING_KIND = "paid"
 
 class GuidanceError(ValueError):
     """A caller asked for something this module cannot answer."""
+
+
+@dataclass(frozen=True)
+class RouteHeadroom:
+    """A Route's Binding Window figure, and nothing beneath it.
+
+    Built by `_route_headroom` from `HeadroomState` and the shared
+    derivation in `litellm_maintainer.headroom` (`route_binding_window`,
+    `reading_age_seconds`) — never a second copy of either. `entitlements`
+    publishes the full window set for the same Allowance; a Route
+    publishes only the number that binds, because an agent reads the Route
+    it is about to dispatch to and nothing else (headroom spec, decision
+    11; CONTEXT.md, "Binding Window").
+
+    `used_percent` is the WORSE of the parent Allowance's own figure and
+    this Route's Sub-allowance's figure, where one is named (headroom
+    spec, decision 12). Two Routes sharing one Allowance can therefore
+    carry different figures: a fable Route reads its own drained window
+    while a sibling Route on the same Allowance still reads the parent's.
+
+    `age_seconds` is computed from the Reading's OWN timestamp, never from
+    when we last read Headroom State — the same rule `entitlements`
+    follows, for the same reason: codexbar polls on its own schedule.
+    """
+
+    used_percent: float
+    window_minutes: float | None
+    resets_at: str | None
+    age_seconds: float | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "used_percent": self.used_percent,
+            "window_minutes": self.window_minutes,
+            "resets_at": self.resets_at,
+            "age_seconds": self.age_seconds,
+        }
 
 
 @dataclass(frozen=True)
@@ -159,6 +216,32 @@ class Route:
     # Route still sorts by its cost basis and a caller filters on this
     # field. See ADR 0012.
     fair_use: bool = False
+    # This Route's Binding Window figure, or `None`. `None` covers every
+    # case that must never read as free capacity: Policy names no
+    # `headroom_source` for this Allowance, no Reading has been captured
+    # yet, or every window in the Reading is void. See ADR 0013 and the
+    # headroom spec, decisions 2, 8 and 11. It does NOT change this
+    # Route's rank or `recommendable` — demotion is a later ticket.
+    #
+    # For a Route on a declared Sub-allowance, this is the WORSE of the
+    # parent Allowance's figure and the Sub-allowance's own window — never
+    # the parent's figure alone. A sibling Route on the same Allowance that
+    # names no Sub-allowance is unaffected (headroom spec, decision 12).
+    headroom: RouteHeadroom | None = None
+    # Whether this Route's Binding Window reads 100% AND Policy's
+    # `headroom.demote_at_full` is `True`. `False` by default, and it
+    # stays `False` whenever the flag is off or `headroom` is `None` --
+    # a void or absent Reading never demotes (headroom spec, decision
+    # 7). Computed once in `derive`, from `_route_headroom`'s own
+    # output, never from a second read of Headroom State.
+    #
+    # This field can only ever turn `recommendable` from `True` to
+    # `False`; nothing here can turn it back. That is how "a Headroom
+    # may demote a Route, it may never un-demote one" (headroom spec,
+    # decision 8) holds without a second rule: an observed exhaustion
+    # keeps demoting a Route regardless of what a later Reading says,
+    # because `recommendable` is a plain AND of every demoting fact.
+    demoted_by_headroom: bool = False
     input_usd_per_1m_tokens: float | None = None
     output_usd_per_1m_tokens: float | None = None
     # Where the two rates above came from: `SOURCE_FEED`,
@@ -196,13 +279,53 @@ class Route:
     def recommendable(self) -> bool:
         """Whether this Route may be handed to a caller as the answer.
 
-        Available AND not exhausted. Excluding an exhausted Route from
-        the config instead would give the caller "model not found" in
-        place of the provider's own "your quota resets at 09:00", and
-        for a Passthrough Auth Offering nothing could ever clear it: no
-        Probe is possible, so only the clock can.
+        Available AND not exhausted AND not demoted by a Headroom.
+        Excluding an exhausted Route from the config instead would give
+        the caller "model not found" in place of the provider's own
+        "your quota resets at 09:00", and for a Passthrough Auth
+        Offering nothing could ever clear it: no Probe is possible, so
+        only the clock can.
+
+        `demoted_by_headroom` is `False` by default and stays `False`
+        with `headroom.demote_at_full` off, so this reads exactly as it
+        did before ticket 08 in every Policy that has not opted in.
         """
-        return self.available and not self.exhausted
+        return self.available and not self.exhausted and not self.demoted_by_headroom
+
+    @property
+    def not_recommended_because(self) -> str | None:
+        """Which fact makes this Route not `recommendable`, or `None`.
+
+        `None` when the Route is recommendable. Otherwise the first of
+        three causes that applies, in this order:
+
+        `NOT_RECOMMENDED_HEALTH` -- the Offering is Excluded, so it is
+        not `available`. This is a fact about the Offering itself, not
+        about the calling client's own allowance.
+
+        `NOT_RECOMMENDED_EXHAUSTED` -- a recorded quota exhaustion has
+        not cleared (ADR 0010). This is a measured refusal: the
+        maintainer called this Offering and was told no.
+
+        `NOT_RECOMMENDED_HEADROOM` -- `headroom.demote_at_full` is on
+        and this Route's Binding Window reads 100%. This is a REPORT,
+        not a measurement: it travels through a hand-written Policy
+        mapping and a source that documents no contract, and either can
+        rot. An operator debugging why a Route stopped being
+        recommended reads this field to tell the two apart without
+        opening Health State by hand.
+
+        Checked in this order because a fact always outranks a report:
+        an Excluded or exhausted Route names its own cause even when a
+        Headroom also reads 100% for it.
+        """
+        if self.recommendable:
+            return None
+        if not self.available:
+            return NOT_RECOMMENDED_HEALTH
+        if self.exhausted:
+            return NOT_RECOMMENDED_EXHAUSTED
+        return NOT_RECOMMENDED_HEADROOM
 
     @property
     def rate_is_list_price(self) -> bool:
@@ -222,6 +345,7 @@ class Route:
             "cost_basis": self.cost_basis,
             "allowance_id": self.allowance_id,
             "fair_use": self.fair_use,
+            "headroom": self.headroom.as_dict() if self.headroom else None,
             "entitlement": self.entitlement,
             "available": self.available,
             "rate_is_list_price": self.rate_is_list_price,
@@ -235,6 +359,7 @@ class Route:
             "refills_at": self.refills_at.isoformat() if self.refills_at else None,
             "exhausted": self.exhausted,
             "recommendable": self.recommendable,
+            "not_recommended_because": self.not_recommended_because,
         }
 
 
@@ -456,6 +581,90 @@ def route_is_exhausted(
     return (now - record.last_attempt_at) < timedelta(hours=maximum_staleness_hours)
 
 
+def _route_headroom(
+    headroom_state: HeadroomState | None,
+    allowance_id: str | None,
+    *,
+    headroom_sources: dict[str, str],
+    now: datetime,
+    maximum_staleness_hours: float,
+    sub_allowance_window_id: str | None = None,
+) -> RouteHeadroom | None:
+    """The Binding Window figure for one Route, or `None`.
+
+    Reuses `route_binding_window` and `reading_age_seconds` from
+    `litellm_maintainer.headroom` — the same derivation `entitlements`
+    reads for the parent figure, never a second copy of it.
+
+    `sub_allowance_window_id` names the codexbar `extraRateWindows` id
+    that measures THIS Route's own Sub-allowance, or `None` for an
+    ordinary Route. Passing it makes this Route bind on the WORSE of its
+    Allowance's own windows and that extra window (headroom spec,
+    decision 12; CONTEXT.md, "Sub-allowance"): a sibling Route on the
+    same Allowance that names no Sub-allowance is unaffected, because
+    `route_binding_window` reads the extra window for this call alone.
+
+    `headroom_sources` is Policy's own `headroom.sources` map, read
+    fresh here rather than trusted from the stored record: a record
+    survives on disk until the next `headroom refresh` prunes it, so a
+    Reading whose Allowance Policy already unmapped -- or remapped to a
+    different codexbar identity -- would otherwise still publish and
+    still demote. `None` unless BOTH the Allowance is still declared AND
+    the stored record's own `source` still equals what Policy currently
+    states for it (headroom spec, decision 2).
+
+    `None` covers every other case that must read as unknown, never as
+    free capacity (headroom spec, decision 2): no Headroom State was
+    read at all, this Route names no Allowance, or the stored Reading
+    has no live window left.
+    """
+    if headroom_state is None or allowance_id is None:
+        return None
+    declared_source = headroom_sources.get(allowance_id)
+    if declared_source is None:
+        return None
+    record = headroom_state.records.get(allowance_id)
+    if record is None or record.source != declared_source:
+        return None
+    binding = route_binding_window(
+        record.reading,
+        sub_allowance_window_id=sub_allowance_window_id,
+        now=now,
+        maximum_staleness_hours=maximum_staleness_hours,
+    )
+    if binding is None:
+        return None
+    return RouteHeadroom(
+        used_percent=binding.used_percent,
+        window_minutes=binding.window_minutes,
+        resets_at=binding.resets_at,
+        age_seconds=reading_age_seconds(record.reading, now=now),
+    )
+
+
+# The figure a Binding Window reads at full draw. There is no warn band:
+# the line is drawn only where the provider draws it (headroom spec,
+# decision 7 in ticket 08's issue). A caller reads the used share below
+# 100% and sets its own bar.
+_FULLY_DRAWN_PERCENT = 100
+
+
+def _demoted_by_headroom(headroom: RouteHeadroom | None, *, demote_at_full: bool) -> bool:
+    """Whether a Route's Binding Window demotes it, under ticket 08's flag.
+
+    `False` whenever `demote_at_full` is off -- the default -- so a
+    Policy that has not opted in gets exactly the answer it always got.
+
+    `False` too when `headroom` is `None`: a void or absent Reading
+    demotes nothing (headroom spec, decision 7). Only a live Binding
+    Window reading exactly `_FULLY_DRAWN_PERCENT` demotes, because there
+    is no warn band -- the line sits only where the provider draws it.
+    """
+    if not demote_at_full or headroom is None:
+        return False
+    return headroom.used_percent >= _FULLY_DRAWN_PERCENT
+
+
 def _score(offering: Offering, axis_field: str) -> float | None:
     value = offering.quality.get(axis_field)
     return float(value) if isinstance(value, (int, float)) else None
@@ -498,12 +707,19 @@ def derive(
     limit: int | None = None,
     min_context: int | None = None,
     warnings: tuple[str, ...] = (),
+    headroom_state: HeadroomState | None = None,
 ) -> Guidance:
     """Build the ranked answer. Pure: reads values, returns a value.
 
     Raise `GuidanceError` when `axis` or `prefer` names something this
     module cannot answer, rather than quietly answering a different
     question.
+
+    `headroom_state` is `None` by default, so a caller that has not read
+    Headroom State yet gets exactly the answer it always got: every
+    Route's `headroom` reads `None`. Each Route's figure is built once
+    here, from that Route's own Allowance id, `now`, and Policy's
+    `schedule.maximum_staleness_hours` — see `_route_headroom`.
     """
     if axis not in AXES:
         raise GuidanceError(
@@ -574,6 +790,14 @@ def derive(
         record = health.get(offering_id)
         rule = policy.providers.get(offering.provider_id)
         model_key = (offering.raw.get("canonical_model") or {}).get("id") or offering_id
+        allowance_id = allowance_id_for_provider(offering.provider_id)
+        route_headroom = _route_headroom(
+            headroom_state,
+            allowance_id,
+            headroom_sources=policy.headroom.sources,
+            now=now,
+            maximum_staleness_hours=staleness_hours,
+        )
 
         rows_by_model.setdefault(model_key, []).append(
             Route(
@@ -588,11 +812,15 @@ def derive(
                     if rule is not None and rule.cost_basis is not None
                     else cost_basis_for_pricing_kind(offering.pricing_kind)
                 ),
-                allowance_id=allowance_id_for_provider(offering.provider_id),
+                allowance_id=allowance_id,
                 # The Feed states no fair-use clause for any Offering, and
                 # absence must not read as a claim either way. `False` is the
                 # operator's default too, so both kinds agree.
                 fair_use=False,
+                headroom=route_headroom,
+                demoted_by_headroom=_demoted_by_headroom(
+                    route_headroom, demote_at_full=policy.headroom.demote_at_full
+                ),
                 available=available,
                 entitlement=rule.entitlement if rule is not None else "per_model",
                 input_usd_per_1m_tokens=offering.pricing.get("input_usd_per_1m_tokens"),
@@ -654,14 +882,27 @@ def derive(
         # the mirror's window belongs to the mirror's endpoint (ADR 0006).
         stated = declared.model_info or {}
         input_rate, output_rate, rate_source = _declared_rates(declared, mirrors)
+        declared_allowance_id = allowance_id_for_declared(declared)
+        declared_route_headroom = _route_headroom(
+            headroom_state,
+            declared_allowance_id,
+            headroom_sources=policy.headroom.sources,
+            now=now,
+            maximum_staleness_hours=staleness_hours,
+            sub_allowance_window_id=declared.sub_allowance_window,
+        )
         rows_by_model.setdefault(model_key, []).append(
             Route(
                 alias=declared.alias,
                 offering_id=declared.alias,
                 provider_id=DECLARED_PROVIDER,
                 cost_basis=_declared_cost_basis(declared),
-                allowance_id=allowance_id_for_declared(declared),
+                allowance_id=declared_allowance_id,
                 fair_use=declared.fair_use,
+                headroom=declared_route_headroom,
+                demoted_by_headroom=_demoted_by_headroom(
+                    declared_route_headroom, demote_at_full=policy.headroom.demote_at_full
+                ),
                 available=declared.alias in report.admitted,
                 entitlement="declared",
                 input_usd_per_1m_tokens=input_rate,
@@ -997,7 +1238,7 @@ def render_text(guidance: Guidance) -> str:
         lines.append(f"{index}. {row.canonical_model_id}  {guidance.axis}={score}")
         lines.append(f"   why: {row.why}")
         for position, route in enumerate(row.routes, start=1):
-            state = "available" if route.available else (route.reason or "excluded")
+            state = _route_state(route)
             basis = route.cost_basis
             if route.fair_use:
                 basis += " (fair use)"
@@ -1010,11 +1251,55 @@ def render_text(guidance: Guidance) -> str:
                 detail += f"  {rate}"
             if route.refills_at is not None:
                 detail += f"  refills {route.refills_at.isoformat()}"
+            detail += _route_headroom_note(route.headroom)
             lines.append(detail)
         lines.append("")
 
     lines.extend(_advisory_lines(guidance.advisory))
     return "\n".join(lines).rstrip() + "\n"
+
+
+
+def _route_state(route: Route) -> str:
+    """The State column for one Route: available, excluded, or demoted.
+
+    Reads `route.available` first, then `route.recommendable` — never
+    `available` alone. A Route `demoted_by_headroom` stays `available`:
+    it is still in the Generated Config, only not recommended. Reporting
+    `available` for it made a headroom demotion visible in JSON's
+    `recommendable` field and invisible everywhere a human actually
+    reads: `render_text` and `render_markdown` both said "available" for
+    a Route `guidance` had already stopped recommending.
+    """
+    if not route.available:
+        return route.reason or "excluded"
+    if not route.recommendable:
+        return f"available, not recommended ({route.not_recommended_because})"
+    return "available"
+
+
+def _route_headroom_note(headroom: RouteHeadroom | None) -> str:
+    """One Route's Binding Window figure, or "" when there is none.
+
+    Absence — no Headroom source, no Reading, or every window void — must
+    never render as a healthy figure, so this prints nothing at all
+    rather than "0%" or a dash a reader could mistake for "plenty left"
+    (headroom spec, decision 2).
+    """
+    if headroom is None:
+        return ""
+    window = f" ({headroom.window_minutes:.0f} min)" if headroom.window_minutes else ""
+    resets = f", resets {headroom.resets_at}" if headroom.resets_at else ""
+    percent = format_used_percent(headroom.used_percent)
+    return f"  headroom {percent}{window}{resets} — {format_age(headroom.age_seconds)}"
+
+
+def _route_headroom_cell(headroom: RouteHeadroom | None) -> str:
+    """The Markdown table cell for one Route's Binding Window figure."""
+    if headroom is None:
+        return "—"
+    percent = format_used_percent(headroom.used_percent)
+    return f"{percent} ({format_age(headroom.age_seconds)})"
 
 
 def _rate_note(route: Route) -> str:
@@ -1080,10 +1365,10 @@ def render_markdown(guidance: Guidance) -> str:
         # their case.
         lines.append(row.why[:1].upper() + row.why[1:] + ".")
         lines.append("")
-        lines.append("| # | Alias | Cost | Rate per 1M | Allowance | State |")
-        lines.append("| --- | --- | --- | --- | --- | --- |")
+        lines.append("| # | Alias | Cost | Rate per 1M | Allowance | State | Headroom |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
         for position, route in enumerate(row.routes, start=1):
-            state = "available" if route.available else (route.reason or "excluded")
+            state = _route_state(route)
             if route.refills_at is not None:
                 state += f" (refills `{route.refills_at.isoformat()}`)"
             basis = route.cost_basis
@@ -1092,7 +1377,8 @@ def render_markdown(guidance: Guidance) -> str:
             lines.append(
                 f"| {position} | `{route.alias}` | {basis} | "
                 f"{_rate_note(route) or 'unstated'} | "
-                f"`{route.allowance_id or route.provider_id}` | {state} |"
+                f"`{route.allowance_id or route.provider_id}` | {state} | "
+                f"{_route_headroom_cell(route.headroom)} |"
             )
         lines.append("")
 

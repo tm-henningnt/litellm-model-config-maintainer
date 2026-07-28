@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from litellm_maintainer.codexbar import CodexbarExtraWindow, CodexbarIdentity, CodexbarReading, CodexbarWindow
 from litellm_maintainer.doctor import Diagnosis, diagnose, render_text
 from litellm_maintainer.feed import parse_feed
 from litellm_maintainer.litellm_patches import REQUIRED_PATCHES, inspect_patches
@@ -472,3 +473,298 @@ def test_a_launchagents_directory_that_cannot_be_read_does_not_fail_the_tick_che
 
     assert check.ok is True
     assert "not checked" in check.detail
+
+
+# --- Ticket 07: a rotted Headroom mapping is a named finding ----------------
+#
+# Every part of the Headroom capability degrades to the same symptom: no
+# Headroom. These tests cover the five conditions the ticket names, plus
+# the two states doctor must never confuse: a healthy machine that declares
+# no source at all (silence, no finding, no warning), and a healthy machine
+# that declares one (every check passes, `diagnose` still exits 0).
+
+
+def _reading(
+    *,
+    provider_id: str = "claude",
+    account_email: str | None = None,
+    extra_windows: tuple[CodexbarExtraWindow, ...] = (),
+) -> CodexbarReading:
+    return CodexbarReading(
+        provider=provider_id,
+        identity=CodexbarIdentity(provider_id=provider_id, account_email=account_email),
+        primary=CodexbarWindow(used_percent=10, window_minutes=300, resets_at=None),
+        secondary=None,
+        tertiary=None,
+        extra_windows=extra_windows,
+        updated_at="2026-07-28T20:52:00Z",
+        error=None,
+    )
+
+
+def _policy_with_headroom(**headroom_overrides):
+    headroom = {"sources": {"provider:claude": "codexbar:claude/"}}
+    headroom.update(headroom_overrides)
+    return parse_policy(_policy_raw(headroom=headroom))
+
+
+def test_a_declared_source_matching_no_reading_fails():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(provider_id="claude2"),)
+
+    check = _check(diagnose(**kwargs), "headroom.mapped.provider:claude")[0]
+
+    assert check.ok is False
+    assert "matches no Reading" in check.detail
+    assert check.remedy is not None
+
+
+def test_a_declared_source_matching_several_readings_fails():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (
+        _reading(provider_id="claude", account_email=None),
+        _reading(provider_id="claude", account_email=None),
+    )
+
+    check = _check(diagnose(**kwargs), "headroom.mapped.provider:claude")[0]
+
+    assert check.ok is False
+    assert "matches 2 Readings" in check.detail
+
+
+def test_a_declared_source_matching_exactly_one_reading_passes():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(),)
+
+    check = _check(diagnose(**kwargs), "headroom.mapped.provider:claude")[0]
+
+    assert check.ok is True
+
+
+def test_no_headroom_readings_produces_no_mapping_checks():
+    """`headroom_readings=None` means the caller could not measure: no
+    binary, no source, or a failed run. A check that cannot measure must
+    not fail."""
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = None
+
+    assert _check(diagnose(**kwargs), "headroom.mapped.") == []
+
+
+# --- Defect 4: a failed codexbar run is its own failed Check ----------------
+#
+# Before this fix, `_headroom_readings` returned `None` for a binary that
+# ran and failed (non-zero exit, a timeout, output its parser could not
+# read) exactly the same as for "Policy declares no source" or "the binary
+# is missing". `_headroom_mapping_checks` then emitted nothing, and
+# `doctor` exited 0 while codexbar failed on every real invocation --
+# though this module's own header comment claimed every such case "already
+# produces its own Check".
+
+
+def test_a_failed_codexbar_run_produces_its_own_failed_check():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = None
+    kwargs["headroom_run_error"] = "codexbar exited 1: rate limited"
+
+    check = _check(diagnose(**kwargs), "headroom.readings")[0]
+
+    assert check.ok is False
+    assert "rate limited" in check.detail
+    assert check.remedy is not None
+    assert diagnose(**kwargs).ok is False
+
+
+def test_a_successful_run_raises_no_readings_check():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(),)
+    kwargs["headroom_run_error"] = None
+
+    assert _check(diagnose(**kwargs), "headroom.readings") == []
+
+
+def test_a_machine_declaring_no_source_raises_no_readings_check_even_given_an_error():
+    """The capability-off rule wins regardless: a machine declaring no
+    `headroom.sources` produces NO check at all, even if a caller passed
+    an error string through by mistake."""
+    policy = parse_policy(_policy_raw())
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = None
+    kwargs["headroom_run_error"] = "codexbar exited 1"
+
+    assert _check(diagnose(**kwargs), "headroom.readings") == []
+
+
+def test_the_binary_missing_from_the_path_fails():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_binary_present"] = False
+
+    check = _check(diagnose(**kwargs), "headroom.binary")[0]
+
+    assert check.ok is False
+    assert "codexbar" in check.detail
+    assert check.remedy is not None
+
+
+def test_the_binary_on_the_path_passes():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_binary_present"] = True
+
+    check = _check(diagnose(**kwargs), "headroom.binary")[0]
+
+    assert check.ok is True
+
+
+def _declared_sub_allowance(window_id: str | None) -> list[dict]:
+    return [
+        {
+            "alias": "claude-fable-5",
+            "litellm_params": {"model": "anthropic/claude-fable-5"},
+            "sub_allowance": True,
+            "entitlement_pool": "claude-subscription",
+            "sub_allowance_window": window_id,
+        }
+    ]
+
+
+def test_a_sub_allowance_window_id_no_reading_publishes_fails():
+    policy = parse_policy(
+        _policy_raw(
+            headroom={"sources": {"pool:claude-subscription": "codexbar:claude/"}},
+            declared=_declared_sub_allowance("claude-weekly-scoped-fable"),
+        )
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(extra_windows=()),)
+
+    check = _check(diagnose(**kwargs), "headroom.sub_allowance_window.claude-fable-5")[0]
+
+    assert check.ok is False
+    assert "claude-weekly-scoped-fable" in check.detail
+    assert check.remedy is not None
+
+
+def test_a_sub_allowance_window_id_still_published_passes():
+    policy = parse_policy(
+        _policy_raw(
+            headroom={"sources": {"pool:claude-subscription": "codexbar:claude/"}},
+            declared=_declared_sub_allowance("claude-weekly-scoped-fable"),
+        )
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (
+        _reading(
+            extra_windows=(
+                CodexbarExtraWindow(
+                    id="claude-weekly-scoped-fable",
+                    title="Fable only",
+                    window=CodexbarWindow(used_percent=59, window_minutes=10080, resets_at=None),
+                ),
+            )
+        ),
+    )
+
+    check = _check(diagnose(**kwargs), "headroom.sub_allowance_window.claude-fable-5")[0]
+
+    assert check.ok is True
+
+
+def test_no_sub_allowance_window_declared_produces_no_such_check():
+    policy = parse_policy(
+        _policy_raw(
+            headroom={"sources": {"provider:claude": "codexbar:claude/"}},
+            declared=[
+                {"alias": "claude-plain", "litellm_params": {"model": "anthropic/claude-plain"}}
+            ],
+        )
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(),)
+
+    assert _check(diagnose(**kwargs), "headroom.sub_allowance_window") == []
+
+
+def test_an_installed_refresh_job_with_a_mismatched_interval_fails():
+    policy = _policy_with_headroom(interval_minutes=15)
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_installed_interval_seconds"] = 3600  # baked at 60 minutes
+    kwargs["headroom_plist_path"] = "/tmp/headroom.plist"
+
+    check = _check(diagnose(**kwargs), "headroom.refresh_interval")[0]
+
+    assert check.ok is False
+    assert "15" in check.detail
+    assert check.remedy is not None
+    assert "install" in check.remedy
+
+
+def test_an_installed_refresh_job_with_a_matching_interval_passes():
+    policy = _policy_with_headroom(interval_minutes=15)
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_installed_interval_seconds"] = 900
+    kwargs["headroom_plist_path"] = "/tmp/headroom.plist"
+
+    check = _check(diagnose(**kwargs), "headroom.refresh_interval")[0]
+
+    assert check.ok is True
+
+
+def test_no_installed_interval_reads_as_not_checked_not_failed():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_installed_interval_seconds"] = None
+
+    check = _check(diagnose(**kwargs), "headroom.refresh_interval")[0]
+
+    assert check.ok is True
+    assert "not checked" in check.detail
+
+
+def test_a_healthy_machine_with_no_headroom_sources_raises_no_finding_and_no_warning():
+    """Silence is the correct output for a capability that is switched off."""
+    policy = parse_policy(_policy_raw())
+    feed = parse_feed(_feed_raw())
+    diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
+
+    assert not [c for c in diagnosis.checks if c.name.startswith("headroom.")]
+    assert diagnosis.ok is True
+
+
+def test_a_healthy_machine_with_headroom_mapped_still_exits_ok():
+    policy = _policy_with_headroom(interval_minutes=15)
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(),)
+    kwargs["headroom_binary_present"] = True
+    kwargs["headroom_installed_interval_seconds"] = 900
+    kwargs["headroom_plist_path"] = "/tmp/headroom.plist"
+
+    diagnosis = diagnose(**kwargs)
+
+    assert diagnosis.ok is True
+    headroom_checks = [c for c in diagnosis.checks if c.name.startswith("headroom.")]
+    assert headroom_checks
+    assert all(c.ok for c in headroom_checks)

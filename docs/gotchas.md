@@ -667,3 +667,93 @@ Fail-open is what kept this from being serious. All 36 entries were
 `inconclusive`, so none of them changed Health State (ADR 0008). Under
 `classify`'s fail-closed default the first tick would have Excluded 36
 Aliases.
+
+## A rotted Headroom mapping looks exactly like an unmapped Allowance
+
+Every part of the Headroom capability degrades to one symptom: no
+Headroom. `guidance` and `entitlements` publish `headroom: null` for an
+Allowance nobody mapped, and for one whose mapping just broke. The two
+states read the same, and most Allowances here are the first kind. A
+break is invisible unless something names it.
+
+`doctor` names it, in five separate checks:
+
+1. A declared `headroom.sources` entry that matches no Reading codexbar
+   publishes right now. codexbar renamed a provider, or the account
+   logged out.
+2. A declared source that matches SEVERAL Readings. The key stopped
+   discriminating one account from another — the exact failure ADR 0009
+   and the headroom spec's decision 4 refuse to paper over.
+3. Policy's `headroom.command` binary is not on the PATH.
+4. A declared `sub_allowance_window` id no Reading publishes any more.
+   Measured 2026-07-28: codexbar's own shape moved inside one capture
+   session. At 18:48Z the Claude Reading carried an extra window,
+   `claude-weekly-scoped-all-model`, at 82%, beside
+   `claude-weekly-scoped-fable` at 59%. At 20:52Z it carried only the
+   fable window; the all-model figure had moved into `secondary`. A
+   declared window id can stop being published with no other symptom at
+   all.
+5. An installed refresh job whose `StartInterval` no longer matches
+   Policy's `headroom.interval_minutes`. The job bakes its interval into
+   the plist at install time, because it has no gate of its own to
+   re-read Policy against on every tick (unlike the scheduled tick, whose
+   `due` reads Policy fresh every run). An operator who edits the
+   interval and does not run `headroom install` again keeps the old
+   cadence, silently, forever.
+
+Checks 1, 2 and 4 need a LIVE reading from codexbar, not Headroom State
+on disk. `headroom refresh` keeps a stale Reading under its Allowance
+FOREVER once one match ever succeeded — a provider that starts erroring,
+or that codexbar renamed, never removes its old record, so the file on
+disk cannot tell "still matching" from "matched once, months ago". Only
+asking codexbar again can say a mapping stopped working right now. This
+is the one case `doctor` makes a second network call for, beside the
+proxy check it has always made; it makes this one only when Policy
+declares a `headroom` source at all.
+
+Two failures must never be confused with each other, and both `doctor`
+and the `warnings` array on `guidance`/`entitlements` keep them apart.
+A window past its own `resets_at` is VOID: the quota refilled, the
+figure describes a period that ended, and this is normal, self-correcting
+behaviour that needs no warning at all. A Reading whose OWN copy time
+(`read_at`, ours, never codexbar's `updatedAt`) has not moved in several
+refresh intervals is STALE: the refresh job stopped, or codexbar has
+been erroring for this provider on every run since. Reporting the first
+as the second trains an operator to ignore a real warning; reporting the
+second as the first hides a dead job behind "the quota must have
+refilled".
+
+A machine that declares no `headroom.sources` at all raises none of this:
+no finding, no warning, no extra network call. Silence is the correct
+state for a capability that is switched off.
+
+## A readable Headroom figure is not a mappable one
+
+`doctor` can tell you a mapping broke. Nothing can tell you a mapping was
+wrong from the start.
+
+Measured 2026-07-29. `codexbar` read `gemini` on an account that had spent
+no Gemini at all, and stated `usedPercent: 100` on one 1440-minute window,
+with the epoch as that window's reset. Two more windows of the same length
+read 0, and their resets were the read time plus the window — a figure
+`codexbar` computed, not one Google stated. On the SAME Google account,
+`antigravity` read 0 everywhere, with real resets and named extra windows.
+
+`codexbar --help` documents no meaning for `primary`, `secondary` and
+`tertiary`. Each provider fills them as it likes. So that 100 may count
+what was spent, what is left, or a free-tier cap the tool could not read.
+
+A Headroom states what an Allowance has SPENT. Map that provider and the
+proxy states the number in the Headroom's vocabulary, which the provider
+may not share. The Reading parses, the shape check passes, every `doctor`
+check reports OK, and the figure is still wrong. No check can catch this,
+because nothing is broken.
+
+**Confirm what a figure counts before you map its provider.** Compare an
+Allowance you have genuinely drawn on against one you have not touched.
+Check the figure moves the way its name says. Where you cannot tell, leave
+it unmapped: an Allowance with no Headroom states nothing, and nothing is
+the correct answer.
+
+Gemini is unmapped in `policy.example.yaml` for this reason, with the
+measurement recorded beside it.

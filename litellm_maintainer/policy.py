@@ -49,6 +49,7 @@ TOP_LEVEL_KEYS = {
     "proxy_settings",
     "feed",
     "client_facing_variants",
+    "headroom",
 }
 CLIENT_FACING_VARIANT_KEYS = {
     "suffix",
@@ -69,6 +70,7 @@ REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {
     "proxy_settings",
     "feed",
     "client_facing_variants",
+    "headroom",
 }
 
 PROVIDER_RULE_KEYS = {
@@ -123,6 +125,7 @@ DECLARED_KEYS = {
     "entitlement",
     "entitlement_pool",
     "sub_allowance",
+    "sub_allowance_window",
     "reference_model",
     "cost_basis",
     "pricing",
@@ -132,6 +135,21 @@ DECLARED_PRICING_KEYS = {"input_usd_per_1m_tokens", "output_usd_per_1m_tokens"}
 PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
 SCHEDULE_KEYS = {"enabled", "interval_minutes", "require_proxy", "maximum_staleness_hours"}
 SAFETY_KEYS = {"maximum_removal_share", "snapshot_count"}
+HEADROOM_KEYS = {"command", "interval_minutes", "sources", "demote_at_full", "timeout_seconds"}
+DEFAULT_HEADROOM_COMMAND = "codexbar"
+DEFAULT_HEADROOM_INTERVAL_MINUTES = 15
+# Measured 2026-07-28: codexbar took 21-31 seconds for every provider it
+# knows, 24 seconds for four mapped providers. 40 leaves room for a fifth or
+# sixth mapped provider before a refresh times out on its own margin.
+DEFAULT_HEADROOM_TIMEOUT_SECONDS = 40.0
+
+# The Allowance id namespaces a `headroom.sources` key must start with.
+# `litellm_maintainer.entitlements` defines the same four prefixes as
+# `ALLOWANCE_PROVIDER`, `ALLOWANCE_POOL`, `ALLOWANCE_CREDENTIAL` and
+# `ALLOWANCE_ALIAS`. That module imports this one, so this one cannot
+# import it back; the strings are duplicated here rather than shared,
+# and a change to either set needs to change both.
+_ALLOWANCE_ID_PREFIXES = ("provider:", "pool:", "credential:", "alias:")
 QUALITY_KEYS = {"minimum_coding_score"}
 
 
@@ -375,6 +393,23 @@ class DeclaredOffering:
     # without telling us.
     sub_allowance: bool = False
 
+    # The codexbar `extraRateWindows` id that measures THIS sub-allowance,
+    # named beside `sub_allowance` because a Reading may state one window
+    # per Allowance AND one more for each sub-allowance inside it. Measured
+    # 2026-07-28: Claude's Reading carries `claude-weekly-scoped-fable`
+    # beside its ordinary `primary`/`secondary`/`tertiary` windows.
+    #
+    # `None` when `sub_allowance` is set but no window measures it: the
+    # Route then binds on the parent Allowance's windows alone, and
+    # publishes no sub-figure. Naming a window with `sub_allowance` unset
+    # is refused, because a window with no declared sub-allowance to
+    # attach it to would bind nothing.
+    #
+    # NEVER derived from the Alias. The id is codexbar's own private
+    # string, and it can rename it at any release with no announcement —
+    # see ADR 0012 and CONTEXT.md, "Sub-allowance".
+    sub_allowance_window: str | None = None
+
     # The Canonical Model id in the Feed that serves the SAME model as
     # this Offering. `guidance` then folds this Offering's Route onto that
     # model's Guidance Row, so the row carries the Feed's score, display
@@ -537,6 +572,82 @@ class ClientFacingVariants:
 
 
 @dataclass(frozen=True)
+class Headroom:
+    """Which Allowance each codexbar Reading belongs to, and how to ask.
+
+    `headroom refresh` reads codexbar and writes one Reading per key in
+    `sources`. Nothing infers the join: an Allowance does not always
+    carry a Policy block of its own (`pool:claude-subscription` names a
+    pool across several Declared Offerings; `credential:GDM_API_KEY`
+    names none at all), so `sources` is its own top-level map, keyed on
+    the WHOLE Allowance id string, exactly as `entitlements` reports it.
+
+    Measured 2026-07-28: matching by name instead would send the
+    ClinePass Reading to `provider:cline-pass`, which holds 0 Offerings
+    in scope, while the real Allowance that serves ClinePass models,
+    `provider:cline`, holds 8 answering. The inferred join reports a
+    fully drawn Allowance as unmeasured and an empty one as drained.
+    ADR 0012 already forbids inferring an Allowance; this is that rule
+    applied to a second key. See CONTEXT.md, "Headroom", and the
+    headroom spec, decision 3.
+
+    Each value reads `codexbar:<providerID>/<accountEmail>`, matched
+    against the WHOLE identity string codexbar publishes for one entry
+    (`CodexbarReading.source_key`). Never parse inside it. A provider
+    that publishes no account email states an empty one — the trailing
+    slash stays, so `"codexbar:opencodego/"` never collides with an
+    account that starts publishing an email later.
+
+    Codex stays unmapped here, in the example and in the operator's own
+    Policy: codexbar returns one `codex` Reading, and Policy holds two
+    ChatGPT seats with their own credentials, so no Reading can name
+    which seat it measured. See ADR 0009.
+
+    `command` names the binary `headroom refresh` runs, defaulting to
+    `codexbar`. It exists so a test can point it at a fixture script;
+    codexbar itself is a Homebrew binary, and this project adds no
+    packaging extra for it. `interval_minutes` is read by the scheduled
+    refresh job, not by this command, and defaults to 15: an hourly
+    interval is too coarse for Claude's 300-minute window, and under 5
+    minutes re-copies a figure that has not moved.
+
+    An empty `sources` map turns the whole capability off: `headroom
+    refresh` then does nothing and says so.
+
+    `demote_at_full` turns a Reading of 100% into a demotion:
+    `guidance` stops calling that Route `recommendable`. It defaults to
+    `False`, and stays `False` on this operator's Policy until the
+    Readings prove themselves over real weeks (headroom spec, decision
+    15; ticket 08).
+
+    Four things stand behind this flag, and none had run in anger when
+    it was written: codexbar's own semantics at the 100% boundary, the
+    hand-written `sources` mapping above, the expiry rule in
+    `headroom.window_is_void`, and the Sub-allowance join in
+    `route_binding_window`. Any one of them wrong turns the flag against
+    the operator's own main agent: `pool:claude-subscription` is the
+    first Route it can demote, because it is the first Allowance mapped
+    at all. Flip it only after watching real Readings reach 100%, void
+    themselves at reset with no help, and a Sub-allowance behave as
+    decision 12 predicts.
+
+    `timeout_seconds` bounds one `headroom.command` invocation, defaulting
+    to `DEFAULT_HEADROOM_TIMEOUT_SECONDS` (40). Measured 2026-07-28: 24
+    seconds for four mapped providers, 21-31 seconds for every provider
+    codexbar knows. A fifth or sixth mapped provider can plausibly cross
+    40 seconds, after which every refresh times out and the capability
+    goes stale for good, so the operator states this in Policy instead
+    of a code constant nobody reading Policy would find.
+    """
+
+    command: str = DEFAULT_HEADROOM_COMMAND
+    interval_minutes: int = DEFAULT_HEADROOM_INTERVAL_MINUTES
+    sources: dict[str, str] = field(default_factory=dict)
+    demote_at_full: bool = False
+    timeout_seconds: float = DEFAULT_HEADROOM_TIMEOUT_SECONDS
+
+
+@dataclass(frozen=True)
 class Policy:
     """The operator's full, validated Policy."""
 
@@ -571,6 +682,11 @@ class Policy:
     # a Policy written before this feature produces exactly the Generated
     # Config it always produced.
     client_facing_variants: ClientFacingVariants | None = None
+    # Which Allowance each codexbar Reading belongs to. Empty when the
+    # Policy names no `headroom` block, and `headroom refresh` then does
+    # nothing, so a Policy written before this feature behaves exactly
+    # as before.
+    headroom: Headroom = field(default_factory=Headroom)
 
 
 def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
@@ -771,6 +887,17 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
             "set 'entitlement_pool', or 'entitlement: shared_pool' if the "
             "credential already groups it."
         )
+    sub_allowance_window = raw.get("sub_allowance_window")
+    if sub_allowance_window is not None:
+        sub_allowance_window = _require_str(
+            sub_allowance_window, f"{prefix}.sub_allowance_window"
+        )
+        if not sub_allowance:
+            raise PolicyError(
+                f"'{prefix}.sub_allowance_window' is set, but "
+                f"'{prefix}.sub_allowance' is not. Name the window beside the "
+                "declaration it measures."
+            )
     reference_model = raw.get("reference_model")
     if reference_model is not None:
         reference_model = _require_str(reference_model, f"{prefix}.reference_model")
@@ -797,6 +924,7 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
         entitlement=entitlement,
         entitlement_pool=entitlement_pool,
         sub_allowance=sub_allowance,
+        sub_allowance_window=sub_allowance_window,
         reference_model=reference_model,
         cost_basis=cost_basis,
         pricing=pricing,
@@ -981,6 +1109,7 @@ def parse_policy(raw: Any) -> Policy:
         client_facing_variants=_parse_client_facing_variants(
             raw.get("client_facing_variants")
         ),
+        headroom=_parse_headroom(raw.get("headroom")),
     )
 
 
@@ -1011,6 +1140,59 @@ def _parse_client_facing_variants(raw: Any) -> ClientFacingVariants | None:
         stated[_require_str(offering_id, key)] = _require_str(reason, key)
     return ClientFacingVariants(
         suffix=suffix, minimum_context_tokens=minimum, operator_stated=stated
+    )
+
+
+def _parse_headroom(raw: Any) -> Headroom:
+    """Parse the `headroom` block, or return the all-empty default.
+
+    An absent block means Policy declares no source at all, which turns
+    the whole capability off: `headroom refresh` then does nothing and
+    reports so.
+    """
+    if raw is None:
+        return Headroom()
+    raw = _require_dict(raw, "headroom")
+    _reject_unknown_keys(raw, HEADROOM_KEYS, "headroom")
+    command = raw.get("command", DEFAULT_HEADROOM_COMMAND)
+    command = _require_str(command, "headroom.command")
+    interval_minutes = raw.get("interval_minutes", DEFAULT_HEADROOM_INTERVAL_MINUTES)
+    interval_minutes = _require_positive_int(interval_minutes, "headroom.interval_minutes")
+
+    sources_raw = _require_dict(raw.get("sources", {}), "headroom.sources")
+    sources: dict[str, str] = {}
+    for allowance_id, source in sources_raw.items():
+        key = f"headroom.sources.{allowance_id}"
+        allowance_id = _require_str(allowance_id, key)
+        if not allowance_id.startswith(_ALLOWANCE_ID_PREFIXES):
+            raise PolicyError(
+                f"'{key}' is not a well-formed Allowance id; it must start with one of "
+                f"{list(_ALLOWANCE_ID_PREFIXES)}"
+            )
+        source = _require_str(source, key)
+        rest = source.removeprefix("codexbar:")
+        if rest == source or "/" not in rest:
+            raise PolicyError(
+                f"'{key}' must read 'codexbar:<providerID>/<accountEmail>', got {source!r}"
+            )
+        sources[allowance_id] = source
+
+    demote_at_full = _require_bool(
+        raw.get("demote_at_full", False), "headroom.demote_at_full"
+    )
+
+    timeout_seconds = _require_number(
+        raw.get("timeout_seconds", DEFAULT_HEADROOM_TIMEOUT_SECONDS), "headroom.timeout_seconds"
+    )
+    if timeout_seconds <= 0:
+        raise PolicyError("'headroom.timeout_seconds' must be a positive number")
+
+    return Headroom(
+        command=command,
+        interval_minutes=interval_minutes,
+        sources=sources,
+        demote_at_full=demote_at_full,
+        timeout_seconds=timeout_seconds,
     )
 
 

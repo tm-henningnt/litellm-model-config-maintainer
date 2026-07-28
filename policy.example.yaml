@@ -548,3 +548,119 @@ proxy_settings:
     callbacks:
       - example_role_fix.example_system_role_fix
     # Do NOT set custom_provider_map here. It is derived, not declared.
+
+# ─────────────────────────────────────────────────────────────
+# headroom
+#
+# Optional. Declares which Allowance each codexbar Reading belongs to.
+# `headroom refresh` reads codexbar and writes Headroom State; nothing
+# else reads that file yet.
+#
+# THE JOIN IS DECLARED HERE, NEVER INFERRED FROM A NAME. Measured
+# 2026-07-28: matching by name would send the ClinePass Reading to
+# `provider:cline-pass`, which holds 0 Offerings in scope, while the
+# real Allowance that serves ClinePass models, `provider:cline`, holds
+# 8 answering. The inferred join reports a fully drawn Allowance as
+# unmeasured and an empty one as drained. ADR 0012 already forbids
+# inferring an Allowance from a name; this is that rule applied to a
+# second key.
+#
+# Each key is an Allowance id, keyed exactly as `entitlements` reports
+# it — an Allowance does not always carry a Policy block of its own, so
+# this map cannot join through one. Each value reads
+# `codexbar:<providerID>/<accountEmail>`, matched against the WHOLE
+# identity string codexbar publishes for that entry. Never parse inside
+# it.
+#
+# A provider that publishes no account email states an empty one: the
+# trailing slash stays, so `"codexbar:opencodego/"` never collides with
+# an account that starts publishing an email later.
+#
+# Codex stays unmapped. codexbar returns one `codex` Reading, and this
+# example Policy holds two ChatGPT seats with their own credentials, so
+# no Reading can name which seat it measured. See ADR 0009.
+#
+# `command` defaults to `codexbar` and exists so a test can point it at
+# a fixture script instead of the real binary. `interval_minutes`
+# defaults to 15 and is read by the scheduled refresh job, not by this
+# command.
+#
+# `timeout_seconds` bounds one `command` invocation, defaulting to 40.
+# Measured 2026-07-28: 24s for four mapped providers, 21-31s for every
+# provider codexbar knows. A fifth or sixth mapped provider plausibly
+# crosses 40s, after which every refresh times out and the capability
+# goes stale for good. Raise this before that happens, rather than after.
+#
+# Leave `headroom` out of a Policy that has not mapped codexbar yet;
+# `headroom refresh` then does nothing and says so.
+#
+# `demote_at_full` turns a Reading of 100% into a demotion: `guidance`
+# stops calling that Route `recommendable`, and a row whose every Route
+# reads 100% reports `callable_now: false`. It NEVER excludes the Route
+# from the Generated Config, and it NEVER writes Health State — a
+# Reading is a report, not a measurement, and the two files must stay
+# tellable apart.
+#
+# DEFAULTS FALSE. LEAVE IT FALSE UNTIL YOU HAVE WATCHED REAL READINGS
+# FOR REAL WEEKS. Four things stand behind this flag, and none of them
+# had run in anger when it was written:
+#
+#   - codexbar's own semantics at the 100% boundary. Measured 2026-07-29
+#     was the first day codexbar answered for more than one provider at
+#     once; nobody has yet watched a window cross 100% and confirmed
+#     what codexbar does at the line.
+#   - the hand-written `sources` map above. A wrong join attaches a
+#     100%-drawn Reading to the wrong Allowance, or to none.
+#   - the expiry rule in `headroom.window_is_void`. A window that never
+#     goes void when it should would demote a Route long after its
+#     provider refilled it.
+#   - the Sub-allowance join in `headroom.route_binding_window`. A wrong
+#     join could demote every Route on an Allowance over one
+#     Sub-allowance's own draw, or the reverse.
+#
+# The first Route this flag can demote on this Policy is
+# `pool:claude-subscription` — the operator's own main agent. If any of
+# the four is wrong, agents fail over to a ChatGPT seat while Claude
+# still answers normally, and this capability is not the first place a
+# reader would look. Turn it on only after watching, across real weeks:
+# a window seen reaching 100%, a Reading seen going void at its own
+# reset with no help from a human, and a Sub-allowance seen behaving as
+# the `route_binding_window` doc describes.
+# ─────────────────────────────────────────────────────────────
+headroom:
+  command: "codexbar"
+  interval_minutes: 15
+  timeout_seconds: 40
+  demote_at_full: false
+  sources:
+    # Measured 2026-07-28. Only some providers publish an accountEmail.
+    # `codex`, `gemini`, `grok` and `antigravity` do. `claude`,
+    # `clinepass` and `opencodego` do not, so their key ends at the
+    # slash. Copy what the tool states, and check it with
+    # `codexbar --format json --provider <id>`. A key that matches no
+    # Reading leaves the Allowance with no Headroom, and says nothing.
+    "pool:claude-subscription": "codexbar:claude/"
+    "provider:cline": "codexbar:clinepass/"
+    "provider:opencode-go": "codexbar:opencodego/"
+    #
+    # MAP A PROVIDER ONLY WHERE YOU KNOW WHAT ITS FIGURE MEANS.
+    #
+    # Gemini is deliberately absent. Measured 2026-07-29 on an account
+    # with no Gemini usage: `gemini` stated `usedPercent: 100` on one
+    # 1440-minute window and 0 on two more of the same length, with the
+    # epoch as the first window's reset and the other two resets
+    # computed as the read time plus the window. `antigravity`, on the
+    # SAME Google account, stated 0 everywhere with real resets and
+    # named extra windows.
+    #
+    # codexbar documents no meaning for `primary`, `secondary` and
+    # `tertiary`; each provider fills them as it likes. So nobody can
+    # say whether that 100 counts what was spent, what is left, or a
+    # free-tier cap the tool could not read. An Allowance with no
+    # Headroom says nothing, and that is correct here. A mapped one
+    # would state a number in the Headroom's own vocabulary, which
+    # means spent — and state it wrongly.
+    #
+    # Check a provider before you map it. Use an Allowance you have
+    # genuinely drawn on, and one you have not touched, and confirm the
+    # figure moves the way the name says.

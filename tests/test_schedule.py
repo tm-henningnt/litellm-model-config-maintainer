@@ -1192,6 +1192,266 @@ def test_a_journal_triggered_run_makes_no_proxy_traffic_of_its_own(
     assert smoke_calls == []
 
 
+# --- The headroom-refresh job: a second job, on its own label --------------
+
+
+def test_the_headroom_job_has_a_distinct_label_from_the_tick():
+    from litellm_maintainer.schedule import DEFAULT_LABEL, HEADROOM_LABEL
+
+    assert HEADROOM_LABEL != DEFAULT_LABEL
+
+
+def test_the_headroom_plist_ticks_at_policys_interval_in_seconds():
+    from litellm_maintainer.schedule import build_headroom_plist_spec
+
+    spec = build_headroom_plist_spec(
+        python_executable="/venv/bin/python",
+        policy_path="/instance/policy.yaml",
+        interval_minutes=15,
+    )
+    assert spec.tick_seconds == 15 * 60
+
+    spec_5 = build_headroom_plist_spec(
+        python_executable="/venv/bin/python",
+        policy_path="/instance/policy.yaml",
+        interval_minutes=5,
+    )
+    assert spec_5.tick_seconds == 5 * 60
+
+
+def test_the_headroom_plist_invokes_headroom_refresh_never_run():
+    """The job-level guarantee behind decision 9: this plist can only
+    ever invoke `headroom refresh`, whose own lock is Headroom State's
+    lock (see `tests/test_headroom.py`,
+    `test_holding_the_maintainer_lock_does_not_block_a_refresh`), never
+    `run`, whose pipeline takes the maintainer lock and writes the
+    Generated Config."""
+    from litellm_maintainer.schedule import build_headroom_plist_spec
+
+    spec = build_headroom_plist_spec(
+        python_executable="/venv/bin/python",
+        policy_path="/instance/policy.yaml",
+        home="/instance",
+        env_path="/repo/.env.local",
+        interval_minutes=15,
+    )
+
+    arguments = list(spec.program_arguments)
+    assert "headroom" in arguments
+    assert arguments[arguments.index("headroom") + 1] == "refresh"
+    assert "run" not in arguments
+    assert arguments[arguments.index("--policy") + 1] == "/instance/policy.yaml"
+    assert arguments[arguments.index("--home") + 1] == "/instance"
+    assert arguments[arguments.index("--env") + 1] == "/repo/.env.local"
+
+
+def test_the_headroom_job_installs_and_uninstalls_independently_of_the_tick(
+    tmp_path: Path,
+):
+    from litellm_maintainer.schedule import (
+        DEFAULT_LABEL,
+        HEADROOM_LABEL,
+        build_headroom_plist_spec,
+    )
+
+    target = tmp_path / "LaunchAgents"
+    tick_path = install(target, _spec())
+    headroom_spec = build_headroom_plist_spec(
+        python_executable="/usr/bin/python3",
+        policy_path="/instance/policy.yaml",
+        interval_minutes=15,
+    )
+    headroom_path = install(target, headroom_spec)
+
+    assert tick_path != headroom_path
+    assert tick_path.exists() and headroom_path.exists()
+
+    removed = uninstall(target, HEADROOM_LABEL)
+    assert removed == headroom_path
+    assert not headroom_path.exists()
+    assert tick_path.exists(), "removing the headroom job must not touch the tick's"
+    assert uninstall(target, DEFAULT_LABEL) == tick_path
+
+
+def test_schedule_module_never_imports_or_calls_refresh_headroom():
+    """The point of the whole ticket: the guarantee that the tick can
+    never rewrite the Generated Config from a Headroom Reading must come
+    from what `schedule.py` cannot reach, not from a rule a future edit
+    has to remember. The module's own docstring names `refresh_headroom`
+    in prose, to explain the rule this test enforces -- so check for an
+    IMPORT or a CALL, never the bare word."""
+    source = inspect.getsource(schedule_module)
+    assert "refresh_headroom(" not in source
+    assert "import refresh_headroom" not in source
+    assert "import litellm_maintainer.headroom" not in source
+    assert "from litellm_maintainer.headroom" not in source
+
+
+def test_the_ticks_run_path_never_imports_or_calls_refresh_headroom():
+    """Same guarantee, checked at `cli.cmd_run` itself: the scheduled
+    tick's own pipeline must neither import nor invoke the headroom
+    refresh, even indirectly through a module-level import."""
+    cmd_run_source = inspect.getsource(cli_module.cmd_run)
+    assert "refresh_headroom" not in cmd_run_source
+
+    module_source = inspect.getsource(cli_module)
+    top_level_source = module_source.split("\ndef cmd_headroom", 1)[0]
+    assert "refresh_headroom" not in top_level_source, (
+        "refresh_headroom must not be imported at module scope, where the "
+        "tick's own imports would pull it in too"
+    )
+
+
+def test_headroom_install_writes_no_job_when_policy_declares_no_sources(tmp_path: Path):
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(yaml.safe_dump(_policy_raw(60)))
+    target_dir = tmp_path / "LaunchAgents"
+
+    exit_code = main(
+        ["headroom", "install", "--policy", str(policy_path), "--target-dir", str(target_dir)]
+    )
+
+    assert exit_code == 0
+    assert list(target_dir.glob("*.plist")) == []
+
+
+def test_headroom_install_names_an_existing_orphaned_job_plainly(tmp_path: Path, capsys):
+    """Policy once mapped a source, a job was installed, and the operator
+    then removed every `headroom.sources` entry. The next `install` must
+    say the job is now orphaned, not leave it unmentioned."""
+    from litellm_maintainer.schedule import HEADROOM_LABEL, plist_path
+
+    raw = _policy_raw(60)
+    raw["headroom"] = {"sources": {"pool:claude-subscription": "codexbar:claude/"}}
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(yaml.safe_dump(raw))
+    target_dir = tmp_path / "LaunchAgents"
+
+    main(["headroom", "install", "--policy", str(policy_path), "--target-dir", str(target_dir)])
+    assert plist_path(target_dir, HEADROOM_LABEL).exists()
+
+    raw["headroom"] = {"sources": {}}
+    policy_path.write_text(yaml.safe_dump(raw))
+
+    exit_code = main(
+        ["headroom", "install", "--policy", str(policy_path), "--target-dir", str(target_dir)]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert "already installed" in captured.out
+    # `install` never removes a job silently: it names it and leaves the
+    # decision to the operator.
+    assert plist_path(target_dir, HEADROOM_LABEL).exists()
+
+
+def test_headroom_install_writes_a_plist_at_policys_interval_and_uninstall_removes_it(
+    tmp_path: Path,
+):
+    from litellm_maintainer.schedule import HEADROOM_LABEL, plist_path
+
+    raw = _policy_raw(60)
+    raw["headroom"] = {
+        "interval_minutes": 5,
+        "sources": {"pool:claude-subscription": "codexbar:claude/"},
+    }
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(yaml.safe_dump(raw))
+    target_dir = tmp_path / "LaunchAgents"
+
+    install_exit = main(
+        ["headroom", "install", "--policy", str(policy_path), "--target-dir", str(target_dir)]
+    )
+    assert install_exit == 0
+    path = plist_path(target_dir, HEADROOM_LABEL)
+    assert path.exists()
+
+    import plistlib
+
+    document = plistlib.loads(path.read_bytes())
+    assert document["StartInterval"] == 5 * 60
+    assert document["Label"] == HEADROOM_LABEL
+
+    uninstall_exit = main(["headroom", "uninstall", "--target-dir", str(target_dir)])
+    assert uninstall_exit == 0
+    assert not path.exists()
+
+
+def test_headroom_install_resolves_relative_policy_and_home_to_absolute_paths(
+    tmp_path: Path, monkeypatch
+):
+    """Defect 5: launchd runs a job from '/'. A relative '--policy' or
+    '--home' baked into the plist then resolves against the wrong
+    directory, and the job fails on every tick into a log nobody reads.
+    '--env' already got this treatment (`str(Path(args.env).resolve())`);
+    '--policy' and '--home' were passed through verbatim."""
+    from litellm_maintainer.schedule import HEADROOM_LABEL, plist_path
+
+    raw = _policy_raw(60)
+    raw["headroom"] = {"sources": {"pool:claude-subscription": "codexbar:claude/"}}
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(yaml.safe_dump(raw))
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    target_dir = tmp_path / "LaunchAgents"
+
+    monkeypatch.chdir(tmp_path)
+    exit_code = main(
+        [
+            "headroom",
+            "install",
+            "--policy",
+            "policy.yaml",
+            "--home",
+            "home",
+            "--target-dir",
+            str(target_dir),
+        ]
+    )
+    assert exit_code == 0
+
+    import plistlib
+
+    document = plistlib.loads(plist_path(target_dir, HEADROOM_LABEL).read_bytes())
+    arguments = document["ProgramArguments"]
+    policy_arg = arguments[arguments.index("--policy") + 1]
+    home_arg = arguments[arguments.index("--home") + 1]
+
+    assert Path(policy_arg).is_absolute()
+    assert Path(home_arg).is_absolute()
+    assert Path(policy_arg) == policy_path.resolve()
+    assert Path(home_arg) == home_dir.resolve()
+
+
+def test_headroom_uninstall_with_nothing_installed_does_not_fail(tmp_path: Path):
+    target_dir = tmp_path / "LaunchAgents"
+    exit_code = main(["headroom", "uninstall", "--target-dir", str(target_dir)])
+    assert exit_code == 0
+
+
+def test_installing_the_headroom_job_never_touches_the_ticks_own_plist(tmp_path: Path):
+    raw = _policy_raw(60)
+    raw["headroom"] = {"sources": {"pool:claude-subscription": "codexbar:claude/"}}
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(yaml.safe_dump(raw))
+    target_dir = tmp_path / "LaunchAgents"
+
+    main(
+        [
+            "install",
+            "--policy",
+            str(policy_path),
+            "--feed",
+            "/instance/feed.json",
+            "--target-dir",
+            str(target_dir),
+        ]
+    )
+    main(["headroom", "install", "--policy", str(policy_path), "--target-dir", str(target_dir)])
+
+    assert len(list(target_dir.glob("*.plist"))) == 2
+
+
 def test_a_burst_of_failures_cannot_turn_every_tick_into_a_run():
     """One client retrying a rate-limited Alias produced 90 entries in
     four minutes, and every 60-second tick ran the pipeline. The floor

@@ -141,6 +141,62 @@ So a Role accepting `flat_rate` by default walks into it when its free routes
 drain. Require it be named, the way `metered` and `passthrough` already must be,
 and pace bulk work when you use it. It changes no ranking.
 
+### `headroom` says how drawn a route's allowance is, or nothing at all
+
+Each route carries `headroom`: an object with `used_percent`, `window_minutes`,
+`resets_at` and `age_seconds`, or `null`. `age_seconds` is how long ago the
+source measured it, not how long ago you asked.
+
+`null` covers four different states alike: no source is mapped to this
+allowance, no reading exists yet, every window in the reading has expired, or
+`headroom refresh` has not run. Read `null` as unknown. Never read it as free
+capacity, and never print it as `0%`.
+
+The figure lags: a second caller can spend from the same credential between
+the reading and your dispatch, so it is a report, never a reservation. On
+most operators' Policy it changes no ranking and no `recommendable` — a
+fully-drawn route still sorts and answers exactly as it did before this
+field existed. Route around it yourself when the figure is high.
+
+`entitlements` publishes the full window set behind this same allowance,
+including the windows that are not binding; `guidance` publishes only the one
+that binds, so a route stays one line to read.
+
+### `not_recommended_because` names why a route is not recommendable
+
+An operator may turn on `headroom.demote_at_full` in Policy. Where that
+flag is on, a route whose `headroom.used_percent` reads 100 stops being
+`recommendable`, and a row whose every route reads 100 reports
+`callable_now: false` — the same demotion an observed quota exhaustion
+already gets. The flag defaults off: a reading travels through a
+hand-written Policy mapping and a tool that documents no contract, and
+either can rot before the operator notices.
+
+Read `not_recommended_because` on any route where `recommendable` is
+`false`. It names one of three causes: `"health"` (the offering is
+excluded), `"exhausted"` (a recorded quota exhaustion has not cleared), or
+`"headroom"` (demoted on a 100% reading). The first two are facts: the
+maintainer called this offering and was told no. The third is a report
+through a mapping that can rot. It is `null` whenever `recommendable` is
+`true`.
+
+A reading never clears an exhaustion: a route the maintainer measured as
+exhausted stays not recommendable no matter what a later reading says,
+even a reading well below 100%. Demotion also never rewrites the Generated
+Config — a demoted route stays reachable by exact alias, exactly like an
+exhausted one (ADR 0010).
+
+The figure can come from a route's own sub-allowance, never its allowance's
+alone. Some routes are capped inside their own Allowance — the operator's Claude
+subscription caps `claude-fable-5` inside its weekly quota — and Policy names
+the window that measures the cap. That route binds on the WORSE of the Allowance's
+own figure and its own window. Measured 2026-07-28, the Allowance read 82% and
+fable's own window read 59%, so fable bound at 82% that day; the case this
+exists for is the reverse, fable draining while the rest of the Allowance has
+room, and a route that read the Allowance alone would then report a healthy
+figure for a route about to refuse. This never reaches a sibling route on the
+same allowance that names no sub-allowance.
+
 ### Read the source of every figure
 
 A row carries `score_source` and each route carries `rate_source`. Three values:

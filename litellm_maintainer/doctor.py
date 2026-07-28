@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from litellm_maintainer.codexbar import CodexbarReading
+from litellm_maintainer.entitlements import allowance_id_for_declared
 from litellm_maintainer.feed import Feed
 from litellm_maintainer.fetch import staleness_warning
 from litellm_maintainer.litellm_patches import PatchStatus
@@ -436,6 +438,261 @@ def _tick_installed_check(tick_installed: bool | None, plist_path: str) -> Check
     )
 
 
+# --- Headroom: a rotted mapping is a named finding -------------------------
+#
+# Every part of the Headroom capability degrades to the same symptom: no
+# Headroom. That is indistinguishable from "this Allowance was never
+# mapped", the normal state of most Allowances here. The four checks below
+# turn a broken mapping into a named finding instead of a quiet return to
+# silence. See CONTEXT.md, "Headroom", "Reading" and "Sub-allowance", and
+# the headroom spec, decision 9.
+#
+# `headroom_readings` is a LIVE codexbar document -- the caller's own
+# invocation of `policy.headroom.command` for exactly the mapped
+# providers, made fresh for this diagnosis. Headroom State on disk cannot
+# answer these checks: `refresh_headroom` keeps a stale Reading under its
+# Allowance forever once one match ever succeeded, so a mapping that
+# worked once and then silently rotted still shows a record on disk with
+# nothing to say it stopped matching. Only asking codexbar again can tell.
+#
+# `None` covers every reason this run could not measure: Policy declares
+# no source, the binary is not on the PATH, or the run failed. Each of
+# those already produces its own Check (`_headroom_binary_check` for a
+# missing binary, `_headroom_run_check` for a binary that ran and failed),
+# and a check that cannot measure must not fail -- the same rule
+# `_litellm_patch_checks` applies.
+
+
+def _headroom_mapping_checks(
+    policy: Policy,
+    headroom_readings: tuple[CodexbarReading, ...] | None,
+) -> list[Check]:
+    """Checks 1, 2 and 4: a declared source that matches no Reading, one
+    that matches several, and a declared `sub_allowance_window` id no
+    Reading publishes any more.
+
+    One `headroom.mapped.<allowance_id>` Check per declared source, plus
+    one `headroom.sub_allowance_window.<alias>` Check per Declared
+    Offering that names a window -- only when its own Allowance matched
+    exactly one Reading, since an ambiguous or absent match already names
+    the root cause.
+    """
+    sources = policy.headroom.sources
+    if not sources or headroom_readings is None:
+        return []
+
+    by_source_key: dict[str, list[CodexbarReading]] = {}
+    for reading in headroom_readings:
+        by_source_key.setdefault(reading.source_key, []).append(reading)
+
+    checks: list[Check] = []
+    matched: dict[str, CodexbarReading] = {}
+    for allowance_id in sorted(sources):
+        source = sources[allowance_id]
+        name = f"headroom.mapped.{allowance_id}"
+        matches = by_source_key.get(source, [])
+        if not matches:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"{allowance_id!r} declares headroom_source {source!r}, "
+                        "which matches no Reading codexbar published just now. "
+                        "The tool may have renamed the provider, or the account "
+                        "logged out."
+                    ),
+                    remedy=(
+                        f"run '{policy.headroom.command} --format json' by hand, "
+                        "read the identity it now states for this provider, and "
+                        f"correct 'headroom.sources.{allowance_id}' in Policy"
+                    ),
+                )
+            )
+            continue
+        if len(matches) > 1:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"{allowance_id!r} declares headroom_source {source!r}, "
+                        f"which matches {len(matches)} Readings codexbar "
+                        "published just now. The key no longer discriminates "
+                        "one account from another."
+                    ),
+                    remedy=(
+                        f"name the account explicitly in "
+                        f"'headroom.sources.{allowance_id}': "
+                        "'codexbar:<providerID>/<accountEmail>'"
+                    ),
+                )
+            )
+            continue
+        checks.append(
+            Check(
+                name=name,
+                ok=True,
+                detail=f"{allowance_id!r} matches exactly one Reading.",
+            )
+        )
+        matched[allowance_id] = matches[0]
+
+    for declared in policy.declared:
+        if declared.sub_allowance_window is None:
+            continue
+        allowance_id = allowance_id_for_declared(declared)
+        reading = matched.get(allowance_id)
+        if reading is None:
+            # Either this Allowance names no headroom_source, or its own
+            # mapping already failed above; that Check names the root
+            # cause, and adding a second failure here would only repeat it.
+            continue
+        name = f"headroom.sub_allowance_window.{declared.alias}"
+        window_ids = {w.id for w in reading.extra_windows}
+        if declared.sub_allowance_window in window_ids:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=True,
+                    detail=(
+                        f"{declared.alias!r}'s window "
+                        f"{declared.sub_allowance_window!r} is still published."
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"{declared.alias!r} names sub_allowance_window "
+                        f"{declared.sub_allowance_window!r}, which codexbar's "
+                        f"Reading for {allowance_id!r} no longer publishes."
+                    ),
+                    remedy=(
+                        f"run '{policy.headroom.command} --format json', read "
+                        "this Reading's 'extraRateWindows', and correct "
+                        f"'sub_allowance_window' on the Declared Offering named "
+                        f"{declared.alias!r}"
+                    ),
+                )
+            )
+    return checks
+
+
+def _headroom_run_check(policy: Policy, run_error: str | None) -> Check | None:
+    """Check: whether the LIVE codexbar run made for the checks above
+    actually answered.
+
+    `None` when Policy declares no headroom source (the capability is
+    off, and there is nothing to check) or the run succeeded (`run_error`
+    is `None`, and `_headroom_mapping_checks` already reports what that
+    run found). A missing binary is `_headroom_binary_check`'s Check, not
+    this one -- reporting the same absence under two names would be
+    noise, not a second finding.
+
+    Before this check existed, a non-zero exit, a timeout, or output
+    codexbar's own parser could not read all made `cli._headroom_readings`
+    return `None` with no `run_error` of its own, which
+    `_headroom_mapping_checks` read exactly like "Policy declares no
+    headroom source": no Check, no failure, `doctor` exits 0. Codexbar
+    could then fail on every real invocation with nothing here to say so,
+    though this module's own note above claims "each of those already
+    produces its own Check" -- true for a missing binary, false for a
+    binary that runs and fails.
+    """
+    if not policy.headroom.sources or run_error is None:
+        return None
+    return Check(
+        name="headroom.readings",
+        ok=False,
+        detail=f"running {policy.headroom.command!r} to check the mapping failed: {run_error}",
+        remedy=(
+            f"run '{policy.headroom.command} --format json' by hand and confirm it answers "
+            "within 'headroom.timeout_seconds'"
+        ),
+    )
+
+
+def _headroom_binary_check(policy: Policy, binary_present: bool) -> Check | None:
+    """Check 3: whether Policy's `headroom.command` binary is on the PATH.
+
+    `None` when Policy declares no headroom source at all: the capability
+    is off, and silence is the correct output for it.
+    """
+    if not policy.headroom.sources:
+        return None
+    command = policy.headroom.command
+    if binary_present:
+        return Check(
+            name="headroom.binary",
+            ok=True,
+            detail=f"{command!r} is on the PATH.",
+        )
+    return Check(
+        name="headroom.binary",
+        ok=False,
+        detail=f"{command!r} is not on the PATH, so 'headroom refresh' cannot run.",
+        remedy=f"install {command!r}, or correct 'headroom.command' in Policy",
+    )
+
+
+def _headroom_interval_check(
+    policy: Policy,
+    installed_interval_seconds: int | None,
+    plist_path: str,
+) -> Check | None:
+    """Check 5: whether the installed refresh job's interval matches Policy.
+
+    `headroom refresh`'s launchd job bakes `headroom.interval_minutes`
+    into `StartInterval` at install time (`schedule.build_headroom_plist_spec`),
+    because the job has no gate of its own to re-read Policy against on
+    every tick. An operator who edits the interval and does not run
+    `headroom install` again keeps the old cadence with no symptom.
+
+    `None` when Policy declares no source at all, or the caller could not
+    read a `StartInterval` -- no job is installed, or the LaunchAgents
+    directory could not be read. Both read the same as `_tick_installed_check`
+    reads a `None` `tick_installed`: not checked, not failed.
+    """
+    if not policy.headroom.sources:
+        return None
+    if installed_interval_seconds is None:
+        return Check(
+            name="headroom.refresh_interval",
+            ok=True,
+            detail=(
+                "not checked: no headroom-refresh job is installed, or the "
+                "LaunchAgents directory could not be read."
+            ),
+        )
+    expected_seconds = policy.headroom.interval_minutes * 60
+    if installed_interval_seconds == expected_seconds:
+        return Check(
+            name="headroom.refresh_interval",
+            ok=True,
+            detail=(
+                f"the installed job at {plist_path} ticks every "
+                f"{policy.headroom.interval_minutes} minutes, matching Policy."
+            ),
+        )
+    installed_minutes = installed_interval_seconds / 60
+    return Check(
+        name="headroom.refresh_interval",
+        ok=False,
+        detail=(
+            f"the installed job at {plist_path} ticks every "
+            f"{installed_minutes:g} minutes, but Policy's "
+            f"'headroom.interval_minutes' now states "
+            f"{policy.headroom.interval_minutes}. The job bakes its interval in "
+            "at install time and does not re-read Policy on its own."
+        ),
+        remedy="run 'litellm-maintainer headroom install' again, then reload the job",
+    )
+
+
 def diagnose(
     *,
     policy: Policy,
@@ -449,6 +706,11 @@ def diagnose(
     served_configs: dict[str, tuple[bool, bool]] | None = None,
     tick_installed: bool | None = None,
     tick_plist_path: str = "",
+    headroom_readings: tuple[CodexbarReading, ...] | None = None,
+    headroom_run_error: str | None = None,
+    headroom_binary_present: bool = False,
+    headroom_installed_interval_seconds: int | None = None,
+    headroom_plist_path: str = "",
 ) -> Diagnosis:
     """Run every check and return the `Diagnosis`.
 
@@ -482,10 +744,37 @@ def diagnose(
        empty mapping to skip them.
     10. Whether the launchd tick is installed. Pass `None` for
         `tick_installed` when the caller could not look.
+    11. One check per declared `headroom.sources` entry, for whether it
+        matches exactly one Reading in `headroom_readings` -- a LIVE
+        codexbar document the caller reads fresh for this diagnosis, never
+        Headroom State on disk (see the module note above
+        `_headroom_mapping_checks`). Pass `None` to skip these: Policy
+        declares no source, the binary is missing, or the run failed.
+    12. One check per Declared Offering naming `sub_allowance_window`,
+        for whether `headroom_readings` still publishes that window id.
+    13. Whether the live codexbar run made for checks 11 and 12
+        succeeded at all (`headroom_run_error`; `None` on success). A
+        Policy declaring a source whose run raised -- a non-zero exit, a
+        timeout, unparsable output -- gets its own failed Check here,
+        `headroom.readings`, distinct from a missing binary (check 15)
+        and from "the capability is off".
+    14. Whether Policy's `headroom.command` binary is on the PATH
+        (`headroom_binary_present`).
+    15. Whether the installed headroom-refresh job's `StartInterval`
+        matches Policy's `headroom.interval_minutes`
+        (`headroom_installed_interval_seconds`). Pass `None` when no job
+        is installed, or the caller could not read the LaunchAgents
+        directory.
 
     Checks 9 and 10 cover the two ways this system can be fully
     configured and still do nothing: no writer for the Journal, and no
-    process that reads it.
+    process that reads it. Checks 11 through 15 cover the ways the
+    Headroom mapping can rot silently: every part of that capability
+    degrades to the same symptom, no Headroom, which reads exactly like
+    "this Allowance was never mapped" (headroom spec, and CONTEXT.md,
+    "Headroom"). A Policy naming no `headroom` source produces none of
+    checks 11-15, at all: silence is the correct output for a capability
+    that is switched off.
 
     Every failed check carries a non-`None` `remedy`.
     """
@@ -500,6 +789,18 @@ def diagnose(
     checks.extend(_litellm_patch_checks(litellm_patches))
     checks.extend(_journal_callback_checks(served_configs or {}))
     checks.append(_tick_installed_check(tick_installed, tick_plist_path))
+    checks.extend(_headroom_mapping_checks(policy, headroom_readings))
+    run_check = _headroom_run_check(policy, headroom_run_error)
+    if run_check is not None:
+        checks.append(run_check)
+    binary_check = _headroom_binary_check(policy, headroom_binary_present)
+    if binary_check is not None:
+        checks.append(binary_check)
+    interval_check = _headroom_interval_check(
+        policy, headroom_installed_interval_seconds, headroom_plist_path
+    )
+    if interval_check is not None:
+        checks.append(interval_check)
     return Diagnosis(checks=tuple(checks))
 
 

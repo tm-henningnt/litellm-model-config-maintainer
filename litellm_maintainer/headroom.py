@@ -1,0 +1,792 @@
+"""Headroom State read, write and refresh.
+
+Headroom State holds one Reading per mapped Allowance, captured out of
+band by `headroom refresh`. Nothing else writes it, and nothing else
+reads it yet — see CONTEXT.md, "Headroom State", and the headroom spec.
+
+`refresh_headroom` is the read-modify-write this file's own lock
+protects (`litellm_maintainer.paths.headroom_lock_path`). It NEVER takes
+the maintainer lock at `paths.lock_path`: codexbar takes 21-31 seconds
+to answer, and holding the maintainer lock that long would queue the
+Observation Journal watcher behind a codexbar sweep. See ADR 0002.
+
+A provider codexbar cannot answer for, or whose entry fails the shape
+check in `litellm_maintainer.codexbar`, keeps its previous Reading.
+Every other mapped Allowance still updates, the same read-modify-write
+discipline `fetch.py` applies to the whole Feed Document, applied here
+per Allowance instead of per file.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable
+
+from litellm_maintainer.codexbar import (
+    CodexbarError,
+    CodexbarExtraWindow,
+    CodexbarIdentity,
+    CodexbarReading,
+    CodexbarShapeError,
+    CodexbarWindow,
+    parse_codexbar_document,
+)
+from litellm_maintainer.lock import maintainer_lock
+from litellm_maintainer.policy import Headroom
+
+_SCHEMA_VERSION = 1
+
+DEFAULT_TIMEOUT_SECONDS = 40.0
+
+# Takes the codexbar provider ids to ask for, and returns codexbar's
+# stdout as text. Raises on any failure to run the tool at all: a
+# missing binary, a non-zero exit, a timeout.
+CodexbarRunner = Callable[[list[str]], str]
+
+
+@dataclass(frozen=True)
+class HeadroomRecord:
+    """One Allowance's stored Reading.
+
+    `reading` is the Reading itself. `read_at` is OUR copy time, never
+    codexbar's: `reading.updated_at` is codexbar's own timestamp, and a
+    Reading ages from that, not from when we last read it (headroom
+    spec, decision 8; ticket 04 owns the computation, this file only
+    stores both).
+    """
+
+    allowance_id: str
+    source: str
+    reading: CodexbarReading
+    read_at: str
+
+
+@dataclass(frozen=True)
+class HeadroomState:
+    """Headroom State's full contents: one record per mapped Allowance."""
+
+    records: dict[str, HeadroomRecord] = field(default_factory=dict)
+
+
+# --- The Binding Window derivation ----------------------------------------
+#
+# `entitlements` (ticket 04) and `guidance` (ticket 05) both need the same
+# answer to "which window binds, and is it still live". It lives here, next
+# to the Reading it reads, so both commands import the same function rather
+# than growing two readings of one rule. See CONTEXT.md, "Binding Window",
+# and the headroom spec, decisions 2 and 8.
+
+
+@dataclass(frozen=True)
+class BindingWindow:
+    """The window inside a Reading with the highest used share (CONTEXT.md).
+
+    Built by `binding_window`, which considers only `primary`, `secondary`
+    and `tertiary` and skips a void one. Carries only what a Route or an
+    Allowance publishes about it: the used share, the window's length, and
+    when it resets.
+    """
+
+    used_percent: float
+    window_minutes: float | None
+    resets_at: str | None
+
+
+def _parse_timestamp(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp codexbar publishes, or `None`.
+
+    Codexbar publishes no contract for its own timestamp format. A
+    timestamp that fails to parse reads the same as one that is absent:
+    unknown, so `window_is_void` falls back to its staleness rule instead
+    of trusting a value that did not parse.
+
+    A NAIVE result (no `Z`, no offset) is also unparsable, not "assume
+    UTC". Confirmed 2026-07-29: a naive value reaches `window_is_void`'s
+    comparison against the timezone-AWARE `now` and raises `TypeError:
+    can't compare offset-naive and offset-aware datetimes`, which took
+    down both `guidance` and `entitlements` on every run until the state
+    file was deleted by hand. This docstring already states the rule for
+    an unreadable timestamp -- "reads the same as one that is absent:
+    unknown" -- so a naive value falls under it too, rather than being
+    guessed into UTC.
+    """
+    if raw is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed
+
+
+def window_is_void(
+    window: CodexbarWindow,
+    *,
+    reading_updated_at: str | None,
+    now: datetime,
+    maximum_staleness_hours: float,
+) -> bool:
+    """Whether `window`'s figure describes a period that has already ended.
+
+    A window past its own `resets_at` has refilled, so its stored
+    `used_percent` is VOID, not merely old (headroom spec, decision 8):
+    it must not report a used share, and it must not bind.
+
+    Where a window states no `resets_at`, it expires
+    `maximum_staleness_hours` after the READING's own timestamp — never
+    ours. `reading_updated_at` is codexbar's clock; `now` is compared
+    against that. Measured 2026-07-28: codexbar's `updatedAt` advanced 52
+    minutes between two of our reads with no call from us, so our own
+    copy time understates how old a figure really is.
+
+    A window with neither a readable `resets_at` nor a readable Reading
+    timestamp has no way to bound its age, so it reads void: an unknown
+    age must never be mistaken for a fresh one.
+
+    A `resets_at` at or before the Reading's own timestamp states no
+    reset. The source measured this window at `reading_updated_at`, so a
+    reset it already passed by then cannot be the reset this figure is
+    counting down to. Read such a value as absent, and fall back to the
+    staleness rule.
+
+    Measured 2026-07-28: Gemini stated `usedPercent: 100`,
+    `resetsAt: "1970-01-01T00:00:00Z"` and, in the same window,
+    `resetDescription: "Resets soon"`. The epoch is an unset sentinel and
+    not a reset in the past. Read literally, that window went void and
+    its two idle siblings of the same length bound instead, so the
+    highest figure in the Reading was discarded and a lower one
+    published in its place.
+
+    That is the fault this rule fixes: a sentinel must not silence a
+    figure. It says nothing about how much Gemini was in fact drawn. The
+    operator had spent none, and `codexbar` documents no meaning for
+    these fields, so what that 100 counted is unknown. Gemini is
+    therefore not mapped — see `policy.example.yaml`. An unmapped
+    Allowance states nothing, which is the correct answer where the
+    figure's meaning is unknown.
+    """
+    updated_at = _parse_timestamp(reading_updated_at)
+    resets_at = _parse_timestamp(window.resets_at)
+    if resets_at is not None and (updated_at is None or resets_at > updated_at):
+        return resets_at <= now
+    if updated_at is None:
+        return True
+    return now - updated_at >= timedelta(hours=maximum_staleness_hours)
+
+
+def binding_window(
+    reading: CodexbarReading, *, now: datetime, maximum_staleness_hours: float
+) -> BindingWindow | None:
+    """The Binding Window: the live window with the highest used share.
+
+    Considers only `primary`, `secondary` and `tertiary` (headroom spec,
+    decision 2). `extra_windows` measure Sub-allowances and bind only for
+    the Routes inside them — `route_binding_window` owns that join
+    (ticket 06), and THIS function must never let one affect the figure
+    it returns: it is the parent Allowance's figure, read by every Route
+    on the Allowance, sub-allowance or not.
+
+    A reader that instead picked one named window gets ClinePass wrong:
+    measured 2026-07-28, its `primary` and `secondary` both read 0% while
+    `tertiary` read 100% fully drawn. This picks the WORST live window,
+    so ClinePass binds at 100%.
+
+    Returns `None` when there is no live window to bind on: every named
+    window is absent, or every one that exists is void
+    (`window_is_void`). Either state yields no Headroom — never a 0%
+    that would read as healthy.
+    """
+    live = [
+        window
+        for window in (reading.primary, reading.secondary, reading.tertiary)
+        if window is not None
+        and not window_is_void(
+            window,
+            reading_updated_at=reading.updated_at,
+            now=now,
+            maximum_staleness_hours=maximum_staleness_hours,
+        )
+    ]
+    if not live:
+        return None
+    best = max(live, key=lambda window: window.used_percent)
+    return BindingWindow(
+        used_percent=best.used_percent,
+        window_minutes=best.window_minutes,
+        resets_at=stated_reset(best, reading_updated_at=reading.updated_at),
+    )
+
+
+def route_binding_window(
+    reading: CodexbarReading,
+    *,
+    sub_allowance_window_id: str | None,
+    now: datetime,
+    maximum_staleness_hours: float,
+) -> BindingWindow | None:
+    """The Binding Window for ONE Route: the worse of the parent's figure
+    and its own Sub-allowance's figure.
+
+    Containment runs one way (CONTEXT.md, "Sub-allowance"): the parent
+    Allowance's exhaustion reaches every Sub-allowance inside it, so the
+    parent's `binding_window` always takes part. The Sub-allowance's own
+    exhaustion says nothing about the parent, so its window binds ONLY
+    the Route that names it in `sub_allowance_window_id` — never a
+    sibling Route on the same Allowance.
+
+    `sub_allowance_window_id` is `None` for an ordinary Route, and for a
+    Sub-allowance that names no window: both read the parent's figure
+    alone, exactly as `binding_window` always has.
+
+    Measured 2026-07-28: Claude's parent window (`secondary`) read 82%
+    while its `claude-weekly-scoped-fable` extra window read 59%. The
+    parent is worse here, so it wins either way. The case this function
+    exists for is the reverse — the spec's example, and the reason the
+    Sub-allowance was declared at all: fable can run dry while the rest
+    of the Allowance has room. Reading the parent alone in that case would
+    report a Route that is about to refuse as though it had headroom to
+    spare, which is a permissive lie.
+
+    Reuses `binding_window`, `window_is_void` and `stated_reset` — this
+    is the one join ticket 05 left for ticket 06, not a second
+    derivation.
+    """
+    parent = binding_window(reading, now=now, maximum_staleness_hours=maximum_staleness_hours)
+    if sub_allowance_window_id is None:
+        return parent
+
+    extra = next(
+        (w for w in reading.extra_windows if w.id == sub_allowance_window_id), None
+    )
+    sub: BindingWindow | None = None
+    if extra is not None and not window_is_void(
+        extra.window,
+        reading_updated_at=reading.updated_at,
+        now=now,
+        maximum_staleness_hours=maximum_staleness_hours,
+    ):
+        sub = BindingWindow(
+            used_percent=extra.window.used_percent,
+            window_minutes=extra.window.window_minutes,
+            resets_at=stated_reset(extra.window, reading_updated_at=reading.updated_at),
+        )
+
+    if parent is None:
+        return sub
+    if sub is None:
+        return parent
+    return sub if sub.used_percent > parent.used_percent else parent
+
+
+def stated_reset(window: CodexbarWindow, *, reading_updated_at: str | None) -> str | None:
+    """`window`'s reset time, or `None` where it states none.
+
+    `window_is_void` reads a `resets_at` at or before the Reading's own
+    timestamp as no reset at all. Publish that decision instead of
+    echoing the value back.
+
+    Measured 2026-07-28: one provider stated `resetsAt:
+    "1970-01-01T00:00:00Z"` beside `resetDescription: "Resets soon"`.
+    Republishing the epoch tells a caller the window already refilled,
+    which is the opposite of what we just decided about it. A caller that
+    reads a reset time uses it to choose when to try again, so a wrong
+    one is worse than none.
+    """
+    resets_at = _parse_timestamp(window.resets_at)
+    if resets_at is None:
+        return None
+    updated_at = _parse_timestamp(reading_updated_at)
+    if updated_at is not None and resets_at <= updated_at:
+        return None
+    return window.resets_at
+
+
+# How many missed refresh cycles turn a record's OWN copy time
+# (`HeadroomRecord.read_at`) into a warning. `refresh_headroom` only
+# advances `read_at` when a run finds a fresh match; a provider that keeps
+# erroring, or a job that stopped running, leaves it exactly where it was
+# (see `refresh_headroom`'s docstring). Four intervals give the job room
+# for an ordinary missed tick or two before the operator is told anything.
+HEADROOM_STALE_MULTIPLIER = 4
+
+
+def headroom_source_warnings(
+    *, headroom_policy: Headroom, headroom_state: HeadroomState, now: datetime
+) -> tuple[str, ...]:
+    """One warning per mapped Allowance whose Headroom stopped refreshing.
+
+    This is a JOB-HEALTH signal, not a window-validity one: it reads
+    `HeadroomRecord.read_at`, OUR OWN copy time, never a window's
+    `resets_at`. The two are independent on purpose. A window that went
+    VOID because its own reset passed is normal and self-correcting
+    (`window_is_void`); it needs no warning, whatever `read_at` says. A
+    record whose `read_at` has not moved in `HEADROOM_STALE_MULTIPLIER`
+    refresh intervals means the job did not write it recently — either it
+    stopped running, or codexbar has been erroring for this provider on
+    every run since (`refresh_headroom` keeps the previous Reading on
+    either fault). Both read the same from here: a fault, not a refill.
+
+    A source with no record at all warns too: Policy declares it, but
+    `headroom refresh` has never once produced a match for it, which is
+    the same "no Headroom" symptom this whole ticket exists to name.
+
+    An unparsable `read_at` warns as well. An unreadable age must never
+    be mistaken for a fresh one — the same rule `window_is_void` applies
+    to an unparsable `resets_at`.
+
+    Returns `()` when Policy declares no source at all: the capability is
+    off, and silence is the correct output for it.
+    """
+    if not headroom_policy.sources:
+        return ()
+
+    threshold = timedelta(minutes=headroom_policy.interval_minutes * HEADROOM_STALE_MULTIPLIER)
+    warnings: list[str] = []
+    for allowance_id in sorted(headroom_policy.sources):
+        record = headroom_state.records.get(allowance_id)
+        if record is None:
+            warnings.append(
+                f"{allowance_id!r} declares a headroom_source but has never been "
+                "refreshed; run 'headroom refresh', or check that its refresh "
+                "job is installed and running"
+            )
+            continue
+        read_at = _parse_timestamp(record.read_at)
+        if read_at is None:
+            warnings.append(
+                f"{allowance_id!r}'s Headroom carries an unreadable 'read_at'; "
+                "treat its figure as unknown, not fresh"
+            )
+            continue
+        age = now - read_at
+        if age >= threshold:
+            warnings.append(
+                f"{allowance_id!r}'s Headroom was last refreshed "
+                f"{_format_warning_age(age)} ago, past "
+                f"{HEADROOM_STALE_MULTIPLIER} refresh intervals "
+                f"({headroom_policy.interval_minutes} min each); the refresh "
+                "job may have stopped, or codexbar may be erroring for it "
+                "on every run"
+            )
+    return tuple(warnings)
+
+
+def _format_warning_age(age: timedelta) -> str:
+    """Render a `timedelta` for a warning line, in whole minutes or hours."""
+    minutes = age.total_seconds() / 60
+    if minutes < 60:
+        return f"{minutes:.0f} min"
+    return f"{minutes / 60:.1f} h"
+
+
+def format_age(age_seconds: float | None) -> str:
+    """Render a Headroom's age for an operator, from CODEXBAR's own clock.
+
+    `None` reads `age unknown`, never `0 min`. An unreadable timestamp must
+    not read as a fresh one.
+
+    Lives here, beside the Binding Window derivation, for the reason stated
+    above it: `entitlements` and `guidance` both render this figure, so one
+    function serves both rather than two readings of one rule drifting
+    apart.
+    """
+    if age_seconds is None:
+        return "age unknown"
+    minutes = age_seconds / 60
+    if minutes < 60:
+        return f"age {minutes:.0f} min"
+    return f"age {minutes / 60:.1f} h"
+
+
+def format_used_percent(used_percent: float) -> str:
+    """Render a Binding Window's used share, never claiming 100% early.
+
+    Lives beside `format_age` for the same reason: `entitlements` and
+    `guidance` both render this figure, so one function serves both
+    rather than two readings of one rounding rule drifting apart.
+
+    `f"{value:.0f}%"` rounds 99.5 up to "100%" (Python's round-half-to-
+    even picks 100, the nearest even integer), which reads as fully
+    drawn while `_demoted_by_headroom` only fires at the raw value
+    reaching 100 exactly. A caller could then see "100%" and a
+    `recommendable` Route side by side, disagreeing about the same
+    number. Round normally below 99.5; cap the display at 99% for
+    anything under a true 100, so the two never state opposite things.
+    """
+    if used_percent >= 100:
+        return "100%"
+    rounded = round(used_percent)
+    if rounded >= 100:
+        rounded = 99
+    return f"{rounded}%"
+
+
+def reading_age_seconds(reading: CodexbarReading, *, now: datetime) -> float | None:
+    """How old `reading` is, measured from CODEXBAR's own timestamp.
+
+    Never from `HeadroomRecord.read_at`: that is our copy time, and
+    codexbar polls on its own schedule underneath it (headroom spec,
+    decision 8). `None` when `updated_at` is absent or unparsable — an
+    unknown age, never a zero one.
+
+    Clamped at zero. Codexbar's clock can run ahead of ours, and a
+    Reading is never taken in our own future: a negative result is clock
+    skew, not evidence about the Reading's freshness or staleness. Left
+    unclamped it rendered "age -120 min", which is not a real age and
+    invites the opposite misreading — that a stale figure is somehow
+    fresher than "just now". Zero is the closest true statement: this
+    Reading is not older than we can currently tell.
+    """
+    updated_at = _parse_timestamp(reading.updated_at)
+    if updated_at is None:
+        return None
+    age = (now - updated_at).total_seconds()
+    return max(age, 0.0)
+
+
+def read_headroom(path: Path) -> HeadroomState:
+    """Read Headroom State from `path`.
+
+    A missing file reads as empty, not an error: the first run has
+    none. A file that is not valid JSON, or that has no `records`
+    mapping, also reads as empty — the same rule `read_health` applies
+    to Health State, because a file broken this badly teaches us
+    nothing a restart from empty does not.
+
+    A single bad record is different. Skip it, and keep every record
+    that does parse: one bad record must never discard every good one.
+    """
+    try:
+        raw_text = path.read_text()
+    except FileNotFoundError:
+        return HeadroomState()
+
+    try:
+        raw = json.loads(raw_text)
+        raw_records = raw["records"]
+        if not isinstance(raw_records, dict):
+            raise TypeError("'records' is not a mapping")
+    except Exception:
+        return HeadroomState()
+
+    records: dict[str, HeadroomRecord] = {}
+    for allowance_id, value in raw_records.items():
+        try:
+            records[allowance_id] = _record_from_json(allowance_id, value)
+        except Exception:
+            continue
+    return HeadroomState(records=records)
+
+
+def write_headroom(path: Path, state: HeadroomState) -> None:
+    """Write Headroom State to `path`, atomically.
+
+    Write a temporary file beside `path`, then rename it into place, the
+    same pattern `write_health` uses for Health State: a reader never
+    observes a partial file.
+    """
+    document = {
+        "schema_version": _SCHEMA_VERSION,
+        "records": {
+            allowance_id: _record_to_json(record)
+            for allowance_id, record in state.records.items()
+        },
+    }
+
+    directory = path.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(document, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        os.unlink(tmp_name)
+        raise
+
+
+def real_codexbar_runner(
+    command: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
+) -> CodexbarRunner:
+    """Build the real codexbar runner: one subprocess call.
+
+    `command` is Policy's `headroom.command`, defaulting to `codexbar`.
+    Ask only for the given providers; never `--provider all`. Measured
+    2026-07-28: `--provider all` took 21-31 seconds, and four mapped
+    providers took 24 seconds.
+    """
+
+    def runner(providers: list[str]) -> str:
+        args = [command, "--format", "json"]
+        if providers:
+            args += ["--provider", ",".join(providers)]
+        completed = subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout, check=False
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"{command} exited {completed.returncode}: {completed.stderr.strip()}"
+            )
+        return completed.stdout
+
+    return runner
+
+
+@dataclass(frozen=True)
+class RefreshOutcome:
+    """What one `headroom refresh` did.
+
+    `ran` is `False` only when Policy declared no source at all, so the
+    command did nothing. `updated` and `kept_previous` name Allowance
+    ids; `failures` names the codexbar entries that failed their shape
+    check, each attributed to its provider where that survived.
+    """
+
+    ran: bool
+    message: str
+    updated: tuple[str, ...] = ()
+    kept_previous: tuple[str, ...] = ()
+    failures: tuple[str, ...] = ()
+
+
+def refresh_headroom(
+    *,
+    headroom_policy: Headroom,
+    path: Path,
+    lock_path: Path,
+    runner: CodexbarRunner,
+    now: datetime,
+) -> RefreshOutcome:
+    """Run one `headroom refresh`: ask codexbar, merge, and write.
+
+    Holds `lock_path` for the whole read-modify-write, NEVER the
+    maintainer lock at `paths.lock_path` — see the module docstring and
+    ADR 0002.
+
+    A provider codexbar could not answer for, or whose entry failed the
+    shape check, keeps its previous Reading; every other mapped
+    Allowance still updates. A total failure to run codexbar at all, or
+    a document that is not a JSON list, keeps every previous Reading
+    unchanged.
+
+    Two codexbar entries matching one declared source is treated the
+    same way: the previous Reading is kept and the ambiguity is named in
+    `failures`, never resolved by picking whichever entry iteration
+    happened to reach last (headroom spec, decision 4: "a reading that
+    cannot name its credential attaches to nothing").
+
+    An Allowance Policy no longer declares is pruned from the stored
+    records here, not merely left unread. Reading alone cannot fix this:
+    `entitlements` and `guidance` both key their own lookup by Allowance
+    id, so a record surviving under a removed id would still be found by
+    a caller that does not also check `record.source` against Policy
+    (headroom spec, decision 2b).
+    """
+    if not headroom_policy.sources:
+        return RefreshOutcome(ran=False, message="Policy declares no headroom sources; nothing to do")
+
+    provider_ids = sorted({provider_id_from_source(source) for source in headroom_policy.sources.values()})
+
+    with maintainer_lock(lock_path):
+        previous = read_headroom(path)
+        # Drop every record whose Allowance Policy no longer maps, so the
+        # file never accumulates a Reading for an Allowance the operator
+        # removed (headroom spec, decision 2b).
+        records = {
+            allowance_id: record
+            for allowance_id, record in previous.records.items()
+            if allowance_id in headroom_policy.sources
+        }
+
+        try:
+            raw_output = runner(provider_ids)
+        except Exception as exc:  # noqa: BLE001 - a runner failure reports, never crashes
+            write_headroom(path, HeadroomState(records=records))
+            return RefreshOutcome(
+                ran=True,
+                message=f"codexbar did not answer: {exc}; kept the previous Headroom State",
+                kept_previous=tuple(sorted(headroom_policy.sources)),
+            )
+
+        try:
+            document = parse_codexbar_document(raw_output)
+        except CodexbarShapeError as exc:
+            write_headroom(path, HeadroomState(records=records))
+            return RefreshOutcome(
+                ran=True,
+                message=f"codexbar's output did not parse: {exc}; kept the previous Headroom State",
+                kept_previous=tuple(sorted(headroom_policy.sources)),
+            )
+
+        readings_by_source_key: dict[str, list[CodexbarReading]] = {}
+        for reading in document.readings:
+            readings_by_source_key.setdefault(reading.source_key, []).append(reading)
+
+        read_at = now.isoformat()
+        updated: list[str] = []
+        kept: list[str] = []
+        ambiguous_failures: list[str] = []
+        for allowance_id, source in headroom_policy.sources.items():
+            matches = readings_by_source_key.get(source, [])
+            if len(matches) > 1:
+                # Two codexbar entries name the same credential. Neither
+                # is more right than the other, so keep whatever this
+                # Allowance held before rather than let iteration order
+                # pick a winner (headroom spec, decision 4).
+                kept.append(allowance_id)
+                ambiguous_failures.append(
+                    f"{allowance_id}: {len(matches)} codexbar entries matched "
+                    f"{source!r}; kept the previous Reading"
+                )
+                continue
+            reading = matches[0] if matches else None
+            if reading is None or reading.error is not None:
+                # Named in Policy, but this run gave nothing to store: no
+                # entry matched the source string, its entry failed the
+                # shape check, or codexbar itself reports an error for
+                # it. Every case keeps whatever this Allowance held
+                # before, the same rule ADR 0002 states for Health
+                # State: a provider that errors keeps its previous
+                # Reading, and every other mapped Allowance still
+                # updates.
+                kept.append(allowance_id)
+                continue
+            records[allowance_id] = HeadroomRecord(
+                allowance_id=allowance_id, source=source, reading=reading, read_at=read_at
+            )
+            updated.append(allowance_id)
+
+        write_headroom(path, HeadroomState(records=records))
+
+    message = f"updated {len(updated)} of {len(headroom_policy.sources)} mapped Allowances"
+    if document.failures:
+        message += f"; {len(document.failures)} codexbar entries failed their shape check"
+    if ambiguous_failures:
+        message += f"; {len(ambiguous_failures)} declared sources matched more than one entry"
+    return RefreshOutcome(
+        ran=True,
+        message=message,
+        updated=tuple(updated),
+        kept_previous=tuple(kept),
+        failures=(
+            tuple(f"{failure.provider or '?'}: {failure.message}" for failure in document.failures)
+            + tuple(ambiguous_failures)
+        ),
+    )
+
+
+def provider_id_from_source(source: str) -> str:
+    """The codexbar provider id embedded in a `headroom.sources` value.
+
+    Used only to build the `--provider` list this command asks codexbar
+    for. The join itself still matches the whole `source_key` string —
+    this never substitutes for that check.
+    """
+    _, _, rest = source.partition(":")
+    provider_id, _, _ = rest.partition("/")
+    return provider_id
+
+
+def _window_to_json(window: CodexbarWindow | None) -> dict[str, Any] | None:
+    if window is None:
+        return None
+    return {
+        "used_percent": window.used_percent,
+        "window_minutes": window.window_minutes,
+        "resets_at": window.resets_at,
+    }
+
+
+def _window_from_json(raw: dict[str, Any] | None) -> CodexbarWindow | None:
+    if raw is None:
+        return None
+    window_minutes = raw.get("window_minutes")
+    return CodexbarWindow(
+        used_percent=float(raw["used_percent"]),
+        window_minutes=None if window_minutes is None else float(window_minutes),
+        resets_at=raw.get("resets_at"),
+    )
+
+
+def _extra_window_to_json(extra: CodexbarExtraWindow) -> dict[str, Any]:
+    return {"id": extra.id, "title": extra.title, "window": _window_to_json(extra.window)}
+
+
+def _extra_window_from_json(raw: dict[str, Any]) -> CodexbarExtraWindow:
+    return CodexbarExtraWindow(
+        id=raw["id"], title=raw["title"], window=_window_from_json(raw["window"])
+    )
+
+
+def _error_to_json(error: CodexbarError | None) -> dict[str, Any] | None:
+    if error is None:
+        return None
+    return {"kind": error.kind, "code": error.code, "message": error.message}
+
+
+def _error_from_json(raw: dict[str, Any] | None) -> CodexbarError | None:
+    if raw is None:
+        return None
+    return CodexbarError(kind=raw["kind"], code=raw.get("code"), message=raw["message"])
+
+
+def _reading_to_json(reading: CodexbarReading) -> dict[str, Any]:
+    return {
+        "provider": reading.provider,
+        "identity": {
+            "provider_id": reading.identity.provider_id,
+            "account_email": reading.identity.account_email,
+        },
+        "primary": _window_to_json(reading.primary),
+        "secondary": _window_to_json(reading.secondary),
+        "tertiary": _window_to_json(reading.tertiary),
+        "extra_windows": [_extra_window_to_json(w) for w in reading.extra_windows],
+        "updated_at": reading.updated_at,
+        "error": _error_to_json(reading.error),
+    }
+
+
+def _reading_from_json(raw: dict[str, Any]) -> CodexbarReading:
+    identity_raw = raw["identity"]
+    return CodexbarReading(
+        provider=raw["provider"],
+        identity=CodexbarIdentity(
+            provider_id=identity_raw["provider_id"],
+            account_email=identity_raw.get("account_email"),
+        ),
+        primary=_window_from_json(raw.get("primary")),
+        secondary=_window_from_json(raw.get("secondary")),
+        tertiary=_window_from_json(raw.get("tertiary")),
+        extra_windows=tuple(
+            _extra_window_from_json(w) for w in raw.get("extra_windows", [])
+        ),
+        updated_at=raw.get("updated_at"),
+        error=_error_from_json(raw.get("error")),
+    )
+
+
+def _record_to_json(record: HeadroomRecord) -> dict[str, Any]:
+    return {
+        "allowance_id": record.allowance_id,
+        "source": record.source,
+        "reading": _reading_to_json(record.reading),
+        "read_at": record.read_at,
+    }
+
+
+def _record_from_json(allowance_id: str, raw: dict[str, Any]) -> HeadroomRecord:
+    return HeadroomRecord(
+        allowance_id=raw.get("allowance_id", allowance_id),
+        source=raw["source"],
+        reading=_reading_from_json(raw["reading"]),
+        read_at=raw["read_at"],
+    )

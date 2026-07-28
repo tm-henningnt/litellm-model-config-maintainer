@@ -29,7 +29,18 @@ from datetime import datetime
 from typing import Any
 
 from litellm_maintainer import naming
+from litellm_maintainer.codexbar import CodexbarReading, CodexbarWindow
 from litellm_maintainer.feed import Feed
+from litellm_maintainer.headroom import (
+    format_age,
+    format_used_percent,
+    BindingWindow,
+    HeadroomRecord,
+    HeadroomState,
+    binding_window,
+    reading_age_seconds,
+    window_is_void,
+)
 from litellm_maintainer.plan import PlanReport
 from litellm_maintainer.policy import (  # noqa: F401 - re-exported, see below
     FLAT_RATE,
@@ -90,6 +101,188 @@ class UnavailableOffering:
 
 
 @dataclass(frozen=True)
+class HeadroomWindowView:
+    """One named window (`primary`, `secondary`, `tertiary` or an extra),
+    as `entitlements` reports it.
+
+    `used_percent` is `None` when `void` is `True`: the window's own
+    reset has passed, so the stored figure describes a period that
+    already ended, and it must not read as a used share (headroom spec,
+    decision 8).
+    """
+
+    used_percent: float | None
+    window_minutes: float | None
+    resets_at: str | None
+    void: bool
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "used_percent": self.used_percent,
+            "window_minutes": self.window_minutes,
+            "resets_at": self.resets_at,
+            "void": self.void,
+        }
+
+
+@dataclass(frozen=True)
+class HeadroomExtraWindowView:
+    """One of codexbar's `extraRateWindows`: a Sub-allowance's own window.
+
+    Published for the record; it never binds here. `entitlements` is
+    keyed by ALLOWANCE, and containment runs one way — the Sub-allowance's
+    exhaustion says nothing about its parent — so this view must not let
+    an extra window raise the Allowance-level figure. `guidance` is the
+    one place a Sub-allowance's window binds, and only for the Routes
+    that name it (`litellm_maintainer.headroom.route_binding_window`,
+    headroom spec, decision 12).
+    """
+
+    id: str
+    title: str
+    window: HeadroomWindowView
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"id": self.id, "title": self.title, "window": self.window.as_dict()}
+
+
+@dataclass(frozen=True)
+class AllowanceHeadroom:
+    """One Allowance's Headroom, as `entitlements` reports it (ticket 04).
+
+    Built by `describe_headroom` from a `HeadroomRecord`, the clock and
+    Policy's `schedule.maximum_staleness_hours`. `binding` is never
+    `None` here: `describe_headroom` returns `None` outright, rather than
+    an `AllowanceHeadroom` with nothing to bind on, when every window is
+    void or the Reading carries none at all.
+
+    `updated_at` is codexbar's own timestamp; `read_at` is ours.
+    `age_seconds` is computed from `updated_at`, never from `read_at`
+    (headroom spec, decision 8).
+    """
+
+    allowance_id: str
+    source: str
+    provider: str
+    account_email: str | None
+    updated_at: str | None
+    read_at: str
+    age_seconds: float | None
+    binding: BindingWindow
+    primary: HeadroomWindowView | None
+    secondary: HeadroomWindowView | None
+    tertiary: HeadroomWindowView | None
+    extra_windows: tuple[HeadroomExtraWindowView, ...] = ()
+    error: dict[str, Any] | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "allowance_id": self.allowance_id,
+            "source": self.source,
+            "provider": self.provider,
+            "account_email": self.account_email,
+            "updated_at": self.updated_at,
+            "read_at": self.read_at,
+            "age_seconds": self.age_seconds,
+            "binding": {
+                "used_percent": self.binding.used_percent,
+                "window_minutes": self.binding.window_minutes,
+                "resets_at": self.binding.resets_at,
+            },
+            "primary": self.primary.as_dict() if self.primary else None,
+            "secondary": self.secondary.as_dict() if self.secondary else None,
+            "tertiary": self.tertiary.as_dict() if self.tertiary else None,
+            "extra_windows": [w.as_dict() for w in self.extra_windows],
+            "error": self.error,
+        }
+
+
+def _window_view(
+    window: CodexbarWindow | None,
+    *,
+    reading_updated_at: str | None,
+    now: datetime,
+    maximum_staleness_hours: float,
+) -> HeadroomWindowView | None:
+    """One window as `entitlements` reports it, or `None` when absent."""
+    if window is None:
+        return None
+    void = window_is_void(
+        window,
+        reading_updated_at=reading_updated_at,
+        now=now,
+        maximum_staleness_hours=maximum_staleness_hours,
+    )
+    return HeadroomWindowView(
+        used_percent=None if void else window.used_percent,
+        window_minutes=window.window_minutes,
+        resets_at=window.resets_at,
+        void=void,
+    )
+
+
+def _codexbar_error_view(reading: CodexbarReading) -> dict[str, Any] | None:
+    """The per-provider error carried on this Reading, from the last refresh.
+
+    A stored Reading with `error` set never comes from `refresh_headroom`
+    today — a provider that errors keeps its previous Reading (see
+    `litellm_maintainer.headroom.refresh_headroom`) — so this reads
+    `None` for every mapped Allowance now. It is read from the Reading
+    itself, and not hardcoded to `None`, so a future refresh that starts
+    storing an error alongside a stale Reading is visible here without
+    another change.
+    """
+    error = reading.error
+    if error is None:
+        return None
+    return {"kind": error.kind, "code": error.code, "message": error.message}
+
+
+def describe_headroom(
+    record: HeadroomRecord, *, now: datetime, maximum_staleness_hours: float
+) -> AllowanceHeadroom | None:
+    """Build the Headroom `entitlements` publishes for one Allowance.
+
+    `None` when the Reading carries no window at all (measured
+    2026-07-28: `openrouter` and `deepseek` both answer this way), or
+    every `primary`/`secondary`/`tertiary` window is void. Both states
+    are absence, and absence must never read as a healthy 0% (headroom
+    spec, decisions 2 and 8).
+    """
+    reading = record.reading
+    binding = binding_window(reading, now=now, maximum_staleness_hours=maximum_staleness_hours)
+    if binding is None:
+        return None
+
+    def view(window: CodexbarWindow | None) -> HeadroomWindowView | None:
+        return _window_view(
+            window,
+            reading_updated_at=reading.updated_at,
+            now=now,
+            maximum_staleness_hours=maximum_staleness_hours,
+        )
+
+    return AllowanceHeadroom(
+        allowance_id=record.allowance_id,
+        source=record.source,
+        provider=reading.provider,
+        account_email=reading.identity.account_email,
+        updated_at=reading.updated_at,
+        read_at=record.read_at,
+        age_seconds=reading_age_seconds(reading, now=now),
+        binding=binding,
+        primary=view(reading.primary),
+        secondary=view(reading.secondary),
+        tertiary=view(reading.tertiary),
+        extra_windows=tuple(
+            HeadroomExtraWindowView(id=extra.id, title=extra.title, window=view(extra.window))
+            for extra in reading.extra_windows
+        ),
+        error=_codexbar_error_view(reading),
+    )
+
+
+@dataclass(frozen=True)
 class Entitlement:
     """One provider's spending relationship, as we currently measure it.
 
@@ -123,6 +316,11 @@ class Entitlement:
     # Whether this Allowance tolerates load badly. True when any Offering in
     # it declares `fair_use`. See ADR 0012.
     fair_use: bool = False
+    # How much of this Allowance a source has measured, or `None`. `None`
+    # covers three cases alike: Policy declares no `headroom_source`, no
+    # Reading has been captured yet, or every window in the Reading is void.
+    # Absence must never read as free capacity (headroom spec, decision 2).
+    headroom: AllowanceHeadroom | None = None
 
     @property
     def unavailable(self) -> int:
@@ -175,6 +373,7 @@ class Entitlement:
             "candidates": self.candidates,
             "earliest_refill_at": refill.isoformat() if refill else None,
             "unavailable_offerings": [o.as_dict() for o in self.unavailable_offerings],
+            "headroom": self.headroom.as_dict() if self.headroom else None,
         }
 
 
@@ -418,13 +617,48 @@ def derive(
     report: PlanReport,
     now: datetime,
     warnings: tuple[str, ...] = (),
+    headroom_state: HeadroomState | None = None,
 ) -> EntitlementView:
     """Derive the Entitlement view. Pure: reads values, returns a value.
 
     `report` comes from `plan` over the same Feed, Policy and Health
     State, so this view and `status` can never disagree about what is
     offered.
+
+    `headroom_state` is `None` by default, so a caller that has not read
+    Headroom State yet (or a test that predates ticket 04) gets exactly
+    the view it always got, every `headroom` field `None`. Each
+    Allowance's Headroom is built once here, from that Allowance's own
+    `HeadroomRecord`, `now` and Policy's `schedule.maximum_staleness_hours`
+    — see `describe_headroom`.
+
+    A stored record publishes only when Policy STILL declares its
+    Allowance in `headroom.sources`, AND the record's own `source` still
+    equals what Policy currently states for that id. Neither check is
+    redundant with `refresh_headroom` pruning the file: an Allowance
+    removed from Policy between one refresh and the next still sits on
+    disk until the next refresh runs, and a REMAPPED source (the same
+    Allowance id, pointed at a different codexbar identity) is never
+    pruned at all, because `refresh_headroom` only drops ids Policy no
+    longer names. Reading a Reading whose Allowance mapping already
+    changed is the fault this guards: Gemini was mapped 2026-07-28 and
+    unmapped 2026-07-29 precisely because its figure's meaning is
+    unknown, and a stale record must not keep publishing it (headroom
+    spec, decision 2).
     """
+    maximum_staleness_hours = policy.schedule.maximum_staleness_hours
+    headroom_by_allowance: dict[str, AllowanceHeadroom] = {}
+    if headroom_state is not None:
+        for allowance_id, record in headroom_state.records.items():
+            declared_source = policy.headroom.sources.get(allowance_id)
+            if declared_source is None or record.source != declared_source:
+                continue
+            described = describe_headroom(
+                record, now=now, maximum_staleness_hours=maximum_staleness_hours
+            )
+            if described is not None:
+                headroom_by_allowance[allowance_id] = described
+
     admitted_by_provider: dict[str, list[str]] = {}
     for offering_id in report.admitted:
         provider_id = offering_id.partition(":")[0]
@@ -475,16 +709,18 @@ def derive(
             for offering_id in sorted(excluded)
         )
 
+        allowance_id = allowance_id_for_provider(provider_id)
         entitlements.append(
             Entitlement(
                 provider_id=provider_id,
-                allowance_id=allowance_id_for_provider(provider_id),
+                allowance_id=allowance_id,
                 kind=rule.entitlement or PER_MODEL,
                 cost_bases=tuple(sorted(bases)),
                 answering=len(admitted),
                 unavailable_offerings=unavailable,
                 withheld=withheld_counts.get(provider_id, 0),
                 candidates=candidate_counts.get(provider_id, 0),
+                headroom=headroom_by_allowance.get(allowance_id),
             )
         )
 
@@ -518,7 +754,12 @@ def derive(
     # Order matters to a consumer indexing the list, so the Feed providers
     # keep the positions they have always had.
     entitlements.extend(
-        _declared_entitlements(policy=policy, report=report, health=health)
+        _declared_entitlements(
+            policy=policy,
+            report=report,
+            health=health,
+            headroom_by_allowance=headroom_by_allowance,
+        )
     )
 
     return EntitlementView(
@@ -534,7 +775,11 @@ def derive(
 
 
 def _declared_entitlements(
-    *, policy: Policy, report: PlanReport, health: dict[str, OfferingHealth]
+    *,
+    policy: Policy,
+    report: PlanReport,
+    health: dict[str, OfferingHealth],
+    headroom_by_allowance: dict[str, AllowanceHeadroom],
 ) -> list[Entitlement]:
     """One Entitlement per Declared Allowance, ordered by Allowance id.
 
@@ -591,6 +836,7 @@ def _declared_entitlements(
                 answering=sum(1 for d in group if d.alias in report.admitted),
                 unavailable_offerings=unavailable,
                 fair_use=any(d.fair_use for d in group),
+                headroom=headroom_by_allowance.get(allowance),
             )
         )
     return entitlements
@@ -648,6 +894,35 @@ def _pool_note(entitlement: Entitlement) -> str:
     return "one shared pool"
 
 
+
+def _headroom_line(headroom: AllowanceHeadroom | None) -> str | None:
+    """One line naming the Binding Window's figure, or `None` when absent.
+
+    Absence — Policy names no source, no Reading exists yet, or every
+    window in it is void — prints nothing here. It must never print a
+    reassuring 0%.
+    """
+    if headroom is None:
+        return None
+    binding = headroom.binding
+    window = f" ({binding.window_minutes:.0f} min)" if binding.window_minutes else ""
+    resets = f", resets {binding.resets_at}" if binding.resets_at else ""
+    percent = format_used_percent(binding.used_percent)
+    return (
+        f"  headroom: {percent} of its Binding Window{window}"
+        f"{resets} — {format_age(headroom.age_seconds)} ({headroom.source})"
+    )
+
+
+def _headroom_cell(headroom: AllowanceHeadroom | None) -> str:
+    """The Markdown table cell for one Allowance's Headroom."""
+    if headroom is None:
+        return "—"
+    binding = headroom.binding
+    percent = format_used_percent(binding.used_percent)
+    return f"{percent} ({format_age(headroom.age_seconds)})"
+
+
 def _entitlement_label(entitlement: Entitlement) -> str:
     """What to call this entry in a rendering.
 
@@ -695,6 +970,9 @@ def render_text(view: EntitlementView) -> str:
         refill = entitlement.earliest_refill_at
         if refill is not None:
             lines.append(f"  earliest refill: {refill.isoformat()}")
+        headroom_line = _headroom_line(entitlement.headroom)
+        if headroom_line is not None:
+            lines.append(headroom_line)
         for offering in entitlement.unavailable_offerings:
             detail = f"  unavailable: {offering.offering_id}"
             if offering.alias:
@@ -740,8 +1018,8 @@ def render_markdown(view: EntitlementView) -> str:
         lines.append("Policy names no provider.")
         return "\n".join(lines) + "\n"
 
-    lines.append("| Allowance | State | Pool | Cost | Answering | Earliest refill |")
-    lines.append("| --- | --- | --- | --- | --- | --- |")
+    lines.append("| Allowance | State | Pool | Cost | Answering | Earliest refill | Headroom |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- |")
     for e in view.entitlements:
         basis = e.cost_basis or "/".join(e.cost_bases) or "unknown"
         if e.fair_use:
@@ -749,7 +1027,8 @@ def render_markdown(view: EntitlementView) -> str:
         refill = e.earliest_refill_at
         lines.append(
             f"| `{_entitlement_label(e)}` | {e.state} | {e.kind} | {basis} | "
-            f"{e.answering}/{e.in_scope} | {refill.isoformat() if refill else '—'} |"
+            f"{e.answering}/{e.in_scope} | {refill.isoformat() if refill else '—'} | "
+            f"{_headroom_cell(e.headroom)} |"
         )
     lines.append("")
 

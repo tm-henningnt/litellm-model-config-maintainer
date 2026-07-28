@@ -1,0 +1,209 @@
+"""Policy's `headroom` block: which Allowance each codexbar Reading joins.
+
+Assert external behaviour: what `parse_policy` returns, and what makes it
+raise `PolicyError` naming the offending key. See ADR 0012 and the
+headroom spec, decision 3 and decision 5.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from litellm_maintainer.policy import (
+    DEFAULT_HEADROOM_COMMAND,
+    DEFAULT_HEADROOM_INTERVAL_MINUTES,
+    DEFAULT_HEADROOM_TIMEOUT_SECONDS,
+    Headroom,
+    PolicyError,
+    parse_policy,
+)
+from test_policy import _valid_policy_dict
+
+
+def test_a_policy_naming_no_headroom_block_gets_the_all_empty_default():
+    policy = parse_policy(_valid_policy_dict())
+
+    assert policy.headroom == Headroom()
+    assert policy.headroom.sources == {}
+    assert policy.headroom.command == DEFAULT_HEADROOM_COMMAND
+    assert policy.headroom.interval_minutes == DEFAULT_HEADROOM_INTERVAL_MINUTES
+    assert policy.headroom.timeout_seconds == DEFAULT_HEADROOM_TIMEOUT_SECONDS
+
+
+def test_sources_join_an_allowance_id_to_a_codexbar_identity():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "pool:claude-subscription": "codexbar:claude/operator@example.com",
+            "provider:cline": "codexbar:clinepass/operator@example.com",
+            "provider:opencode-go": "codexbar:opencodego/",
+        }
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.sources["pool:claude-subscription"] == (
+        "codexbar:claude/operator@example.com"
+    )
+    assert policy.headroom.sources["provider:opencode-go"] == "codexbar:opencodego/"
+
+
+def test_command_and_interval_minutes_are_optional_with_stated_defaults():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}}
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.command == "codexbar"
+    assert policy.headroom.interval_minutes == 15
+
+
+def test_a_test_may_point_command_at_a_fixture_script():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"command": "/path/to/fixture-codexbar", "sources": {}}
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.command == "/path/to/fixture-codexbar"
+
+
+@pytest.mark.parametrize(
+    "allowance_id",
+    ["cline-pass", "claude-subscription", "openai:cline", ""],
+)
+def test_a_source_key_that_is_not_a_well_formed_allowance_id_is_rejected(allowance_id):
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {allowance_id: "codexbar:claude/operator@example.com"}}
+
+    with pytest.raises(PolicyError, match="headroom.sources"):
+        parse_policy(raw)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "clinepass/operator@example.com",  # missing the 'codexbar:' prefix
+        "codexbar:clinepass",  # missing the '/'
+        "codexbar:",
+    ],
+)
+def test_a_malformed_source_value_is_rejected(source):
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {"provider:cline": source}}
+
+    with pytest.raises(PolicyError, match="headroom.sources"):
+        parse_policy(raw)
+
+
+# --- Defect 6: `timeout_seconds` --------------------------------------------
+#
+# Measured 2026-07-28: 24s for four mapped providers, 21-31s for every
+# provider codexbar knows. A fifth or sixth mapped provider plausibly
+# crosses the fixed 40s timeout, after which every refresh times out and
+# the capability goes stale for good. Stating it in Policy lets the
+# operator raise it without a code change.
+
+
+def test_timeout_seconds_defaults_when_the_headroom_block_names_none():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}}
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.timeout_seconds == DEFAULT_HEADROOM_TIMEOUT_SECONDS
+
+
+def test_timeout_seconds_may_be_stated_explicitly():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}, "timeout_seconds": 90}
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.timeout_seconds == 90
+
+
+def test_timeout_seconds_must_be_a_positive_number():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}, "timeout_seconds": 0}
+
+    with pytest.raises(PolicyError, match="headroom.timeout_seconds"):
+        parse_policy(raw)
+
+
+def test_timeout_seconds_rejects_a_non_number():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}, "timeout_seconds": "40"}
+
+    with pytest.raises(PolicyError, match="headroom.timeout_seconds"):
+        parse_policy(raw)
+
+
+def test_an_unrecognised_headroom_key_is_rejected():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}, "not_a_real_key": True}
+
+    with pytest.raises(PolicyError, match="headroom"):
+        parse_policy(raw)
+
+
+def test_the_example_policy_declares_headroom_and_leaves_codex_unmapped():
+    from pathlib import Path
+
+    from litellm_maintainer.policy import load_policy
+
+    example = Path(__file__).parent.parent / "policy.example.yaml"
+    policy = load_policy(example)
+
+    assert policy.headroom.sources  # the example demonstrates the block, not an empty one
+    for source in policy.headroom.sources.values():
+        assert not source.startswith("codexbar:codex/")
+
+
+# --- `demote_at_full` (ticket 08) -------------------------------------------
+#
+# The demotion capability itself lives in `guidance.py` and is tested there.
+# This file covers only how Policy parses the flag: default off, explicit
+# either way, and that the shipped example states it off.
+
+
+def test_demote_at_full_defaults_false_when_the_headroom_block_names_no_flag():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}}
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.demote_at_full is False
+
+
+def test_demote_at_full_defaults_false_with_no_headroom_block_at_all():
+    policy = parse_policy(_valid_policy_dict())
+
+    assert policy.headroom.demote_at_full is False
+
+
+def test_demote_at_full_may_be_stated_true():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}, "demote_at_full": True}
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.demote_at_full is True
+
+
+def test_demote_at_full_must_be_a_bool():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}, "demote_at_full": "true"}
+
+    with pytest.raises(PolicyError, match="headroom.demote_at_full"):
+        parse_policy(raw)
+
+
+def test_the_example_policy_ships_with_demote_at_full_off():
+    from pathlib import Path
+
+    from litellm_maintainer.policy import load_policy
+
+    example = Path(__file__).parent.parent / "policy.example.yaml"
+    policy = load_policy(example)
+
+    assert policy.headroom.demote_at_full is False

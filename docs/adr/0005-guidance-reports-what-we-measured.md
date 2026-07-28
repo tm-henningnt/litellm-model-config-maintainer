@@ -1,5 +1,10 @@
 # Guidance ranks Canonical Models and never claims a balance
 
+**Superseded 2026-07-28 by ADR 0013.** ClinePass and OpenCode Go, named
+below as Entitlements that publish nothing, now publish a figure through
+`codexbar`. ADR 0013 states what changed and what did not. The reasoning
+below is kept as written, for the record of why the answer was once no.
+
 `guidance` answers "what should I use for this kind of work" for a
 calling agent. It ranks Canonical Models by one of the Feed's own
 quality scores, filtered to what Health State says answers now, and

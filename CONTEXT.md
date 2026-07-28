@@ -116,6 +116,12 @@ At most half the operator's Claude weekly quota may go to
 whole quota can run out with fable's own half unspent. Stated in
 Policy, never inferred, and it names no percentage — the provider sets
 that and can change it without telling us.
+
+A Reading may measure a Sub-allowance on its own, separately from its
+parent Allowance. Policy names the window that measures it, beside the
+`sub_allowance` declaration, because containment still runs one way: a
+Route binds on the worse of its own window and its parent's, never the
+reverse.
 _Avoid_: sub-pool, nested quota, tier
 
 **Exhausted**:
@@ -140,7 +146,7 @@ Alias, because it has no Feed id. The proxy knows only the Alias, so an
 Observation must be translated to the Health Key before it is folded in.
 _Avoid_: offering key, model key, id
 
-### The six files
+### The seven files
 
 Each has exactly one writer. That rule is the point.
 
@@ -193,6 +199,12 @@ reported as Candidates, so a notification can tell "added" or "new"
 apart from "unchanged". Written only by the code that calls
 `notify.write_previous_run_state`, once, at the end of a run.
 _Avoid_: cache
+
+**Headroom State**:
+Readings of Allowances and Sub-allowances, one per source, with the
+source's own timestamp and ours. Holds Readings only, nothing derived
+from them. Written only by `headroom refresh`.
+_Avoid_: cache, balance file
 
 ### The tools
 
@@ -337,8 +349,29 @@ Never derived from an Alias or from a `group` heading. Both encode the
 allowance by convention, and a convention is an operator setting: a guess
 from either breaks the day it changes. See ADR 0012.
 An Allowance is a key, never a balance. Nothing here knows how much of one
-is left (ADR 0005).
+is left, unless a Headroom names it — see ADR 0013.
 _Avoid_: pool, account, quota, budget
+
+**Headroom**:
+How much of an Allowance is spent, as a source measured it. An Allowance
+stays a key; a Headroom is a Reading about it. Measured, and it lags: a
+second caller can spend from the same credential between the Reading and
+the moment it is read, so it is never a reservation. See ADR 0013.
+_Avoid_: quota, balance, budget, remaining, credit
+
+**Reading**:
+One measurement of one Allowance at one time, carrying the source's own
+timestamp, never ours. A Reading ages from that timestamp, not from when
+we last read it.
+_Avoid_: sample, snapshot, poll
+
+**Binding Window**:
+The window inside a Reading with the highest used share. A source states
+several windows at once — a daily cap beside a weekly one, say — and they
+run down at different rates. The Binding Window decides the figure a
+Route publishes, because a Route that reports its calmest window is
+wrong about the one that will refuse first.
+_Avoid_: primary window, worst case, active window
 
 **Fair use**:
 An Allowance that tolerates load badly: unmetered under a fair-use clause,
