@@ -62,7 +62,12 @@ The redirect is the caller's; these commands never write a file themselves.
 ```
 
 Pin `schema_version` if you parse this. It rises when a field changes meaning or
-leaves; a new field does not raise it.
+leaves; a new field does not raise it. So pin the major and tolerate fields you do
+not know — `allowance_id` and `fair_use` arrived on 2026-07-28 and this stayed `3`.
+
+`guidance` and `entitlements` carry SEPARATE versions. `entitlements` rose to `2`
+on 2026-07-28, when declared offerings gained one entry per allowance; `guidance`
+did not move.
 
 ### A row
 
@@ -88,7 +93,9 @@ last but is always present — never dropped.
 | `alias` | **what you send to the proxy as the model id** |
 | `offering_id` | `<provider>:<provider_model_id>`, the feed's own id |
 | `provider_id` | feed provider, or `declared` for an operator-declared entry |
-| `cost_basis` | `free`, `flat_rate`, `metered`, `passthrough`, `unknown` |
+| `cost_basis` | `free`, `flat_rate`, `metered`, `passthrough`, `unknown`. A provider may state its own in Policy, overriding what the feed's pricing kind implies — the feed cannot see an account plan |
+| `allowance_id` | **what gets billed.** Two routes sharing this share one ceiling. `provider:<id>` for a feed provider; `pool:<name>`, `credential:<VARIABLE>` or `alias:<alias>` for a declared one. **Filter on this, not `provider_id`**, which reads `declared` for every declared route. Never build one from an alias |
+| `fair_use` | the allowance is unmetered under a fair-use clause. `cost_basis` still says who bills; this says it tolerates load badly. Require it be named rather than failing over into it. Changes no ranking |
 | `entitlement` | `shared_pool`, `per_model`, or `declared` |
 | `available` | the proxy still serves this alias. `false` means "model not found" if you call it |
 | `exhausted` | a recorded quota exhaustion has not cleared. The alias IS served and IS callable, but will almost certainly refuse until `refills_at` |
@@ -168,12 +175,14 @@ From the classifier, on both routes and entitlement entries:
 | --- | --- |
 | `state` | `healthy` (all answering), `degraded` (some), `dry` (none), `empty` (policy admits none) |
 | `cost_basis` | the single basis, or `null` when the provider mixes several |
+| `allowance_id` | the same key a route carries, so the two answers join |
+| `fair_use` | true when any offering in this allowance declares it |
 | `cost_bases` | every basis present |
 | `answering` / `unavailable` / `in_scope` | counts of admitted offerings |
 | `withheld` | offerings the operator deliberately holds back; never probed |
 | `candidates` | offerings awaiting the operator's approval; not offered |
 | `earliest_refill_at` | soonest refill among the unavailable; `null` when none stated |
-| `declared` | operator-declared offerings, which have no provider |
+| `declared` | **deprecated duplicate.** Every declared offering, summed. Each also appears as its own `entitlements[]` entry since schema 2, so NEVER sum `answering` across both — that counts every declared offering twice. Kept only so an older consumer does not break |
 
 `state` is arithmetic over measured offerings. It is never a prediction: a
 `shared_pool` provider with three models still answering reports `degraded`,

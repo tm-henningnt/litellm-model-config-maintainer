@@ -114,6 +114,33 @@ passthrough route cost 2.93 USD. `unknown` may be money, so treat it as money.
 `--limit` caps the rows; the output states what it dropped, so a capped list
 never reads as the whole picture.
 
+### Read `allowance_id` to refuse capacity, never `provider_id`
+
+Each route carries `allowance_id`: what gets billed. Two routes sharing that
+string share one ceiling, so draining one drains the other.
+
+Every declared route reports `provider_id: "declared"`, so filtering on that drops
+two subscription seats and a private host together. Measured 2026-07-28: excluding
+the `declared` bucket cost 20 routes of 70, where refusing one allowance costs 4.
+
+Forms are `provider:<id>` for a feed provider, and `pool:<name>`,
+`credential:<VARIABLE>` or `alias:<alias>` for a declared one. Use the whole string
+as a key. Never build one yourself from an alias: the aliases do encode the seat,
+and the naming rule is an operator setting, so a guess breaks when it changes.
+
+`entitlements` reports one entry per allowance under the same id, so pick a route
+in `guidance` and read its ceiling in `entitlements`.
+
+### `fair_use: true` means name it, do not fail over into it
+
+The allowance is unmetered under a fair-use clause, with no number stating the
+line. Its `cost_basis` still reads `flat_rate`, because that is who bills — the
+flag is the part that is not safe.
+
+So a Role accepting `flat_rate` by default walks into it when its free routes
+drain. Require it be named, the way `metered` and `passthrough` already must be,
+and pace bulk work when you use it. It changes no ranking.
+
 ### Read the source of every figure
 
 A row carries `score_source` and each route carries `rate_source`. Three values:
@@ -155,9 +182,10 @@ output. Never on bulk code.
 litellm-maintainer entitlements --json
 ```
 
-One entry per provider, with `state` reading `healthy`, `degraded`, `dry` or
+One entry per ALLOWANCE, with `state` reading `healthy`, `degraded`, `dry` or
 `empty`, plus every offering that is admitted but not currently callable, with
-its reason and refill time:
+its reason and refill time. Each carries the same `allowance_id` a route does,
+so the two answers join:
 
 ```
 <provider-b>-token-plan  dry  shared_pool  flat_rate

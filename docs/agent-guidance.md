@@ -73,6 +73,39 @@ Its `entitlement` reads `declared`, which is the third value that field
 takes; the other two, `shared_pool` and `per_model`, apply to a provider
 the Feed publishes.
 
+## Which allowance pays for this Route
+
+Each Route carries `allowance_id`: what gets billed. Two Routes sharing that
+string share one ceiling, so draining one drains the other.
+
+Read it, never `provider_id`, when you want to refuse or cap capacity. Every
+Declared Route reports `provider_id: "declared"`, so filtering on that drops
+two subscription seats and a private host together. On this proxy, refusing
+one allowance costs 4 Routes of 70; refusing the `declared` bucket cost 20.
+
+The forms are `provider:<id>` for a Feed provider, and `pool:<name>`,
+`credential:<VARIABLE>` or `alias:<alias>` for a Declared one. Use the whole
+string as a key; the prefix is part of it.
+
+Never derive it yourself from an Alias. The Aliases do encode the seat, and
+the naming rule is an operator setting, so a guess breaks the day it changes.
+
+`entitlements` reports one entry per allowance under the same id, so pick a
+Route here and read its ceiling there.
+
+## A fair-use allowance needs naming, not failover
+
+`fair_use: true` means the allowance is unmetered under a fair-use clause,
+with no number stating the line. Its `cost_basis` still reads `flat_rate`,
+because that is who bills — the flag is the part that is not safe.
+
+So a Role accepting `flat_rate` by default will fail over into it
+unthrottled. Require it be named, the way `metered` and `passthrough` already
+must be, and pace bulk work when you do use it.
+
+It changes no ranking. A fair-use Route sorts by its cost basis like any
+other, so the flag never quietly hides one behind a worse Route.
+
 ## A flat-rate Route is not free at the margin
 
 `rate_is_list_price` is `true` on a `free` or `flat_rate` Route. The rate
@@ -121,7 +154,7 @@ this row carries), `capabilities`, `callable_now`, `why` (one line stating
 why the row ranks where it does), and `routes`.
 
 Each route carries `alias`, `offering_id`, `provider_id`, `cost_basis`,
-`entitlement`, `available`, `rate_is_list_price`,
+`allowance_id`, `fair_use`, `entitlement`, `available`, `rate_is_list_price`,
 `input_usd_per_1m_tokens`, `output_usd_per_1m_tokens`, `rate_source`,
 `context_tokens`, `max_output_tokens`, `wide_alias`, `exhausted`,
 `recommendable`, `reason`, and `refills_at`. `reason` and `refills_at` are
@@ -201,9 +234,18 @@ models, and the variable when a session serves one.
 litellm-maintainer entitlements --policy $LITELLM_MAINTAINER_HOME/policy.yaml
 ```
 
-`entitlements` answers that question, provider by provider: the
+`entitlements` answers that question, allowance by allowance: the
 Entitlement kind, the cost, how many Offerings answer now, and the
 earliest refill time for one that does not.
+
+Each entry carries `allowance_id`, the same key `guidance` puts on a Route,
+so the two answers join. A Declared allowance gets a full entry — a private
+host used to report one aggregate count with no `state` and no refill time,
+so the only way to find its ceiling was to hit it.
+
+WARNING: `declared` still reports the same Offerings in aggregate, kept so an
+older consumer does not break. Never sum `answering` across `entitlements`
+AND `declared`; that counts every Declared Offering twice.
 
 ## No command reports a remaining balance
 

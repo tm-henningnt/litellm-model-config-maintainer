@@ -79,6 +79,29 @@ providers:
       - "example-mixed-provider:coder-large"
       - "example-mixed-provider:coder-small"
 
+  # A provider that is free to THIS account, where the Feed cannot see the
+  # plan and therefore prices it.
+  #
+  # `cost_basis` states what the provider costs this account, overriding what
+  # the Feed's pricing kind implies. Two measured cases on 2026-07-28: one
+  # provider is free to the account and the Feed marks its Offerings `paid`
+  # or `unknown`; another is covered by a consumer subscription and the Feed
+  # prices it per token. Both read as spend, so a caller told to treat
+  # `metered` and `unknown` as money avoided capacity already paid for.
+  #
+  # Set it ONLY where the Feed cannot see the account's plan. It changes what
+  # `guidance` and `entitlements` report and nothing else: it never filters
+  # an Offering, never reaches the Generated Config, and never overrides the
+  # Feed's token RATES. A rate is a number the Feed measured; this is a
+  # statement about who bills. See ADR 0012.
+  #
+  # WARNING: do not reach for a `pricing` filter here instead. A provider
+  # whose free tier is an account entitlement publishes no `free` Offerings,
+  # so a pricing filter admits nothing at all.
+  example-account-free-provider:
+    mode: all
+    cost_basis: "free"
+
   # A provider needing a translation override for one exceptional case.
   example-legacy-provider:
     mode: named
@@ -339,9 +362,18 @@ declared:
 
   # A private host on a fixed-rate plan. The operator states the rate,
   # because the plan's rate is not the public mirror's price.
+  #
+  # `fair_use` marks an allowance that tolerates load badly: unmetered under
+  # a fair-use clause, with no number stating the line. It is NOT a Cost
+  # Basis — `cost_basis` says who bills, and this plan does bill flat rate.
+  # Load tolerance is a second question, so it gets a second field.
+  #
+  # Set it and a caller must name this host rather than failing over into it
+  # when its free capacity drains. It changes no ranking. See ADR 0012.
   - alias: "claude-example-private-host-model"
     reference_model: "example-vendor/example-model"
     cost_basis: "flat_rate"
+    fair_use: true
     pricing:
       input_usd_per_1m_tokens: 0.25
       output_usd_per_1m_tokens: 0.50

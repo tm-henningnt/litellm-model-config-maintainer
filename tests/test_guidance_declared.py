@@ -204,12 +204,39 @@ def _entitlement_view(*, declared, admitted, excluded=(), health=None):
     )
 
 
-def test_declared_offerings_are_counted_outside_the_entitlement_list():
-    """An Entitlement is a relationship with a provider. A Declared Offering has none."""
+def test_a_declared_offering_now_gets_its_own_entitlement_entry():
+    """Reversed on 2026-07-28, deliberately.
+
+    This test used to assert `[e.provider_id for e in view.entitlements] ==
+    ["openrouter"]` — that a Declared Offering reached no entry at all. The
+    reasoning was that an Entitlement is a relationship with a PROVIDER and
+    a Declared Offering has none. That held, and the result was still wrong:
+    a whole private host reported one aggregate count with no `state`, no
+    `reason` and no refill time, so the only way to find its ceiling was to
+    hit it.
+
+    An Entitlement is keyed by Allowance now, and a Declared Offering has
+    one. See ADR 0012.
+    """
+    view = _entitlement_view(declared=[DIRECT, PASSTHROUGH], admitted=("claude-direct",))
+
+    entry = next(e for e in view.entitlements if e.provider_id == "declared")
+    assert entry.allowance_id == "alias:claude-direct"
+    assert entry.answering == 1
+    assert entry.state == "healthy"
+    # The Feed provider keeps its position, so a consumer indexing the list
+    # reads what it always read.
+    assert view.entitlements[0].provider_id == "openrouter"
+
+
+def test_the_declared_aggregate_survives_beside_the_new_entries():
+    """`declared` is kept so an existing consumer does not break. It reports
+    the same Offerings, so summing both would double-count."""
     view = _entitlement_view(declared=[DIRECT, PASSTHROUGH], admitted=("claude-direct",))
 
     assert view.declared_answering == 1
-    assert [e.provider_id for e in view.entitlements] == ["openrouter"]
+    declared_entries = [e for e in view.entitlements if e.provider_id == "declared"]
+    assert sum(e.answering for e in declared_entries) == view.declared_answering
 
 
 def test_an_excluded_declared_offering_is_reported_with_its_reason():

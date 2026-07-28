@@ -319,4 +319,8 @@ def test_as_dict_carries_schema_version():
 
     document = view.as_dict()
 
-    assert document["schema_version"] == "1"
+    # Raised to "2" on 2026-07-28: `entitlements` gained one entry per
+    # Declared Allowance, so iterating the list yields Offerings it never
+    # yielded before and `declared` now duplicates them. Pinned to a literal
+    # rather than to the constant, so a bump has to be deliberate.
+    assert document["schema_version"] == "2"

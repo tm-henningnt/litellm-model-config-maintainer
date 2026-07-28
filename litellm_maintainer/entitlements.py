@@ -111,6 +111,18 @@ class Entitlement:
     unavailable_offerings: tuple[UnavailableOffering, ...] = ()
     withheld: int = 0
     candidates: int = 0
+    # The Allowance this entry describes: the same key `guidance` puts on
+    # every Route (CONTEXT.md, "Allowance"). It is what lets a caller join
+    # the two answers — pick a Route in `guidance`, then read that
+    # allowance's ceiling here.
+    #
+    # A Feed provider's is `provider:<id>`. A Declared group's names the
+    # credential or the pool, so two subscription seats behind one provider
+    # prefix are two entries and not one.
+    allowance_id: str | None = None
+    # Whether this Allowance tolerates load badly. True when any Offering in
+    # it declares `fair_use`. See ADR 0012.
+    fair_use: bool = False
 
     @property
     def unavailable(self) -> int:
@@ -150,6 +162,8 @@ class Entitlement:
         refill = self.earliest_refill_at
         return {
             "provider_id": self.provider_id,
+            "allowance_id": self.allowance_id,
+            "fair_use": self.fair_use,
             "entitlement": self.kind,
             "state": self.state,
             "cost_basis": self.cost_basis,
@@ -168,11 +182,27 @@ class Entitlement:
 class EntitlementView:
     """Every Entitlement, plus what the whole picture was derived from.
 
-    Declared Offerings sit outside the Entitlement list on purpose. An
-    Entitlement is a relationship with one provider, and a Declared
-    Offering has no Feed provider at all. They still need reporting, or
-    the answer to "why is claude-opus-5 missing" appears nowhere, so they
-    get their own counts and their own unavailable list.
+    Declared Offerings used to sit outside `entitlements` entirely, on the
+    reasoning that an Entitlement is a relationship with one PROVIDER and a
+    Declared Offering has no Feed provider. That reasoning held and the
+    result was still wrong: a whole private host reported one aggregate
+    count, with no `state`, no `reason` and no `earliest_refill_at`, so a
+    caller could not tell a drained seat from a healthy one and the only way
+    to find a ceiling was to hit it.
+
+    An Entitlement is now keyed by ALLOWANCE, not by provider, and a
+    Declared Offering has one of those. So each Declared Allowance gets a
+    full entry, ordered after the Feed providers.
+
+    WARNING: `declared` remains, reporting the same Offerings in aggregate.
+    Two readings of one fact, kept so an existing consumer does not break.
+    Never sum `answering` across `entitlements` AND `declared`; that
+    double-counts every Declared Offering.
+
+    The two agree exactly, and did not before. `declared` counted each
+    Client-Facing Variant as an Offering of its own, so the operator's 20
+    Declared Offerings read 24. A variant shares its sibling's Health Key
+    (ADR 0007), so it was never an Offering; the count is corrected here.
     """
 
     entitlements: tuple[Entitlement, ...] = ()
@@ -204,7 +234,12 @@ class EntitlementView:
 # Consumers parse this output, so it carries its own version. Raise it
 # when a field changes meaning or leaves; adding a field does not need a
 # raise.
-SCHEMA_VERSION = "1"
+#
+# Raised to "2" on 2026-07-28: `entitlements` gained one entry per Declared
+# Allowance. That is not an added field — iterating the list yields
+# Offerings it never yielded before, and `declared` still reports the same
+# ones, so a consumer summing both now double-counts. See ADR 0012.
+SCHEMA_VERSION = "2"
 
 
 def cost_basis_for_pricing_kind(kind: str | None) -> str:
@@ -244,6 +279,68 @@ def declared_pool_id(declared) -> str | None:
     if isinstance(credential, str) and credential:
         return f"credential:{credential}"
     return None
+
+
+# The prefix litellm uses to read a credential out of the process
+# environment. Stripped from an Allowance id, so the id names a variable
+# and never looks like a value.
+_ENVIRONMENT_PREFIX = "os.environ/"
+
+# The Allowance id namespaces. A caller uses the whole string as a key, so
+# the prefix keeps two kinds of allowance from colliding: a provider named
+# `gdm` and a credential named `gdm` are not the same allowance.
+ALLOWANCE_PROVIDER = "provider"
+ALLOWANCE_POOL = "pool"
+ALLOWANCE_CREDENTIAL = "credential"
+ALLOWANCE_ALIAS = "alias"
+
+# The `provider_id` a Declared Offering reports: it has no Feed provider,
+# because the Feed does not publish it at all. Defined here rather than in
+# `guidance`, which imports this module, so one string serves both answers.
+# `guidance.DECLARED_PROVIDER` is an alias of it.
+DECLARED_PROVIDER_ID = "declared"
+
+
+def allowance_id_for_provider(provider_id: str) -> str:
+    """The Allowance id of a Discovered Offering's provider.
+
+    The Feed states one `credential_hint` per provider, so a provider IS an
+    allowance for a Discovered Offering. Same shape as `pool_siblings`
+    builds for its own grouping.
+    """
+    return f"{ALLOWANCE_PROVIDER}:{provider_id}"
+
+
+def allowance_id_for_declared(declared) -> str:
+    """The Allowance id of a Declared Offering. Never `None`.
+
+    An **Allowance** is what gets billed (CONTEXT.md). This is the key a
+    caller uses to refuse or cap one allowance without touching another, so
+    three properties matter more than beauty:
+
+    1. **It is derived from the credential, never from `group`.** `group` is
+       a heading the Generated Config prints; `policy.py` says it "names
+       nothing the code acts on". A key derived from a display sentence
+       changes when somebody rewrites the sentence, and nothing would show
+       that the client's cap had silently moved. ADR 0009 and ADR 0012.
+    2. **It carries no credential VALUE.** `os.environ/GDM_API_KEY` reduces
+       to `credential:GDM_API_KEY`: a variable name, which is not a secret,
+       and which cannot be mistaken for one.
+    3. **It is never `None`.** `declared_pool_id` returns `None` for an
+       Offering with neither a named pool nor a credential, because it
+       answers "which pool propagates a Probe" and such an Offering
+       propagates to nobody. This answers "who is billed", and the answer
+       there is "itself" — so it falls back to the Alias. A `null` would
+       make every unpooled Offering read as one shared allowance, which is
+       the opposite of the truth.
+    """
+    pool = declared_pool_id(declared)
+    if pool is None:
+        return f"{ALLOWANCE_ALIAS}:{declared.alias}"
+    kind, _, value = pool.partition(":")
+    if kind == "named":
+        return f"{ALLOWANCE_POOL}:{value}"
+    return f"{ALLOWANCE_CREDENTIAL}:{value.removeprefix(_ENVIRONMENT_PREFIX)}"
 
 
 def pool_siblings(*, feed: Feed, policy: Policy) -> dict[str, frozenset[str]]:
@@ -355,10 +452,17 @@ def derive(
         excluded = excluded_by_provider.get(provider_id, [])
 
         bases = set()
-        for offering_id in list(admitted) + list(excluded):
-            offering = feed.offering(offering_id)
-            if offering is not None:
-                bases.add(cost_basis_for_pricing_kind(offering.pricing_kind))
+        if rule.cost_basis is not None:
+            # Policy states what this provider costs THIS account, so the
+            # Feed's pricing kind is not consulted at all. It cannot see an
+            # account plan, and a provider that is free here reads `paid`
+            # there. One basis, because Policy states one.
+            bases.add(rule.cost_basis)
+        else:
+            for offering_id in list(admitted) + list(excluded):
+                offering = feed.offering(offering_id)
+                if offering is not None:
+                    bases.add(cost_basis_for_pricing_kind(offering.pricing_kind))
 
         unavailable = tuple(
             UnavailableOffering(
@@ -374,6 +478,7 @@ def derive(
         entitlements.append(
             Entitlement(
                 provider_id=provider_id,
+                allowance_id=allowance_id_for_provider(provider_id),
                 kind=rule.entitlement or PER_MODEL,
                 cost_bases=tuple(sorted(bases)),
                 answering=len(admitted),
@@ -388,6 +493,14 @@ def derive(
     declared_answering = 0
     declared_unavailable: list[UnavailableOffering] = []
     for declared in policy.declared:
+        # A Client-Facing Variant is the same Offering under a second name
+        # and shares its sibling's Health Key (ADR 0007), so it is not an
+        # Offering of its own. Counting it reported the operator's 20
+        # Declared Offerings as 24, and the per-Allowance entries below —
+        # which never counted it — disagreed with this total by exactly the
+        # 4 variants. Corrected on 2026-07-28, with SCHEMA_VERSION.
+        if declared.variant_of is not None:
+            continue
         if declared.alias in report.admitted:
             declared_answering += 1
         elif declared.alias in report.excluded:
@@ -401,6 +514,13 @@ def derive(
                 )
             )
 
+    # One entry per Declared Allowance, AFTER the sorted Feed providers.
+    # Order matters to a consumer indexing the list, so the Feed providers
+    # keep the positions they have always had.
+    entitlements.extend(
+        _declared_entitlements(policy=policy, report=report, health=health)
+    )
+
     return EntitlementView(
         entitlements=tuple(entitlements),
         declared_answering=declared_answering,
@@ -411,6 +531,69 @@ def derive(
         derived_at=now,
         warnings=warnings,
     )
+
+
+def _declared_entitlements(
+    *, policy: Policy, report: PlanReport, health: dict[str, OfferingHealth]
+) -> list[Entitlement]:
+    """One Entitlement per Declared Allowance, ordered by Allowance id.
+
+    Grouped by `allowance_id_for_declared`, so the credential decides — two
+    ChatGPT seats behind one `openai/` prefix are two allowances, and one
+    running dry says nothing about the other (ADR 0009).
+
+    A Client-Facing Variant contributes nothing. It is the same Offering
+    under a second name and shares its sibling's `health_key`, so counting
+    it would report a host as twice its real size.
+
+    `withheld` and `candidates` are always 0. A Declared Offering is never a
+    Candidate — declaring one is already the decision (CONTEXT.md) — and
+    Policy's `withheld` map keys on Feed Offering ids.
+    """
+    from litellm_maintainer.guidance import _declared_cost_basis
+
+    members: dict[str, list[Any]] = {}
+    for declared in policy.declared:
+        if declared.variant_of is not None:
+            continue
+        if declared.alias not in report.admitted and declared.alias not in report.excluded:
+            continue
+        members.setdefault(allowance_id_for_declared(declared), []).append(declared)
+
+    entitlements: list[Entitlement] = []
+    for allowance in sorted(members):
+        group = members[allowance]
+        unavailable = tuple(
+            UnavailableOffering(
+                offering_id=declared.alias,
+                alias=declared.alias,
+                reason=_health_field(health, declared.alias, "reason"),
+                bucket=_health_field(health, declared.alias, "bucket"),
+                refills_at=_health_field(health, declared.alias, "reset_at"),
+            )
+            for declared in sorted(group, key=lambda d: d.alias)
+            if declared.alias in report.excluded
+        )
+        # Every member states one Entitlement kind. They should agree, and
+        # `shared_pool` wins if they do not: one member sharing the pool
+        # means the pool is shared, whatever a sibling forgot to say.
+        kind = (
+            SHARED_POOL
+            if any((d.entitlement or PER_MODEL) == SHARED_POOL for d in group)
+            else PER_MODEL
+        )
+        entitlements.append(
+            Entitlement(
+                provider_id=DECLARED_PROVIDER_ID,
+                allowance_id=allowance,
+                kind=kind,
+                cost_bases=tuple(sorted({_declared_cost_basis(d) for d in group})),
+                answering=sum(1 for d in group if d.alias in report.admitted),
+                unavailable_offerings=unavailable,
+                fair_use=any(d.fair_use for d in group),
+            )
+        )
+    return entitlements
 
 
 def _health_field(health: dict[str, OfferingHealth], offering_id: str, name: str):
@@ -465,6 +648,19 @@ def _pool_note(entitlement: Entitlement) -> str:
     return "one shared pool"
 
 
+def _entitlement_label(entitlement: Entitlement) -> str:
+    """What to call this entry in a rendering.
+
+    A Feed provider is its own name. Every Declared entry reports
+    `provider_id: "declared"`, so four allowances would print one word four
+    times; each shows its Allowance id instead, which is what distinguishes
+    one subscription seat from the next.
+    """
+    if entitlement.provider_id != DECLARED_PROVIDER_ID:
+        return entitlement.provider_id
+    return entitlement.allowance_id or DECLARED_PROVIDER_ID
+
+
 def render_text(view: EntitlementView) -> str:
     """Render the Entitlement view for an operator to read."""
     lines: list[str] = []
@@ -482,8 +678,10 @@ def render_text(view: EntitlementView) -> str:
 
     for entitlement in view.entitlements:
         basis = entitlement.cost_basis or "/".join(entitlement.cost_bases) or "unknown"
+        if entitlement.fair_use:
+            basis += " (fair use)"
         lines.append(
-            f"{entitlement.provider_id}  {entitlement.state}  "
+            f"{_entitlement_label(entitlement)}  {entitlement.state}  "
             f"{entitlement.kind}  {basis}"
         )
         lines.append(
@@ -509,9 +707,13 @@ def render_text(view: EntitlementView) -> str:
 
     if view.declared_in_scope:
         lines.append(
-            f"declared  {view.declared_answering} of {view.declared_in_scope} answering"
+            f"declared (total)  {view.declared_answering} of "
+            f"{view.declared_in_scope} answering"
         )
-        lines.append("  Offerings you declared. The Feed does not publish them.")
+        lines.append(
+            "  Every Offering you declared, summed. Each Allowance is also "
+            "listed above; do not add the two."
+        )
         for offering in view.declared_unavailable:
             lines.append(
                 f"  unavailable: {offering.alias} — "
@@ -538,13 +740,15 @@ def render_markdown(view: EntitlementView) -> str:
         lines.append("Policy names no provider.")
         return "\n".join(lines) + "\n"
 
-    lines.append("| Provider | State | Pool | Cost | Answering | Earliest refill |")
+    lines.append("| Allowance | State | Pool | Cost | Answering | Earliest refill |")
     lines.append("| --- | --- | --- | --- | --- | --- |")
     for e in view.entitlements:
         basis = e.cost_basis or "/".join(e.cost_bases) or "unknown"
+        if e.fair_use:
+            basis += " (fair use)"
         refill = e.earliest_refill_at
         lines.append(
-            f"| `{e.provider_id}` | {e.state} | {e.kind} | {basis} | "
+            f"| `{_entitlement_label(e)}` | {e.state} | {e.kind} | {basis} | "
             f"{e.answering}/{e.in_scope} | {refill.isoformat() if refill else '—'} |"
         )
     lines.append("")

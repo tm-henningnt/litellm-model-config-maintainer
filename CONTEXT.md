@@ -326,6 +326,27 @@ A Reference Model's rate is what another vendor charges. It ranks the
 relative burn; it never states this Route's bill.
 _Avoid_: proxy model, equivalent, alias target
 
+**Allowance**:
+What gets billed for a Route, named by a stable id. Two Routes sharing an
+Allowance share one ceiling, and draining one drains the other.
+The CREDENTIAL identifies it, because the credential is what gets billed
+(ADR 0009). A Feed provider is `provider:<id>`; a Declared Offering is
+`pool:<name>` when Policy names one, else `credential:<VARIABLE>`, else
+`alias:<alias>` for an Offering that is its own allowance.
+Never derived from an Alias or from a `group` heading. Both encode the
+allowance by convention, and a convention is an operator setting: a guess
+from either breaks the day it changes. See ADR 0012.
+An Allowance is a key, never a balance. Nothing here knows how much of one
+is left (ADR 0005).
+_Avoid_: pool, account, quota, budget
+
+**Fair use**:
+An Allowance that tolerates load badly: unmetered under a fair-use clause,
+with no number stating the line. Operator-stated, and separate from the
+Cost Basis on purpose — a Cost Basis says who bills, and a fair-use plan
+bills flat rate. It changes no ranking; a caller filters on it.
+_Avoid_: throttled, rate-limited, soft limit
+
 **Source of a figure**:
 Where one number in a guidance answer came from: `feed` (an Offering this
 proxy serves), `reference` (a Reference Model) or `operator` (the operator

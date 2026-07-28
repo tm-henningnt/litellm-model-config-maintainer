@@ -33,11 +33,14 @@ from typing import Any
 
 from litellm_maintainer import naming
 from litellm_maintainer.entitlements import (
+    DECLARED_PROVIDER_ID,
     FLAT_RATE,
     FREE,
     METERED,
     PASSTHROUGH,
     UNKNOWN_BASIS,
+    allowance_id_for_declared,
+    allowance_id_for_provider,
     cost_basis_for_pricing_kind,
 )
 from litellm_maintainer.classify import REASON_QUOTA_EXHAUSTED
@@ -56,6 +59,22 @@ from litellm_maintainer.reduce import OfferingHealth
 # gained `rate_source`, and a Declared Offering naming a Reference Model
 # folds onto that model's row instead of forming an unscored row of its
 # own. See ADR 0011.
+#
+# READ THIS BEFORE BUMPING. Both bumps above accompanied a new field, so
+# the pattern looks like "a new field bumps". It is not. Each bump was for
+# the ROW FOLDING that shipped with the field — a variant folding onto its
+# sibling, then a Reference Model folding onto a model's row — because a
+# consumer counting rows got a different answer afterwards. The fields rode
+# along.
+#
+# A purely additive field does NOT bump. `allowance_id` and `fair_use`
+# arrived on 2026-07-28 and this stayed "3", because a consumer that
+# ignores them parses exactly what it parsed before.
+#
+# The rule matters in one direction especially: a downstream client pins
+# major 3 and fails loudly on anything else, so a bump it was not told
+# about takes the whole proxy away from it. Coordinate a real bump; never
+# reach for one out of caution.
 SCHEMA_VERSION = "3"
 
 # The axes are the Feed's own score names, so this module invents no
@@ -79,7 +98,11 @@ PREFERABLE_BASES = (FREE, FLAT_RATE)
 # The provider id a Declared Offering reports. It has no Feed provider,
 # because the Feed does not publish it at all. This value marks that
 # fact instead of leaving the field empty.
-DECLARED_PROVIDER = "declared"
+#
+# Defined in `entitlements`, which reports the same string on a Declared
+# Allowance entry. Two definitions of one wire value drift, and this one is
+# read by a client.
+DECLARED_PROVIDER = DECLARED_PROVIDER_ID
 
 # Where a number came from. A caller weighs a Feed figure against an
 # operator's figure differently, so the answer never presents one as the
@@ -114,6 +137,28 @@ class Route:
     cost_basis: str
     available: bool
     entitlement: str
+    # Which Allowance this Route draws on: the thing that gets billed
+    # (CONTEXT.md, "Allowance"). Two Routes sharing this string share one
+    # ceiling, and draining one drains the other.
+    #
+    # `provider_id` cannot answer this. Every Declared Route reports
+    # `declared`, so before this field a client could not tell one
+    # subscription seat from another, and could not refuse a fair-use host
+    # without refusing every Declared Route with it.
+    #
+    # Never derived from an Alias. The Aliases here do encode the seat, and
+    # guessing from them is exactly what this field exists to prevent: the
+    # naming rule is an operator setting, so a guess breaks the day it
+    # changes. See ADR 0012.
+    allowance_id: str | None = None
+    # Whether this Route's Allowance tolerates load badly — an unmetered
+    # plan under a "fair use" clause. Operator-stated; the Feed has no such
+    # concept, so a Discovered Route is always `False`.
+    #
+    # It does NOT change this Route's rank. It is a risk, not a cost, so the
+    # Route still sorts by its cost basis and a caller filters on this
+    # field. See ADR 0012.
+    fair_use: bool = False
     input_usd_per_1m_tokens: float | None = None
     output_usd_per_1m_tokens: float | None = None
     # Where the two rates above came from: `SOURCE_FEED`,
@@ -175,6 +220,8 @@ class Route:
             "offering_id": self.offering_id,
             "provider_id": self.provider_id,
             "cost_basis": self.cost_basis,
+            "allowance_id": self.allowance_id,
+            "fair_use": self.fair_use,
             "entitlement": self.entitlement,
             "available": self.available,
             "rate_is_list_price": self.rate_is_list_price,
@@ -277,6 +324,10 @@ class GuidanceRow:
             parts.append("billed to the calling client's own credential")
         else:
             parts.append("unpriced, so treat it as billable")
+        if route.fair_use:
+            # Said in words as well as in a field, because the cost basis
+            # beside it reads as safe and this is the part that is not.
+            parts.append("fair-use allowance, so pace bulk work or name it first")
         if self.capabilities and self.capabilities_are_operator_stated:
             parts.append("capabilities stated by the operator, not the Feed")
         alternatives = sum(1 for r in self.routes if r.available) - 1
@@ -529,7 +580,19 @@ def derive(
                 alias=alias,
                 offering_id=offering_id,
                 provider_id=offering.provider_id,
-                cost_basis=cost_basis_for_pricing_kind(offering.pricing_kind),
+                # Policy's own statement wins over the Feed's pricing kind.
+                # The Feed cannot see an account-level plan: it marks Groq
+                # `paid` or `unknown` on an account where every call is free.
+                cost_basis=(
+                    rule.cost_basis
+                    if rule is not None and rule.cost_basis is not None
+                    else cost_basis_for_pricing_kind(offering.pricing_kind)
+                ),
+                allowance_id=allowance_id_for_provider(offering.provider_id),
+                # The Feed states no fair-use clause for any Offering, and
+                # absence must not read as a claim either way. `False` is the
+                # operator's default too, so both kinds agree.
+                fair_use=False,
                 available=available,
                 entitlement=rule.entitlement if rule is not None else "per_model",
                 input_usd_per_1m_tokens=offering.pricing.get("input_usd_per_1m_tokens"),
@@ -597,6 +660,8 @@ def derive(
                 offering_id=declared.alias,
                 provider_id=DECLARED_PROVIDER,
                 cost_basis=_declared_cost_basis(declared),
+                allowance_id=allowance_id_for_declared(declared),
+                fair_use=declared.fair_use,
                 available=declared.alias in report.admitted,
                 entitlement="declared",
                 input_usd_per_1m_tokens=input_rate,
@@ -933,9 +998,12 @@ def render_text(guidance: Guidance) -> str:
         lines.append(f"   why: {row.why}")
         for position, route in enumerate(row.routes, start=1):
             state = "available" if route.available else (route.reason or "excluded")
+            basis = route.cost_basis
+            if route.fair_use:
+                basis += " (fair use)"
             detail = (
-                f"   {position}. {route.alias}  {route.cost_basis}  "
-                f"{route.provider_id}  {state}"
+                f"   {position}. {route.alias}  {basis}  "
+                f"{route.allowance_id or route.provider_id}  {state}"
             )
             rate = _rate_note(route)
             if rate:
@@ -1012,16 +1080,19 @@ def render_markdown(guidance: Guidance) -> str:
         # their case.
         lines.append(row.why[:1].upper() + row.why[1:] + ".")
         lines.append("")
-        lines.append("| # | Alias | Cost | Rate per 1M | Provider | State |")
+        lines.append("| # | Alias | Cost | Rate per 1M | Allowance | State |")
         lines.append("| --- | --- | --- | --- | --- | --- |")
         for position, route in enumerate(row.routes, start=1):
             state = "available" if route.available else (route.reason or "excluded")
             if route.refills_at is not None:
                 state += f" (refills `{route.refills_at.isoformat()}`)"
+            basis = route.cost_basis
+            if route.fair_use:
+                basis += " (fair use)"
             lines.append(
-                f"| {position} | `{route.alias}` | {route.cost_basis} | "
+                f"| {position} | `{route.alias}` | {basis} | "
                 f"{_rate_note(route) or 'unstated'} | "
-                f"`{route.provider_id}` | {state} |"
+                f"`{route.allowance_id or route.provider_id}` | {state} |"
             )
         lines.append("")
 

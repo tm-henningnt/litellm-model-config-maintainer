@@ -79,6 +79,7 @@ PROVIDER_RULE_KEYS = {
     "entitlement",
     "response_envelope_key",
     "plan_edition",
+    "cost_basis",
 }
 FEED_KEYS = {"url", "credential_env", "maximum_age_hours"}
 
@@ -125,6 +126,7 @@ DECLARED_KEYS = {
     "reference_model",
     "cost_basis",
     "pricing",
+    "fair_use",
 }
 DECLARED_PRICING_KEYS = {"input_usd_per_1m_tokens", "output_usd_per_1m_tokens"}
 PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
@@ -214,6 +216,22 @@ class ProviderRule:
     whose catalogue mixes subscription and pay-as-you-go Offerings, or
     the pay-as-you-go ones disappear. Only the operator knows which
     edition they hold; it can never be inferred from the provider id.
+
+    `cost_basis` states what this provider costs THIS account, overriding
+    what the Feed's pricing kind implies. Set it only where the Feed
+    cannot see the account's plan.
+
+    Two measured cases, both on 2026-07-28. Groq is free to this account
+    and the Feed marks its Offerings `paid` or `unknown`, never `free`,
+    because it cannot see the plan. Gemini is covered by a Google One AI
+    Plus subscription and the Feed prices it per token. Both therefore
+    read as spend, so a caller instructed to treat `metered` and
+    `unknown` as money avoided capacity already paid for.
+
+    It changes what `guidance` and `entitlements` REPORT and nothing
+    else. It never filters an Offering, never reaches the Generated
+    Config, and never overrides the Feed's token RATES: a rate is a
+    number the Feed measured, and this is a statement about who bills.
     """
 
     mode: str
@@ -223,6 +241,7 @@ class ProviderRule:
     entitlement: str = PER_MODEL
     response_envelope_key: str | None = None
     plan_edition: str | None = None
+    cost_basis: str | None = None
 
 
 @dataclass(frozen=True)
@@ -309,6 +328,9 @@ class DeclaredOffering:
     `reference_model`, `cost_basis` and `pricing` give a caller the
     numbers it needs to weigh this Offering against a Feed one. See each
     field below, and ADR 0011.
+
+    `fair_use` says the allowance tolerates load badly. It is a separate
+    field from `cost_basis` on purpose: see ADR 0012.
     """
 
     alias: str
@@ -391,6 +413,23 @@ class DeclaredOffering:
     # `rate_is_list_price`, the same distinction `pricing.py` writes into
     # the Generated Config.
     pricing: dict[str, float] | None = None
+
+    # Whether this Offering's allowance tolerates load badly: a plan that is
+    # unmetered under a "fair use" clause, with no number stating the line.
+    #
+    # Deliberately NOT a Cost Basis. A Cost Basis answers who bills, and a
+    # fair-use host bills flat rate — that is simply true. Load tolerance is
+    # a second question, so it gets a second field. One term, one meaning.
+    #
+    # It exists because `flat_rate` is honest about the billing and wrong
+    # about the risk: a downstream Role accepts `flat_rate` by default, so a
+    # fair-use host sits in every failover path, and a bulk batch whose free
+    # Routes drain walks into it unthrottled. A caller reads this field to
+    # require the host be named before it is used. See ADR 0012.
+    #
+    # `False` by default, and never `None`: a Policy that says nothing
+    # claims the allowance takes load normally, which is the safe reading.
+    fair_use: bool = False
 
     @property
     def health_key(self) -> str:
@@ -582,6 +621,15 @@ def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
         if not envelope_key:
             raise PolicyError(f"'{prefix}.response_envelope_key' must not be empty")
 
+    cost_basis = raw.get("cost_basis")
+    if cost_basis is not None:
+        cost_basis = _require_str(cost_basis, f"{prefix}.cost_basis")
+        if cost_basis not in VALID_COST_BASES:
+            raise PolicyError(
+                f"'{prefix}.cost_basis' must be one of "
+                f"{sorted(VALID_COST_BASES)}, got {cost_basis!r}"
+            )
+
     return ProviderRule(
         mode=mode,
         pricing=pricing,
@@ -590,6 +638,7 @@ def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
         entitlement=entitlement,
         response_envelope_key=envelope_key,
         plan_edition=plan_edition,
+        cost_basis=cost_basis,
     )
 
 
@@ -734,6 +783,7 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
                 f"{sorted(VALID_COST_BASES)}, got {cost_basis!r}"
             )
     pricing = _parse_declared_pricing(raw.get("pricing"), prefix)
+    fair_use = _require_bool(raw.get("fair_use", False), f"{prefix}.fair_use")
     return DeclaredOffering(
         alias=alias,
         litellm_params=dict(litellm_params),
@@ -750,6 +800,7 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
         reference_model=reference_model,
         cost_basis=cost_basis,
         pricing=pricing,
+        fair_use=fair_use,
     )
 
 
