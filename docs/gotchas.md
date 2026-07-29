@@ -879,3 +879,33 @@ ClinePass — none of those names a Tier).
 
 Re-check `allowances` by hand after every Tier change on every mapped
 credential. Nothing here will ever remind you.
+
+## codexbar drops an extra window between calls, and restores it
+
+An `extraRateWindows` entry is not stable across consecutive calls.
+
+Measured 2026-07-29 on the operator's Claude Allowance:
+`claude-weekly-scoped-fable` was present, absent, then present again
+across three `codexbar --format json` calls about one minute apart. No
+Policy changed. No vendor release landed. Repeating the call with
+`--provider claude` alone reproduced both answers.
+
+Two things follow, and both are already handled:
+
+- **`headroom refresh` writes what it read.** A Reading taken during a
+  drop holds no extra window, so every Offering that draws on it reports
+  no Headroom until the next Reading catches the window again. It reports
+  no Headroom; it never reports free capacity.
+- **`doctor` does not fail a `members` key on the flap.**
+  `headroom.member.unreachable.<id>.<key>` passes when the live Reading
+  omits a key and Headroom State holds a Reading that publishes it, and
+  its detail says so. It still fails when neither publishes the key,
+  which is the real rot this check exists to catch.
+
+Do not correct a `members` line because one call disagreed with it. Run
+the command again first.
+
+A related earlier measurement, on 2026-07-28: codexbar published
+`claude-weekly-scoped-all-model` at 18:48Z and had dropped it by 20:52Z.
+That looked like a vendor removing a window. Read against the 2026-07-29
+measurement, it is more likely the same flap.

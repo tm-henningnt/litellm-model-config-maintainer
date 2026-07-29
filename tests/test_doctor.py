@@ -866,6 +866,37 @@ def test_a_member_key_naming_neither_a_slot_nor_an_extra_window_fails():
     assert check.remedy is not None
 
 
+def test_a_member_key_a_stored_reading_publishes_passes_when_the_live_one_omits_it():
+    # codexbar drops an extra window and restores it between consecutive
+    # calls -- measured 2026-07-29 on `claude-weekly-scoped-fable`, present,
+    # absent and present again across three calls one minute apart. Failing
+    # on that flap sends the operator to correct a correct line.
+    policy = _policy_with_gemini_windows(members={"gemini-extra-window": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_gemini_reading(),)  # publishes no extra window
+    kwargs["headroom_stored_extra_window_ids"] = {"pool:gemini": frozenset({"gemini-extra-window"})}
+
+    check = _check(
+        diagnose(**kwargs), "headroom.member.unreachable.pool:gemini.gemini-extra-window"
+    )[0]
+
+    assert check.ok is True
+    assert "intermittently" in check.detail
+
+
+def test_a_member_key_no_stored_reading_publishes_still_fails():
+    policy = _policy_with_gemini_windows(members={"gemini-typo": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_gemini_reading(),)
+    kwargs["headroom_stored_extra_window_ids"] = {"pool:gemini": frozenset({"some-other-window"})}
+
+    check = _check(diagnose(**kwargs), "headroom.member.unreachable.pool:gemini.gemini-typo")[0]
+
+    assert check.ok is False
+
+
 def test_a_member_key_with_no_live_reading_raises_no_unreachable_check():
     # No Reading at all means the key cannot be judged -- a Check that
     # cannot measure must not fail (same rule as `_headroom_mapping_checks`

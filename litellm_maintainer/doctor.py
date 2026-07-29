@@ -466,6 +466,7 @@ def _tick_installed_check(tick_installed: bool | None, plist_path: str) -> Check
 def _headroom_mapping_checks(
     policy: Policy,
     headroom_readings: tuple[CodexbarReading, ...] | None,
+    stored_extra_window_ids: dict[str, frozenset[str]] | None = None,
 ) -> list[Check]:
     """Checks 1, 2 and 4: a declared source that matches no Reading, one
     that matches several, and a declared slot
@@ -594,8 +595,34 @@ def _headroom_mapping_checks(
             continue
         declared_slot_ids = set(policy.headroom.source_windows.get(allowance_id, {}).values())
         extra_window_ids = {window.id for window in reading.extra_windows}
+        stored_ids = (stored_extra_window_ids or {}).get(allowance_id, frozenset())
         for member_key in sorted(policy.headroom.source_members[allowance_id]):
             if member_key in declared_slot_ids or member_key in extra_window_ids:
+                continue
+            if member_key in stored_ids:
+                # The live Reading omits this window, and a Reading already
+                # on disk publishes it. codexbar drops an extra window and
+                # restores it between consecutive calls -- measured
+                # 2026-07-29, `claude-weekly-scoped-fable` was present,
+                # absent and present again across three calls one minute
+                # apart, with no Policy change and no vendor release.
+                #
+                # A mapping this check failed on that flap would send the
+                # operator to correct a line that is already correct. So
+                # report the flap and pass: the window is reachable, and a
+                # Reading that catches it fills the Headroom in.
+                checks.append(
+                    Check(
+                        name=f"headroom.member.unreachable.{allowance_id}.{member_key}",
+                        ok=True,
+                        detail=(
+                            f"{member_key!r} is missing from the Reading codexbar "
+                            "published just now, and Headroom State holds one that "
+                            "publishes it. The mapping is correct; codexbar drops "
+                            "this window intermittently."
+                        ),
+                    )
+                )
                 continue
             checks.append(
                 Check(
@@ -1055,6 +1082,7 @@ def diagnose(
     headroom_binary_present: bool = False,
     headroom_installed_interval_seconds: int | None = None,
     headroom_plist_path: str = "",
+    headroom_stored_extra_window_ids: dict[str, frozenset[str]] | None = None,
 ) -> Diagnosis:
     """Run every check and return the `Diagnosis`.
 
@@ -1146,7 +1174,9 @@ def diagnose(
     checks.extend(_litellm_patch_checks(litellm_patches))
     checks.extend(_journal_callback_checks(served_configs or {}))
     checks.append(_tick_installed_check(tick_installed, tick_plist_path))
-    checks.extend(_headroom_mapping_checks(policy, headroom_readings))
+    checks.extend(
+        _headroom_mapping_checks(policy, headroom_readings, headroom_stored_extra_window_ids)
+    )
     run_check = _headroom_run_check(policy, headroom_run_error)
     if run_check is not None:
         checks.append(run_check)

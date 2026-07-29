@@ -1560,6 +1560,31 @@ def _headroom_installed_interval_seconds(args: argparse.Namespace) -> tuple[int 
     return interval, str(path)
 
 
+def _headroom_stored_extra_window_ids(home: Path) -> dict[str, frozenset[str]]:
+    """Which extra windows each Allowance's stored Reading publishes.
+
+    Read from Headroom State, never from a live call. `doctor` uses it for
+    exactly one purpose: to pass a `members` key that the live Reading
+    omits and a stored Reading holds. codexbar drops an extra window and
+    restores it between consecutive calls, and a check that failed on that
+    flap would send the operator to correct a correct line.
+
+    Returns an empty mapping when no state file exists. Never raises: an
+    unreadable state file leaves the check exactly as strict as it was.
+    """
+    from litellm_maintainer.headroom import read_headroom
+    from litellm_maintainer.paths import headroom_path
+
+    try:
+        state = read_headroom(headroom_path(home))
+    except Exception:  # noqa: BLE001 - an unreadable state file weakens no check
+        return {}
+    return {
+        allowance_id: frozenset(window.id for window in record.reading.extra_windows)
+        for allowance_id, record in state.records.items()
+    }
+
+
 def _headroom_readings(policy) -> tuple[tuple | None, str | None]:
     """Ask codexbar for every mapped provider's CURRENT identity.
 
@@ -1707,6 +1732,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         ),
         headroom_installed_interval_seconds=headroom_interval_seconds,
         headroom_plist_path=headroom_plist_path,
+        # Headroom State's own view of which extra windows exist. Read
+        # only to keep a `members` check from failing on a window codexbar
+        # drops between calls; see `_headroom_mapping_checks`.
+        headroom_stored_extra_window_ids=_headroom_stored_extra_window_ids(home),
     )
 
     if getattr(args, "json", False):

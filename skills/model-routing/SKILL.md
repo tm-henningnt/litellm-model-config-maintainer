@@ -167,6 +167,12 @@ allowance, no reading exists yet, every window in the reading has expired, or
 `headroom refresh` has not run. Read `null` as unknown. Never read it as free
 capacity, and never print it as `0%`.
 
+One route reading `null` while its siblings on the same allowance read a figure
+is a fifth state, and it means the same thing: unknown. The source drops a
+sub-allowance window between calls and restores it, so a reading taken during a
+drop leaves that one route with nothing. Treat the route as unmeasured. Do not
+conclude its cap was lifted.
+
 The figure lags: a second caller can spend from the same credential between
 the reading and your dispatch, so it is a report, never a reservation. On
 most operators' Policy it changes no ranking and no `recommendable` — a

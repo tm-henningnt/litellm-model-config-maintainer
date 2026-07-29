@@ -22,7 +22,7 @@ endpoints return non-standard response shapes. Nobody wants to re-test
 
 ## Design
 
-Six files. Each has exactly one writer, so no process can overwrite
+Seven files. Each has exactly one writer, so no process can overwrite
 another's work. See
 [ADR 0001](./docs/adr/0001-one-writer-per-file.md).
 
@@ -32,6 +32,7 @@ another's work. See
 | `feed.json` | Fetch | the Feed's own published Offerings, as of one download |
 | `state/observations.jsonl` | the proxy | failures seen in real traffic |
 | `state/health.json` | the maintainer | current health per Offering |
+| `state/headroom.json` | `headroom refresh` | how drawn each Allowance is, as a source measured it |
 | `config.yaml` | the Generator | the output litellm reads |
 | Previous-run record | the code that ends a run | what the last run offered and reported, for "added" vs. "new" |
 
@@ -60,6 +61,41 @@ precise, and the code uses them.
 - **States each model's token limits**, from what the source states, so a
   caller reading `/v1/models` is told the real window rather than a guess.
   See [ADR 0006](./docs/adr/0006-a-stated-limit-comes-from-a-source.md).
+- **Reports how drawn each Allowance is**, when you point it at a source
+  that measures one. This is optional. See below.
+
+### Optional: how much of an Allowance is left
+
+`guidance` and `entitlements` answer "which model, and may I spend?". They
+do not answer "how much is left". Nothing in the Feed states that, because
+a ceiling belongs to your credential and not to the model.
+
+An external source can measure it. Point the tool at one, and every Route
+and every Entitlement carries a **Headroom**: the share drawn, the window
+it binds on, and when that window resets.
+
+    litellm-maintainer headroom refresh --env <env file>
+
+This is off by default. Omit `headroom` from your Policy and no Reading is
+taken, no seventh file appears, and every published Headroom reads `null`.
+
+Two rules bound it, and both matter:
+
+- **A Reading never rewrites the Generated Config.** A drawn Allowance
+  changes what `guidance` recommends. It never removes an alias from the
+  proxy. Removal stays with the Probe and the Health State.
+- **A missing Headroom is not free capacity.** `null` means nobody
+  measured it. Read `headroom_state`, never the absence of a figure.
+
+You must state the mapping yourself: which source key measures which
+Allowance, and which Offerings draw on which window. The tool infers none
+of it, because a wrong guess reads exactly like a right one.
+**Verify each mapping against the provider's own dashboard before you
+write it.** No check here can catch a source that was wrong from the start.
+
+Read [ADR 0013](./docs/adr/0013-a-headroom-reports-what-a-source-measured.md)
+and the Headroom section of
+[docs/operations.md](./docs/operations.md).
 
 ### One feature you probably do not need
 
@@ -204,7 +240,13 @@ steps 1 to 12 were already done:
     hardcoded table is the exact failure the skill exists to prevent.
 17. Keep the rules short. Long instructions load into every session and
     cost context. Point at the skill; do not restate it.
-18. If I ask for a snapshot to read myself, write one with
+18. Ask me whether I run a source that measures how drawn each Allowance
+    is. If I do not, stop here. If I do, follow the Headroom section of
+    docs/operations.md. Map one Allowance at a time. Show me the source's
+    figure, and let me check it against that provider's own dashboard,
+    before you write the mapping into my Policy. Never guess a mapping
+    from a name.
+19. If I ask for a snapshot to read myself, write one with
     `litellm-maintainer guidance --for coding --format markdown` to its
     own file. Put today's date and the word "snapshot" on its first line,
     so nobody mistakes it for live data.

@@ -81,6 +81,42 @@ litellm-maintainer probe --feed $LITELLM_MAINTAINER_HOME/feed.json --policy $LIT
 
 Add `--provider <provider-id>` to force only one provider.
 
+## Map an Allowance to a Headroom source
+
+No Headroom appears until you state the mapping. The tool infers none of
+it. Do this once per Allowance.
+
+**Verify the source against the provider's own dashboard first.** Nothing
+here can catch a source that was wrong from the start.
+
+1.  List what the source measures. Run `codexbar --format json`.
+2.  Read `providerID` and `accountEmail` on each entry. The source key is
+    `codexbar:<providerID>/<accountEmail>`. Some providers publish no
+    `accountEmail`; their key ends at the slash.
+3.  Read the same provider's slot labels. Run `codexbar --provider <id>`.
+    The JSON never labels the three slots; the text output does.
+4.  Decide the shape from those labels. `Session`, `5-hour`, `Weekly` and
+    `Monthly` name nested time windows, so a plain string is correct.
+    `Pro` and `Flash` name models, so state a `windows` mapping instead.
+5.  Find the Allowance id. Run
+    `litellm-maintainer entitlements --json | jq -r '.entitlements[].allowance_id'`.
+6.  Open the provider's dashboard. Compare its figure against the
+    source's. Do not continue while the two disagree, unless you
+    establish which is right.
+7.  Write the entry under `headroom.sources` in your Policy, keyed on the
+    Allowance id. Copy the shapes from `policy.example.yaml`.
+8.  State the Tier under `allowances`, on the same key.
+9.  Check the mapping. Run
+    `litellm-maintainer doctor --policy $LITELLM_MAINTAINER_HOME/policy.yaml --env <env file>`
+    and read every `headroom.*` check.
+10. Take a first Reading. Run
+    `litellm-maintainer headroom refresh --policy $LITELLM_MAINTAINER_HOME/policy.yaml --env <env file>`.
+11. Read the result back with `litellm-maintainer entitlements --json`.
+
+A provider that caps one model inside a wider window needs a `members`
+entry too. Claude's Fable window is that case. Read the `members` comments
+in `policy.example.yaml` before you write one.
+
 ## Install the headroom-refresh job
 
 You mapped an Allowance to a codexbar source in `headroom.sources`, and
