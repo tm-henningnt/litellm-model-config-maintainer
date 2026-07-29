@@ -166,12 +166,12 @@ def window_is_void(
     published in its place.
 
     That is the fault this rule fixes: a sentinel must not silence a
-    figure. It says nothing about how much Gemini was in fact drawn. The
-    operator had spent none, and `codexbar` documents no meaning for
-    these fields, so what that 100 counted is unknown. Gemini is
-    therefore not mapped — see `policy.example.yaml`. An unmapped
-    Allowance states nothing, which is the correct answer where the
-    figure's meaning is unknown.
+    figure.
+
+    Gemini is not mapped, for a separate reason. Its three slots hold one
+    quota per model, not nested time windows, so the worst-of rule in
+    `binding_window` does not apply to it. See `docs/gotchas.md`,
+    "codexbar's three window slots do not mean one thing".
     """
     updated_at = _parse_timestamp(reading_updated_at)
     resets_at = _parse_timestamp(window.resets_at)

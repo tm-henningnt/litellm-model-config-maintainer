@@ -77,14 +77,15 @@ Headroom on 2026-07-29: `pool:claude-subscription`, `provider:cline` and
 `provider:opencode-go`. The rest publish `headroom: null`, exactly as
 every Allowance did before this ADR.
 
-**A readable figure is not a mappable one.** Gemini was mapped on
-2026-07-28 and unmapped on 2026-07-29. It stated `usedPercent: 100` on an
-account that had spent no Gemini at all, and `codexbar` documents no
-meaning for the fields it states it in. A Headroom says what an Allowance
-has SPENT, so mapping that provider would state its number in a vocabulary
-the provider may not share. Confirm what a figure counts before you map
-it. See `docs/gotchas.md`, "A readable Headroom figure is not a mappable
-one".
+**A provider's three window slots must be nested time windows.** A
+Binding Window is the worst live window, because nested windows constrain
+one Allowance at once. Measured 2026-07-29, Gemini fills the same three
+slots with one quota per model — Pro, Flash and Flash Lite. Its free plan
+includes no Pro, so Pro reads fully drawn while the other two read
+untouched, and the worst-of rule then reports a drained Allowance that
+answers normally. Gemini is therefore not mapped. Read the labels in
+`codexbar --provider <id>` before mapping one. See `docs/gotchas.md`,
+"codexbar's three window slots do not mean one thing".
 
 ## Consequences
 

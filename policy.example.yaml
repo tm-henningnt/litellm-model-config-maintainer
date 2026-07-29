@@ -643,24 +643,27 @@ headroom:
     "provider:cline": "codexbar:clinepass/"
     "provider:opencode-go": "codexbar:opencodego/"
     #
-    # MAP A PROVIDER ONLY WHERE YOU KNOW WHAT ITS FIGURE MEANS.
+    # MAP A PROVIDER ONLY WHERE ITS THREE SLOTS ARE TIME WINDOWS.
     #
-    # Gemini is deliberately absent. Measured 2026-07-29 on an account
-    # with no Gemini usage: `gemini` stated `usedPercent: 100` on one
-    # 1440-minute window and 0 on two more of the same length, with the
-    # epoch as the first window's reset and the other two resets
-    # computed as the read time plus the window. `antigravity`, on the
-    # SAME Google account, stated 0 everywhere with real resets and
-    # named extra windows.
+    # A Route binds on the WORST live window, because nested time windows
+    # constrain one Allowance at once. `codexbar` fills `primary`,
+    # `secondary` and `tertiary` differently per provider, and the JSON
+    # never labels them.
     #
-    # codexbar documents no meaning for `primary`, `secondary` and
-    # `tertiary`; each provider fills them as it likes. So nobody can
-    # say whether that 100 counts what was spent, what is left, or a
-    # free-tier cap the tool could not read. An Allowance with no
-    # Headroom says nothing, and that is correct here. A mapped one
-    # would state a number in the Headroom's own vocabulary, which
-    # means spent — and state it wrongly.
+    # Gemini is deliberately absent. Measured 2026-07-29, it fills those
+    # three slots with one quota per MODEL: Pro, Flash and Flash Lite. The
+    # free plan includes no Pro, so Pro states 100% spent while Flash and
+    # Flash Lite state 0. Take the worst and the whole Allowance reads
+    # fully drawn while two of its three models are free. Set
+    # `demote_at_full` as well and every Gemini Route stops being
+    # recommended.
     #
-    # Check a provider before you map it. Use an Allowance you have
-    # genuinely drawn on, and one you have not touched, and confirm the
-    # figure moves the way the name says.
+    # Read the labels before you map a provider:
+    #
+    #     codexbar --provider <id>
+    #
+    # `Session`, `5-hour`, `Weekly` and `Monthly` name periods, so the
+    # slots nest and the provider is mappable. `Pro` and `Flash` name
+    # models, so they do not. A second tell: every per-model slot states
+    # the same `windowMinutes` — Gemini stated 1440 three times, where
+    # ClinePass states 300, 10080 and 43200.

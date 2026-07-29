@@ -727,33 +727,52 @@ A machine that declares no `headroom.sources` at all raises none of this:
 no finding, no warning, no extra network call. Silence is the correct
 state for a capability that is switched off.
 
-## A readable Headroom figure is not a mappable one
+## codexbar's three window slots do not mean one thing
 
-`doctor` can tell you a mapping broke. Nothing can tell you a mapping was
-wrong from the start.
+`primary`, `secondary` and `tertiary` carry a different KIND per provider.
+`codexbar` documents no meaning for them, and the JSON never labels them.
+The text output does. Run `codexbar --provider <id>` and read the labels.
 
-Measured 2026-07-29. `codexbar` read `gemini` on an account that had spent
-no Gemini at all, and stated `usedPercent: 100` on one 1440-minute window,
-with the epoch as that window's reset. Two more windows of the same length
-read 0, and their resets were the read time plus the window — a figure
-`codexbar` computed, not one Google stated. On the SAME Google account,
-`antigravity` read 0 everywhere, with real resets and named extra windows.
+Measured 2026-07-29:
 
-`codexbar --help` documents no meaning for `primary`, `secondary` and
-`tertiary`. Each provider fills them as it likes. So that 100 may count
-what was spent, what is left, or a free-tier cap the tool could not read.
+```
+claude      Session / Weekly              nested time windows
+clinepass   5-hour / Weekly / Monthly     nested time windows
+opencodego  5-hour / Weekly / Monthly     nested time windows
+gemini      Pro / Flash / Flash Lite      one quota per MODEL
+```
 
-A Headroom states what an Allowance has SPENT. Map that provider and the
-proxy states the number in the Headroom's vocabulary, which the provider
-may not share. The Reading parses, the shape check passes, every `doctor`
-check reports OK, and the figure is still wrong. No check can catch this,
-because nothing is broken.
+A Binding Window is the worst live window, because nested time windows all
+constrain the same Allowance at once: a spent weekly window binds however
+fresh the 5-hour one reads. That rule is correct for the first three.
 
-**Confirm what a figure counts before you map its provider.** Compare an
-Allowance you have genuinely drawn on against one you have not touched.
-Check the figure moves the way its name says. Where you cannot tell, leave
-it unmapped: an Allowance with no Headroom states nothing, and nothing is
-the correct answer.
+It is wrong for the fourth. Gemini's slots are three models, and one says
+nothing about the next. On the free plan Pro reads `usedPercent: 100`,
+because that plan includes no Pro at all, while Flash and Flash Lite read
+0. Bind on the worst and the whole Allowance reports fully drawn while two
+of its three models are free. With `headroom.demote_at_full` set, every
+Gemini Route then stops being recommended.
+
+That is the ClinePass trap inverted. ClinePass reads 0% on two windows and
+100% on a third, so a reader that picks one slot reports free capacity that
+will refuse. Gemini reads 100% on one slot of three, so a reader that takes
+the worst reports a drained Allowance that answers. Both publish a number
+the operator cannot act on.
+
+`usedPercent` is not the problem. It counts what was spent, and it counts
+it correctly: Pro at "0% left" is `usedPercent: 100`. What differs is what
+the slot is a quota OF.
+
+**Map a provider only where its slots are nested time windows.** Read the
+text labels first. Two tells mark the per-model shape: the labels name
+models rather than periods, and every slot states the same
+`windowMinutes` — Gemini stated 1440 three times, where ClinePass states
+300, 10080 and 43200.
+
+A per-model quota is a Sub-allowance in this project's language. Policy can
+already name one, but only against an `extraRateWindows` entry, never
+against these three slots. Until that changes, leave such a provider
+unmapped. An Allowance with no Headroom states nothing, which is correct.
 
 Gemini is unmapped in `policy.example.yaml` for this reason, with the
 measurement recorded beside it.
