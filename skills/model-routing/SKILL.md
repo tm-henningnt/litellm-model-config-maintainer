@@ -237,6 +237,13 @@ maintainer called this offering and was told no. The third is a report
 through a mapping that can rot. It is `null` whenever `recommendable` is
 `true`.
 
+A row carries `not_callable_because` for the same purpose, with the same value
+set. `"headroom"` there means every route in the row is demoted only by a
+reading. The routes are still `available` and not `exhausted`, so a caller that
+declines to refuse work on a report may keep the whole row. Any other value is
+measured. Check it before you drop a row on `callable_now: false` — the row gate
+fires on a reading exactly as the route gate does.
+
 A reading never clears an exhaustion: a route the maintainer measured as
 exhausted stays not recommendable no matter what a later reading says,
 even a reading well below 100%. Demotion also never rewrites the Generated

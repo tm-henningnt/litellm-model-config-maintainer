@@ -417,10 +417,58 @@ class GuidanceRow:
         return self.best_route is not None
 
     @property
+    def not_callable_because(self) -> str | None:
+        """Which kind of fact makes this row not `callable_now`, or `None`.
+
+        The row-level counterpart of `Route.not_recommended_because`, and
+        it exists for the same reason one level up: a caller could tell
+        why a ROUTE was withheld and not why a ROW was, so a row held back
+        purely by Readings read exactly like one whose every Route the
+        maintainer had called and seen refuse.
+
+        `NOT_RECOMMENDED_HEADROOM` means EVERY Route here is demoted only
+        by a Reading. Nothing was measured, `headroom.demote_at_full` is
+        on, and each Binding Window reads 100%. A caller that declines to
+        refuse work on the strength of a Reading may keep this row; the
+        Routes inside it are still `available` and not `exhausted`.
+
+        Any other value is measured, and follows `not_recommended_because`
+        precedence over the Routes that are not merely demoted:
+        `NOT_RECOMMENDED_HEALTH` first, then
+        `NOT_RECOMMENDED_EXHAUSTED`. A mixed row therefore names the
+        measured cause, never the report — a fact outranks a report here
+        exactly as it does on a Route. Read each Route's own field to find
+        which of them are merely demoted.
+
+        Asked 2026-07-29 by a consumer that keeps a Route whose only cause
+        is a Reading, and then found the row gate dropping it anyway.
+        """
+        if self.callable_now:
+            return None
+        reasons = [route.not_recommended_because for route in self.routes]
+        if reasons and all(reason == NOT_RECOMMENDED_HEADROOM for reason in reasons):
+            return NOT_RECOMMENDED_HEADROOM
+        if NOT_RECOMMENDED_HEALTH in reasons:
+            return NOT_RECOMMENDED_HEALTH
+        if NOT_RECOMMENDED_EXHAUSTED in reasons:
+            return NOT_RECOMMENDED_EXHAUSTED
+        return NOT_RECOMMENDED_HEALTH
+
+    @property
     def why(self) -> str:
         """One line stating why this row is where it is, from its own inputs."""
         route = self.best_route
         if route is None:
+            # Never "every Route is excluded" unconditionally. A demoted
+            # Route is `available` and not `exhausted`, so that sentence
+            # stated something false about it (measured 2026-07-29).
+            if self.not_callable_because == NOT_RECOMMENDED_HEADROOM:
+                return (
+                    "no Route is recommended right now; every Route is demoted on a "
+                    "Headroom reading, which is a report and not a measured refusal"
+                )
+            if self.not_callable_because == NOT_RECOMMENDED_EXHAUSTED:
+                return "no Route answers right now; every Route is exhausted or excluded"
             return "no Route answers right now; every Route is excluded"
         parts = []
         if self.score is not None and self.score_source == SOURCE_REFERENCE:
@@ -479,6 +527,7 @@ class GuidanceRow:
             "scores": dict(self.scores),
             "capabilities": list(self.capabilities),
             "callable_now": self.callable_now,
+            "not_callable_because": self.not_callable_because,
             "why": self.why,
             "routes": [r.as_dict() for r in self.routes],
         }

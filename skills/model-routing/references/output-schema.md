@@ -87,7 +87,8 @@ did not move.
 | `score_source` | `feed` (an offering this proxy serves), `reference` (the same model served elsewhere, named by the operator), or `null`. Rank a `reference` score exactly as you rank a `feed` score: a score describes the model, and the model is the same |
 | `scores` | all four axes, each possibly `null` |
 | `capabilities` | capability strings, e.g. `chat`, `coding`, `tool_use`, `reasoning`. From the feed for a discovered row; from the operator's Policy for a declared row, whose `why` says so. Empty on a declared row means "not stated", never "not supported" |
-| `callable_now` | true when at least one route is **recommendable** (available AND not exhausted) |
+| `callable_now` | true when at least one route is **recommendable** (available AND not exhausted AND not demoted by a reading) |
+| `not_callable_because` | `null` when `callable_now` is `true`. Otherwise the row-level counterpart of `not_recommended_because`, same value set. `"headroom"` means EVERY route here is demoted only by a reading — nothing was measured, and the routes are still `available` and not `exhausted`, so a caller that will not refuse work on a report may keep the row. Any other value is measured, and a mixed row names the measured cause: read each route's own field to find which are merely demoted. Added 2026-07-29, after a consumer that keeps a demoted ROUTE found the ROW gate dropping it anyway |
 | `why` | one sentence built from this row's own inputs |
 | `routes` | every route, sorted recommendable-first then cheapest |
 

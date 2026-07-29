@@ -1467,3 +1467,152 @@ def test_render_text_still_says_plain_available_when_not_demoted():
     line = next(line for line in text.splitlines() if "claude-a" in line)
     assert line.endswith("available")
     assert "not recommended" not in line
+
+
+# --- The row-level consequence of a demotion, asked 2026-07-29 ------------
+#
+# A downstream consumer keeps a Route whose only reason is `"headroom"`,
+# because a Reading is a report and never a measured refusal. It then asked
+# what `callable_now` does when EVERY Route in a row is demoted, and could
+# not test it with `demote_at_full` off. These two answer it.
+
+
+def test_a_row_whose_every_route_is_headroom_demoted_reports_callable_now_false():
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    guidance = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+    row = guidance.rows[0]
+
+    # `callable_now` is `best_route is not None`, and `best_route` is the
+    # first recommendable Route. A demoted Route is not recommendable, so a
+    # row of only demoted Routes reports false -- the same value an
+    # all-exhausted row reports.
+    assert row.routes[0].not_recommended_because == "headroom"
+    assert row.callable_now is False
+
+
+def test_one_undemoted_route_keeps_its_row_callable():
+    # The row stays callable while any Route in it is recommendable. So a
+    # consumer that drops a whole row on `callable_now: false` loses a
+    # demoted Route only where EVERY Route in that row is demoted.
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+        _offering_raw(id="other:a", provider_id="other", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}, "other": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(
+        admitted=("prov:a", "other:a"),
+        aliases={"prov:a": "claude-a", "other:a": "claude-other-a"},
+    )
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    guidance = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+    row = guidance.rows[0]
+
+    assert row.callable_now is True
+    assert any(r.not_recommended_because == "headroom" for r in row.routes)
+
+
+def test_a_row_demoted_only_by_readings_names_the_report_as_its_cause():
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    row = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    ).rows[0]
+
+    assert row.not_callable_because == "headroom"
+    # And `why` no longer states something false about it: a demoted Route
+    # is available and not exhausted, so "every Route is excluded" was wrong.
+    assert "excluded" not in row.why
+    assert "report and not a measured refusal" in row.why
+
+
+def test_a_callable_row_names_no_cause():
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(providers={"prov": {"mode": "all"}})
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+
+    row = derive(feed=feed, policy=policy, health={}, report=report, now=NOW).rows[0]
+
+    assert row.callable_now is True
+    assert row.not_callable_because is None
+
+
+def test_a_row_with_one_excluded_route_names_the_measured_cause_not_the_report():
+    # A fact outranks a report at the row level too. A mixed row names the
+    # measured cause; each Route's own field says which are merely demoted.
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+        _offering_raw(id="other:a", provider_id="other", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}, "other": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(
+        admitted=("prov:a",),
+        excluded=("other:a",),
+        aliases={"prov:a": "claude-a", "other:a": "claude-other-a"},
+    )
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    row = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    ).rows[0]
+
+    assert row.callable_now is False
+    assert row.not_callable_because == "health"
+    assert any(r.not_recommended_because == "headroom" for r in row.routes)
