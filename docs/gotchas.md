@@ -763,16 +763,29 @@ the operator cannot act on.
 it correctly: Pro at "0% left" is `usedPercent: 100`. What differs is what
 the slot is a quota OF.
 
-**Map a provider only where its slots are nested time windows.** Read the
-text labels first. Two tells mark the per-model shape: the labels name
-models rather than periods, and every slot states the same
-`windowMinutes` — Gemini stated 1440 three times, where ClinePass states
-300, 10080 and 43200.
+**Read the text labels before mapping a provider.** Two tells mark the
+per-model shape: the labels name models rather than periods, and every
+slot states the same `windowMinutes` — Gemini stated 1440 three times,
+where ClinePass states 300, 10080 and 43200.
 
-A per-model quota is a Sub-allowance in this project's language. Policy can
-already name one, but only against an `extraRateWindows` entry, never
-against these three slots. Until that changes, leave such a provider
-unmapped. An Allowance with no Headroom states nothing, which is correct.
+A per-model quota is a Sub-allowance in this project's language. Since
+2026-07-29, Policy can name one against either an `extraRateWindows`
+entry, as before, or against one of these three slots directly:
 
-Gemini is unmapped in `policy.example.yaml` for this reason, with the
-measurement recorded beside it.
+```yaml
+"provider:gemini":
+  source: "codexbar:gemini/operator@example.com"
+  windows:
+    primary: "gemini-pro"
+    secondary: "gemini-flash"
+    tertiary: "gemini-flash-lite"
+```
+
+A slot named this way leaves the worst-of computation above and binds
+only the Route that names it in `sub_allowance_window`. A slot left
+unnamed stays a parent window and keeps binding every Route, exactly as
+before. Where every slot is named, the Allowance publishes no Headroom
+of its own — correct, since nothing then caps it as a whole.
+
+`policy.example.yaml` maps Gemini this way, with the measurement recorded
+beside it.

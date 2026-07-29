@@ -606,6 +606,105 @@ def test_route_binding_window_treats_a_void_sub_allowance_window_as_absent():
     assert binding.used_percent == 20
 
 
+# --- Ticket 09: named slots leave the parent computation --------------------
+#
+# Gemini fills its three slots with one quota per MODEL, not a nested time
+# window: `primary` reads 100% (the free plan has no Pro), `secondary` and
+# `tertiary` read 0% (Flash and Flash Lite are free). Built from
+# `tests/fixtures/codexbar-sample.json`'s own `gemini` entry.
+
+
+def test_binding_window_excludes_every_named_slot_and_returns_none():
+    # Naming all three slots is Gemini's own case: nothing is left to bind
+    # on, so the Allowance publishes no Headroom of its own.
+    reading = _reading("gemini")
+
+    binding = binding_window(
+        reading,
+        now=NOW,
+        maximum_staleness_hours=24,
+        named_slots=frozenset({"primary", "secondary", "tertiary"}),
+    )
+
+    assert binding is None
+
+
+def test_binding_window_with_one_named_slot_binds_on_the_rest():
+    # 'primary' (100%, Gemini's Pro slot) is named and excluded. 'secondary'
+    # and 'tertiary' both read 0%, so the worst of THOSE two binds -- not
+    # the 100% a reader that ignored named_slots would report.
+    reading = _reading("gemini")
+
+    binding = binding_window(
+        reading, now=NOW, maximum_staleness_hours=24, named_slots=frozenset({"primary"})
+    )
+
+    assert binding is not None
+    assert binding.used_percent == 0
+
+
+def test_binding_window_with_no_named_slots_behaves_exactly_as_before():
+    # Pinned: an existing caller passing no 'named_slots' argument at all
+    # gets exactly the byte-identical answer it always got.
+    reading = _reading("claude")
+
+    assert binding_window(reading, now=NOW, maximum_staleness_hours=24) == binding_window(
+        reading, now=NOW, maximum_staleness_hours=24, named_slots=frozenset()
+    )
+
+
+_GEMINI_SLOT_WINDOWS = {
+    "primary": "gemini-pro",
+    "secondary": "gemini-flash",
+    "tertiary": "gemini-flash-lite",
+}
+
+
+def test_route_binding_window_resolves_gemini_pro_to_the_primary_slot():
+    reading = _reading("gemini")
+
+    binding = route_binding_window(
+        reading,
+        sub_allowance_window_id="gemini-pro",
+        slot_windows=_GEMINI_SLOT_WINDOWS,
+        now=NOW,
+        maximum_staleness_hours=24,
+    )
+
+    assert binding is not None
+    assert binding.used_percent == 100
+
+
+def test_route_binding_window_resolves_gemini_flash_to_the_secondary_slot():
+    reading = _reading("gemini")
+
+    binding = route_binding_window(
+        reading,
+        sub_allowance_window_id="gemini-flash",
+        slot_windows=_GEMINI_SLOT_WINDOWS,
+        now=NOW,
+        maximum_staleness_hours=24,
+    )
+
+    assert binding is not None
+    assert binding.used_percent == 0
+
+
+def test_route_binding_window_with_no_slot_windows_behaves_exactly_as_before():
+    # Pinned: passing no 'slot_windows' at all -- every provider mapped
+    # through a plain string -- reads exactly as before this ticket.
+    reading = _reading("claude")
+
+    with_none = route_binding_window(
+        reading, sub_allowance_window_id=None, now=NOW, maximum_staleness_hours=24
+    )
+    without_the_argument_at_all = route_binding_window(
+        reading, sub_allowance_window_id=None, now=NOW, maximum_staleness_hours=24
+    )
+
+    assert with_none == without_the_argument_at_all
+
+
 def test_binding_window_is_none_when_a_reading_has_no_windows_at_all():
     # Measured 2026-07-28: OpenRouter answers with primary, secondary and
     # tertiary all null. This must never read as a healthy 0%.

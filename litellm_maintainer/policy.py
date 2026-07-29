@@ -136,6 +136,15 @@ PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
 SCHEDULE_KEYS = {"enabled", "interval_minutes", "require_proxy", "maximum_staleness_hours"}
 SAFETY_KEYS = {"maximum_removal_share", "snapshot_count"}
 HEADROOM_KEYS = {"command", "interval_minutes", "sources", "demote_at_full", "timeout_seconds"}
+# The two keys a `headroom.sources` entry may carry when it is written as a
+# mapping instead of a plain string. `source` is required; `windows` is
+# optional and, when present, names what each of codexbar's three slots
+# measures. See `Headroom` and `_parse_headroom_windows`.
+HEADROOM_SOURCE_ENTRY_KEYS = {"source", "windows"}
+# The only three slot names a `windows` mapping may use. They are codexbar's
+# own `primary`/`secondary`/`tertiary` fields, never an operator's own name
+# for one.
+HEADROOM_WINDOW_SLOTS = ("primary", "secondary", "tertiary")
 DEFAULT_HEADROOM_COMMAND = "codexbar"
 DEFAULT_HEADROOM_INTERVAL_MINUTES = 15
 # Measured 2026-07-28: codexbar took 21-31 seconds for every provider it
@@ -393,21 +402,32 @@ class DeclaredOffering:
     # without telling us.
     sub_allowance: bool = False
 
-    # The codexbar `extraRateWindows` id that measures THIS sub-allowance,
-    # named beside `sub_allowance` because a Reading may state one window
-    # per Allowance AND one more for each sub-allowance inside it. Measured
-    # 2026-07-28: Claude's Reading carries `claude-weekly-scoped-fable`
-    # beside its ordinary `primary`/`secondary`/`tertiary` windows.
+    # The id that measures THIS sub-allowance, named beside
+    # `sub_allowance`. It resolves against either of two things a Reading
+    # can carry:
     #
-    # `None` when `sub_allowance` is set but no window measures it: the
-    # Route then binds on the parent Allowance's windows alone, and
-    # publishes no sub-figure. Naming a window with `sub_allowance` unset
-    # is refused, because a window with no declared sub-allowance to
-    # attach it to would bind nothing.
+    # - a codexbar `extraRateWindows` id, as it always has. Measured
+    #   2026-07-28: Claude's Reading carries `claude-weekly-scoped-fable`
+    #   beside its ordinary `primary`/`secondary`/`tertiary` windows.
+    # - a slot id the operator named in this Allowance's
+    #   `headroom.sources.<id>.windows` (`Headroom.source_windows`), for a
+    #   provider whose three named slots hold one quota per MODEL rather
+    #   than nested time windows. Gemini is the measured case: `gemini-pro`
+    #   names the `primary` slot, so a Route naming it binds on `primary`
+    #   alone, never on the worst of all three.
     #
-    # NEVER derived from the Alias. The id is codexbar's own private
-    # string, and it can rename it at any release with no announcement —
-    # see ADR 0012 and CONTEXT.md, "Sub-allowance".
+    # `None` when `sub_allowance` is set but no id measures it: the Route
+    # then binds on the parent Allowance's windows alone, and publishes no
+    # sub-figure. Naming an id with `sub_allowance` unset is refused,
+    # because an id with no declared sub-allowance to attach it to would
+    # bind nothing.
+    #
+    # NEVER derived from the Alias or the provider name. An
+    # `extraRateWindows` id is codexbar's own private string, and it can
+    # rename it at any release with no announcement. A slot id is the
+    # operator's own choice, stated in `headroom.sources`, and guessing one
+    # from a name breaks the day the operator renames it — see ADR 0012 and
+    # CONTEXT.md, "Sub-allowance".
     sub_allowance_window: str | None = None
 
     # The Canonical Model id in the Feed that serves the SAME model as
@@ -598,6 +618,28 @@ class Headroom:
     slash stays, so `"codexbar:opencodego/"` never collides with an
     account that starts publishing an email later.
 
+    A `sources` entry may instead be a mapping, `{"source": ..., "windows":
+    {...}}`, for a provider whose three slots hold one quota per MODEL
+    rather than nested time windows. `source` reads exactly as the plain
+    string form does. `windows` names what `primary`, `secondary` and
+    `tertiary` measure, mapping each named slot to an operator-chosen
+    Sub-allowance id — never codexbar's own id, since codexbar labels these
+    three slots only in its text output, never in the JSON.
+
+    A slot NOT named in `windows` stays a parent window and keeps binding
+    every Route on the Allowance, exactly as it always has. A slot that IS
+    named leaves the parent computation and binds only the Route whose
+    Declared Offering names it in `sub_allowance_window`. Where every slot
+    is named, the Allowance publishes no Headroom of its own —
+    `headroom.binding_window` then returns `None`, correctly: nothing caps
+    the Allowance as a whole. See `docs/gotchas.md`, "codexbar's three
+    window slots do not mean one thing", and ADR 0012.
+
+    Gemini is the measured case: its free plan reports its `Pro` slot
+    100% spent while `Flash` and `Flash Lite` report 0, because the plan
+    excludes Pro rather than because the account is out of headroom. See
+    `policy.example.yaml`.
+
     Codex stays unmapped here, in the example and in the operator's own
     Policy: codexbar returns one `codex` Reading, and Policy holds two
     ChatGPT seats with their own credentials, so no Reading can name
@@ -645,6 +687,15 @@ class Headroom:
     sources: dict[str, str] = field(default_factory=dict)
     demote_at_full: bool = False
     timeout_seconds: float = DEFAULT_HEADROOM_TIMEOUT_SECONDS
+    # Which of an Allowance's three named slots are Sub-allowances rather
+    # than parent windows, keyed by Allowance id, each value a mapping of
+    # slot name (`primary`, `secondary` or `tertiary`) to the operator's
+    # own Sub-allowance id for it. Empty for every Allowance whose
+    # `sources` entry stayed a plain string, and empty for a mapping-form
+    # entry that named no `windows` at all — both mean "every slot is a
+    # parent window", the byte-identical behaviour this project has always
+    # had.
+    source_windows: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1161,7 +1212,8 @@ def _parse_headroom(raw: Any) -> Headroom:
 
     sources_raw = _require_dict(raw.get("sources", {}), "headroom.sources")
     sources: dict[str, str] = {}
-    for allowance_id, source in sources_raw.items():
+    source_windows: dict[str, dict[str, str]] = {}
+    for allowance_id, entry in sources_raw.items():
         key = f"headroom.sources.{allowance_id}"
         allowance_id = _require_str(allowance_id, key)
         if not allowance_id.startswith(_ALLOWANCE_ID_PREFIXES):
@@ -1169,13 +1221,15 @@ def _parse_headroom(raw: Any) -> Headroom:
                 f"'{key}' is not a well-formed Allowance id; it must start with one of "
                 f"{list(_ALLOWANCE_ID_PREFIXES)}"
             )
-        source = _require_str(source, key)
+        source, windows = _parse_headroom_source_entry(entry, key)
         rest = source.removeprefix("codexbar:")
         if rest == source or "/" not in rest:
             raise PolicyError(
                 f"'{key}' must read 'codexbar:<providerID>/<accountEmail>', got {source!r}"
             )
         sources[allowance_id] = source
+        if windows:
+            source_windows[allowance_id] = windows
 
     demote_at_full = _require_bool(
         raw.get("demote_at_full", False), "headroom.demote_at_full"
@@ -1193,7 +1247,47 @@ def _parse_headroom(raw: Any) -> Headroom:
         sources=sources,
         demote_at_full=demote_at_full,
         timeout_seconds=timeout_seconds,
+        source_windows=source_windows,
     )
+
+
+def _parse_headroom_source_entry(raw: Any, key: str) -> tuple[str, dict[str, str]]:
+    """Parse one `headroom.sources` value: a plain string, or a mapping.
+
+    A plain string means "every slot is a parent window", unchanged from
+    before this function existed. A mapping names `source` (required, read
+    exactly like the plain-string form) and, optionally, `windows`: what
+    each of codexbar's three slots measures, for a provider whose slots
+    hold one quota per model rather than nested time windows.
+
+    Returns `(source, windows)`. `windows` is `{}` for a plain string, and
+    for a mapping that names no `windows` key at all.
+    """
+    if isinstance(raw, str):
+        return raw, {}
+    if not isinstance(raw, dict):
+        raise PolicyError(f"'{key}' must be a string or a mapping")
+    _reject_unknown_keys(raw, HEADROOM_SOURCE_ENTRY_KEYS, key)
+    if "source" not in raw:
+        raise PolicyError(f"'{key}.source' is required")
+    source = _require_str(raw["source"], f"{key}.source")
+    windows = _parse_headroom_windows(raw.get("windows"), f"{key}.windows")
+    return source, windows
+
+
+def _parse_headroom_windows(raw: Any, key: str) -> dict[str, str]:
+    """Parse a `windows` mapping: which of the three slots are Sub-allowances.
+
+    `None` (the key is absent) reads as "names no slot", the same as an
+    empty mapping. Only `primary`, `secondary` and `tertiary` are valid
+    keys — codexbar's own three slot names, never an operator's label for
+    one. A slot may be named without naming the others.
+    """
+    if raw is None:
+        return {}
+    raw = _require_dict(raw, key)
+    _reject_unknown_keys(raw, set(HEADROOM_WINDOW_SLOTS), key)
+    return {slot: _require_str(sub_id, f"{key}.{slot}") for slot, sub_id in raw.items()}
 
 
 def load_policy(path: Path) -> Policy:

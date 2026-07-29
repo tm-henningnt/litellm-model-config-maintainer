@@ -419,6 +419,92 @@ def test_a_record_where_every_window_is_void_publishes_no_headroom():
     assert view.entitlements[0].headroom is None
 
 
+# --- Ticket 09: a source whose every slot is a declared Sub-allowance -------
+#
+# Gemini's shape: `primary`, `secondary` and `tertiary` hold one quota per
+# MODEL, not a nested time window. Naming a slot in
+# `headroom.sources.<id>.windows` turns it from a parent window into a
+# Sub-allowance, so it leaves this Allowance's own binding computation.
+
+
+def test_an_allowance_whose_every_slot_is_named_publishes_no_headroom_of_its_own():
+    # Where every slot is a declared Sub-allowance, nothing is left to cap
+    # the Allowance as a whole -- correctly. Each model's own figure lives
+    # on its Route instead (`guidance`, not `entitlements`).
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=1440, resets_at=None),
+                secondary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None),
+                tertiary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        headroom={
+            "sources": {
+                "provider:prov": {
+                    "source": "codexbar:provider:prov/",
+                    "windows": {
+                        "primary": "prov-a",
+                        "secondary": "prov-b",
+                        "tertiary": "prov-c",
+                    },
+                }
+            }
+        },
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    assert view.entitlements[0].headroom is None
+
+
+def test_an_allowance_with_one_named_slot_still_binds_on_the_rest():
+    # 'primary' (100%) is named and excluded from the parent computation.
+    # The worst of the two REMAINING slots, 'secondary' at 20%, binds --
+    # not the 100% a reader that ignored the named slot would report, and
+    # not absent either: an unnamed slot still binds the Allowance.
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=1440, resets_at=None),
+                secondary=CodexbarWindow(used_percent=20, window_minutes=1440, resets_at=None),
+                tertiary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        headroom={
+            "sources": {
+                "provider:prov": {
+                    "source": "codexbar:provider:prov/",
+                    "windows": {"primary": "prov-a"},
+                }
+            }
+        },
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    assert view.entitlements[0].headroom is not None
+    assert view.entitlements[0].headroom.binding.used_percent == 20
+
+
 def test_a_live_binding_window_is_published_on_its_allowance():
     # ClinePass's own shape (measured 2026-07-28): two 0% windows and one
     # fully-drawn one. The Allowance must bind on the worst one, 100%, and

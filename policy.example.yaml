@@ -395,6 +395,61 @@ declared:
       api_base: "os.environ/EXAMPLE_DIRECT_BASE_URL"
       api_key: "os.environ/EXAMPLE_DIRECT_API_KEY"
 
+  # Three Declared Offerings for one Sub-allowance each, matching the
+  # `headroom.sources."pool:example-gemini".windows` mapping below. Each
+  # names `entitlement_pool: "example-gemini"`, so `allowance_id_for_declared`
+  # reads `pool:example-gemini` for all three -- the same Allowance the
+  # headroom mapping keys on -- and `sub_allowance_window` names the slot
+  # id declared there. Measured 2026-07-29: `codexbar --provider gemini`
+  # labels its three slots `Pro`, `Flash` and `Flash Lite`, one quota per
+  # MODEL rather than a nested time window, so each model gets its own
+  # Sub-allowance instead of sharing one worst-of figure. See
+  # `docs/gotchas.md`, "codexbar's three window slots do not mean one
+  # thing".
+  #
+  # LIMITATION: only a Declared Offering can name a slot.
+  # `sub_allowance_window` is a field on a Declared Offering, and a
+  # Discovered Offering has none. So a per-model provider the Feed
+  # publishes gets the safe half of this and not the useful half: naming
+  # the slots keeps them out of the parent's worst-of figure, so the
+  # Allowance stops reporting drained, but no Route can claim a slot and
+  # every one of them reads `headroom: null`.
+  #
+  # Measured 2026-07-29 against the operator's own `gemini` provider,
+  # which runs `mode: all` from the Feed: the Allowance moved from a wrong
+  # 100% to null, and all six Routes read null. Declare such a provider's
+  # models by hand to get per-model figures, or leave the slots unnamed
+  # and the provider unmapped.
+  - alias: "claude-example-gemini-pro"
+    reference_model: "example-gemini/example-gemini-pro"
+    cost_basis: "flat_rate"
+    entitlement_pool: "example-gemini"
+    sub_allowance: true
+    sub_allowance_window: "gemini-pro"
+    litellm_params:
+      model: "gemini/example-gemini-pro"
+      api_key: "os.environ/EXAMPLE_GEMINI_API_KEY"
+
+  - alias: "claude-example-gemini-flash"
+    reference_model: "example-gemini/example-gemini-flash"
+    cost_basis: "flat_rate"
+    entitlement_pool: "example-gemini"
+    sub_allowance: true
+    sub_allowance_window: "gemini-flash"
+    litellm_params:
+      model: "gemini/example-gemini-flash"
+      api_key: "os.environ/EXAMPLE_GEMINI_API_KEY"
+
+  - alias: "claude-example-gemini-flash-lite"
+    reference_model: "example-gemini/example-gemini-flash-lite"
+    cost_basis: "flat_rate"
+    entitlement_pool: "example-gemini"
+    sub_allowance: true
+    sub_allowance_window: "gemini-flash-lite"
+    litellm_params:
+      model: "gemini/example-gemini-flash-lite"
+      api_key: "os.environ/EXAMPLE_GEMINI_API_KEY"
+
 # ─────────────────────────────────────────────────────────────
 # client_facing_variants
 #
@@ -643,27 +698,48 @@ headroom:
     "provider:cline": "codexbar:clinepass/"
     "provider:opencode-go": "codexbar:opencodego/"
     #
-    # MAP A PROVIDER ONLY WHERE ITS THREE SLOTS ARE TIME WINDOWS.
+    # A PLAIN STRING MAPS A PROVIDER ONLY WHERE ITS THREE SLOTS ARE TIME
+    # WINDOWS.
     #
     # A Route binds on the WORST live window, because nested time windows
     # constrain one Allowance at once. `codexbar` fills `primary`,
     # `secondary` and `tertiary` differently per provider, and the JSON
     # never labels them.
     #
-    # Gemini is deliberately absent. Measured 2026-07-29, it fills those
-    # three slots with one quota per MODEL: Pro, Flash and Flash Lite. The
-    # free plan includes no Pro, so Pro states 100% spent while Flash and
-    # Flash Lite state 0. Take the worst and the whole Allowance reads
-    # fully drawn while two of its three models are free. Set
-    # `demote_at_full` as well and every Gemini Route stops being
-    # recommended.
-    #
     # Read the labels before you map a provider:
     #
     #     codexbar --provider <id>
     #
     # `Session`, `5-hour`, `Weekly` and `Monthly` name periods, so the
-    # slots nest and the provider is mappable. `Pro` and `Flash` name
-    # models, so they do not. A second tell: every per-model slot states
-    # the same `windowMinutes` — Gemini stated 1440 three times, where
-    # ClinePass states 300, 10080 and 43200.
+    # slots nest and a plain string maps the provider correctly. `Pro` and
+    # `Flash` name models, so they do not: see Gemini below.
+    #
+    # MAP A PER-MODEL PROVIDER WITH A MAPPING INSTEAD OF A PLAIN STRING.
+    #
+    # Measured 2026-07-29: Gemini fills its three slots with one quota per
+    # MODEL, not a nested time window: `Pro`, `Flash` and `Flash Lite`. The
+    # free plan includes no Pro, so Pro states 100% spent while Flash and
+    # Flash Lite state 0. A plain string binds on the worst of the three
+    # and reports the whole Allowance fully drawn while two of its three
+    # models answer. A second tell besides the labels: every per-model
+    # slot states the same `windowMinutes` — Gemini stated 1440 three
+    # times, where ClinePass states 300, 10080 and 43200. See
+    # `docs/gotchas.md`, "codexbar's three window slots do not mean one
+    # thing".
+    #
+    # `windows` names what each slot measures instead: an operator-chosen
+    # Sub-allowance id, never codexbar's own id (codexbar labels these
+    # three slots only in its TEXT output, never in the JSON). A named
+    # slot leaves the worst-of computation above and binds only the Route
+    # naming it in `sub_allowance_window`, in `declared` above
+    # (`claude-example-gemini-pro`, `-flash` and `-flash-lite`). A slot
+    # left unnamed would stay a parent window and keep binding every
+    # Route on the Allowance; naming all three, as here, leaves none, so
+    # this Allowance publishes no Headroom of its own — correct, since
+    # nothing then caps it as a whole.
+    "pool:example-gemini":
+      source: "codexbar:gemini/operator@example.com"
+      windows:
+        primary: "gemini-pro"
+        secondary: "gemini-flash"
+        tertiary: "gemini-flash-lite"

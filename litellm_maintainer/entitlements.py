@@ -239,18 +239,32 @@ def _codexbar_error_view(reading: CodexbarReading) -> dict[str, Any] | None:
 
 
 def describe_headroom(
-    record: HeadroomRecord, *, now: datetime, maximum_staleness_hours: float
+    record: HeadroomRecord,
+    *,
+    now: datetime,
+    maximum_staleness_hours: float,
+    named_slots: frozenset[str] = frozenset(),
 ) -> AllowanceHeadroom | None:
     """Build the Headroom `entitlements` publishes for one Allowance.
 
     `None` when the Reading carries no window at all (measured
-    2026-07-28: `openrouter` and `deepseek` both answer this way), or
-    every `primary`/`secondary`/`tertiary` window is void. Both states
-    are absence, and absence must never read as a healthy 0% (headroom
+    2026-07-28: `openrouter` and `deepseek` both answer this way), every
+    `primary`/`secondary`/`tertiary` window is void, or `named_slots`
+    (Policy's `headroom.sources.<id>.windows` keys) covers every slot the
+    Reading states. The last case is ticket 09's: where every slot is a
+    declared Sub-allowance, nothing caps the Allowance as a whole, and
+    that is the correct Headroom to publish for it — not a figure
+    borrowed from whichever slot happens to read worst. Every state here
+    is absence, and absence must never read as a healthy 0% (headroom
     spec, decisions 2 and 8).
     """
     reading = record.reading
-    binding = binding_window(reading, now=now, maximum_staleness_hours=maximum_staleness_hours)
+    binding = binding_window(
+        reading,
+        now=now,
+        maximum_staleness_hours=maximum_staleness_hours,
+        named_slots=named_slots,
+    )
     if binding is None:
         return None
 
@@ -654,7 +668,10 @@ def derive(
             if declared_source is None or record.source != declared_source:
                 continue
             described = describe_headroom(
-                record, now=now, maximum_staleness_hours=maximum_staleness_hours
+                record,
+                now=now,
+                maximum_staleness_hours=maximum_staleness_hours,
+                named_slots=frozenset(policy.headroom.source_windows.get(allowance_id, {})),
             )
             if described is not None:
                 headroom_by_allowance[allowance_id] = described

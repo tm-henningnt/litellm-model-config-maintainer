@@ -166,6 +166,160 @@ def test_the_example_policy_declares_headroom_and_leaves_codex_unmapped():
 # either way, and that the shipped example states it off.
 
 
+# --- Ticket 09: a source entry may declare what each slot measures --------
+#
+# A plain string still means "these three slots are nested time windows",
+# byte-identical to before this ticket. A mapping instead names, under
+# `windows`, an operator-chosen Sub-allowance id for `primary`, `secondary`
+# or `tertiary` -- for a provider like Gemini whose slots hold one quota
+# per MODEL. See CONTEXT.md, "Sub-allowance", and `docs/gotchas.md`,
+# "codexbar's three window slots do not mean one thing".
+
+
+def test_a_plain_string_source_declares_no_windows():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {"pool:claude-subscription": "codexbar:claude/operator@example.com"}
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.sources["pool:claude-subscription"] == (
+        "codexbar:claude/operator@example.com"
+    )
+    assert policy.headroom.source_windows == {}
+
+
+def test_a_mapping_source_may_name_every_slot():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "windows": {
+                    "primary": "gemini-pro",
+                    "secondary": "gemini-flash",
+                    "tertiary": "gemini-flash-lite",
+                },
+            }
+        }
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.sources["provider:gemini"] == "codexbar:gemini/operator@example.com"
+    assert policy.headroom.source_windows["provider:gemini"] == {
+        "primary": "gemini-pro",
+        "secondary": "gemini-flash",
+        "tertiary": "gemini-flash-lite",
+    }
+
+
+def test_a_mapping_source_may_name_only_one_slot():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "windows": {"primary": "gemini-pro"},
+            }
+        }
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.source_windows["provider:gemini"] == {"primary": "gemini-pro"}
+
+
+def test_a_mapping_source_with_no_windows_key_declares_none():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {"source": "codexbar:gemini/operator@example.com"}
+        }
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.source_windows == {}
+
+
+def test_a_mapping_source_requires_a_source_key():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {"provider:gemini": {"windows": {"primary": "gemini-pro"}}}
+    }
+
+    with pytest.raises(PolicyError, match="headroom.sources.provider:gemini.source"):
+        parse_policy(raw)
+
+
+def test_a_mapping_source_rejects_an_unrecognised_key():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "not_a_real_key": True,
+            }
+        }
+    }
+
+    with pytest.raises(PolicyError, match="headroom.sources.provider:gemini"):
+        parse_policy(raw)
+
+
+def test_a_windows_mapping_rejects_a_slot_name_other_than_the_three():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "windows": {"quaternary": "gemini-ultra"},
+            }
+        }
+    }
+
+    with pytest.raises(PolicyError, match="headroom.sources.provider:gemini.windows"):
+        parse_policy(raw)
+
+
+def test_a_source_entry_that_is_neither_a_string_nor_a_mapping_is_rejected():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {"provider:gemini": 7}}
+
+    with pytest.raises(PolicyError, match="headroom.sources.provider:gemini"):
+        parse_policy(raw)
+
+
+def test_a_mapping_sources_own_malformed_source_value_is_still_rejected():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {"source": "gemini/operator@example.com"}  # no 'codexbar:'
+        }
+    }
+
+    with pytest.raises(PolicyError, match="headroom.sources"):
+        parse_policy(raw)
+
+
+def test_the_example_policy_maps_gemini_with_the_windows_mapping():
+    from pathlib import Path
+
+    from litellm_maintainer.policy import load_policy
+
+    example = Path(__file__).parent.parent / "policy.example.yaml"
+    policy = load_policy(example)
+
+    gemini_windows = policy.headroom.source_windows["pool:example-gemini"]
+    assert gemini_windows == {
+        "primary": "gemini-pro",
+        "secondary": "gemini-flash",
+        "tertiary": "gemini-flash-lite",
+    }
+
+
 def test_demote_at_full_defaults_false_when_the_headroom_block_names_no_flag():
     raw = _valid_policy_dict()
     raw["headroom"] = {"sources": {}}

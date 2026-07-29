@@ -467,15 +467,17 @@ def _headroom_mapping_checks(
     policy: Policy,
     headroom_readings: tuple[CodexbarReading, ...] | None,
 ) -> list[Check]:
-    """Checks 1, 2 and 4: a declared source that matches no Reading, one
-    that matches several, and a declared `sub_allowance_window` id no
-    Reading publishes any more.
+    """Checks 1, 2, 4 and 5: a declared source that matches no Reading, one
+    that matches several, a declared slot (`headroom.sources.<id>.windows`)
+    the Reading no longer publishes, and a declared `sub_allowance_window`
+    id no Reading publishes any more.
 
-    One `headroom.mapped.<allowance_id>` Check per declared source, plus
-    one `headroom.sub_allowance_window.<alias>` Check per Declared
-    Offering that names a window -- only when its own Allowance matched
-    exactly one Reading, since an ambiguous or absent match already names
-    the root cause.
+    One `headroom.mapped.<allowance_id>` Check per declared source, one
+    `headroom.window.<allowance_id>.<slot>` Check per declared slot
+    (ticket 09), plus one `headroom.sub_allowance_window.<alias>` Check per
+    Declared Offering that names a window -- only when its own Allowance
+    matched exactly one Reading, since an ambiguous or absent match already
+    names the root cause.
     """
     sources = policy.headroom.sources
     if not sources or headroom_readings is None:
@@ -538,6 +540,47 @@ def _headroom_mapping_checks(
         )
         matched[allowance_id] = matches[0]
 
+    # Check 4a: a declared slot (`headroom.sources.<id>.windows`) the
+    # Reading no longer publishes at all. A rename or a dropped field
+    # reads identically here: `getattr(reading, slot)` is `None` either
+    # way, and both mean the operator's mapping now measures nothing.
+    for allowance_id in sorted(policy.headroom.source_windows):
+        windows = policy.headroom.source_windows[allowance_id]
+        reading = matched.get(allowance_id)
+        if reading is None:
+            # Either this Allowance names no headroom_source, or its own
+            # mapping already failed above; that Check names the root
+            # cause, and adding a second failure here would only repeat it.
+            continue
+        for slot in sorted(windows):
+            sub_id = windows[slot]
+            name = f"headroom.window.{allowance_id}.{slot}"
+            if getattr(reading, slot) is not None:
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=True,
+                        detail=f"{allowance_id!r}'s {slot!r} slot ({sub_id!r}) is still published.",
+                    )
+                )
+            else:
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=False,
+                        detail=(
+                            f"{allowance_id!r} declares 'windows.{slot}' as {sub_id!r}, "
+                            f"which codexbar's Reading for {allowance_id!r} no longer "
+                            "publishes."
+                        ),
+                        remedy=(
+                            f"run '{policy.headroom.command} --provider <id> --format json' "
+                            f"by hand, confirm the '{slot}' slot still exists, and correct "
+                            f"'headroom.sources.{allowance_id}.windows.{slot}' in Policy"
+                        ),
+                    )
+                )
+
     for declared in policy.declared:
         if declared.sub_allowance_window is None:
             continue
@@ -550,7 +593,8 @@ def _headroom_mapping_checks(
             continue
         name = f"headroom.sub_allowance_window.{declared.alias}"
         window_ids = {w.id for w in reading.extra_windows}
-        if declared.sub_allowance_window in window_ids:
+        slot_ids = set(policy.headroom.source_windows.get(allowance_id, {}).values())
+        if declared.sub_allowance_window in window_ids or declared.sub_allowance_window in slot_ids:
             checks.append(
                 Check(
                     name=name,
@@ -572,10 +616,11 @@ def _headroom_mapping_checks(
                         f"Reading for {allowance_id!r} no longer publishes."
                     ),
                     remedy=(
-                        f"run '{policy.headroom.command} --format json', read "
-                        "this Reading's 'extraRateWindows', and correct "
-                        f"'sub_allowance_window' on the Declared Offering named "
-                        f"{declared.alias!r}"
+                        f"run '{policy.headroom.command} --format json', read this "
+                        "Reading's 'extraRateWindows' and, where this Allowance "
+                        f"declares 'headroom.sources.{allowance_id}.windows', its slot "
+                        "ids, then correct 'sub_allowance_window' on the Declared "
+                        f"Offering named {declared.alias!r}"
                     ),
                 )
             )
@@ -750,17 +795,21 @@ def diagnose(
         Headroom State on disk (see the module note above
         `_headroom_mapping_checks`). Pass `None` to skip these: Policy
         declares no source, the binary is missing, or the run failed.
-    12. One check per Declared Offering naming `sub_allowance_window`,
-        for whether `headroom_readings` still publishes that window id.
-    13. Whether the live codexbar run made for checks 11 and 12
+    12. One check per slot named in a `headroom.sources.<id>.windows`
+        mapping (ticket 09), for whether `headroom_readings` still
+        publishes that slot at all.
+    13. One check per Declared Offering naming `sub_allowance_window`,
+        for whether `headroom_readings` still publishes that id, as
+        either an `extraRateWindows` id or a declared slot id.
+    14. Whether the live codexbar run made for checks 11 through 13
         succeeded at all (`headroom_run_error`; `None` on success). A
         Policy declaring a source whose run raised -- a non-zero exit, a
         timeout, unparsable output -- gets its own failed Check here,
-        `headroom.readings`, distinct from a missing binary (check 15)
+        `headroom.readings`, distinct from a missing binary (check 16)
         and from "the capability is off".
-    14. Whether Policy's `headroom.command` binary is on the PATH
+    15. Whether Policy's `headroom.command` binary is on the PATH
         (`headroom_binary_present`).
-    15. Whether the installed headroom-refresh job's `StartInterval`
+    16. Whether the installed headroom-refresh job's `StartInterval`
         matches Policy's `headroom.interval_minutes`
         (`headroom_installed_interval_seconds`). Pass `None` when no job
         is installed, or the caller could not read the LaunchAgents
@@ -768,12 +817,12 @@ def diagnose(
 
     Checks 9 and 10 cover the two ways this system can be fully
     configured and still do nothing: no writer for the Journal, and no
-    process that reads it. Checks 11 through 15 cover the ways the
+    process that reads it. Checks 11 through 16 cover the ways the
     Headroom mapping can rot silently: every part of that capability
     degrades to the same symptom, no Headroom, which reads exactly like
     "this Allowance was never mapped" (headroom spec, and CONTEXT.md,
     "Headroom"). A Policy naming no `headroom` source produces none of
-    checks 11-15, at all: silence is the correct output for a capability
+    checks 11-16, at all: silence is the correct output for a capability
     that is switched off.
 
     Every failed check carries a non-`None` `remedy`.

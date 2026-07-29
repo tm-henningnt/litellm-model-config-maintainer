@@ -704,6 +704,113 @@ def test_no_sub_allowance_window_declared_produces_no_such_check():
     assert _check(diagnose(**kwargs), "headroom.sub_allowance_window") == []
 
 
+# --- Ticket 09: a declared slot the Reading no longer publishes ------------
+#
+# `headroom.sources.<id>.windows` names what codexbar's three slots
+# measure, for a provider like Gemini whose slots hold one quota per
+# model. Losing a slot -- a rename, or codexbar dropping the field --
+# must read as a named finding, the same as losing an `extraRateWindows`
+# id already does.
+
+
+def _gemini_reading(*, primary: bool = True, secondary: bool = True, tertiary: bool = True):
+    return CodexbarReading(
+        provider="gemini",
+        identity=CodexbarIdentity(provider_id="gemini", account_email="operator@example.com"),
+        primary=CodexbarWindow(used_percent=100, window_minutes=1440, resets_at=None)
+        if primary
+        else None,
+        secondary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None)
+        if secondary
+        else None,
+        tertiary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None)
+        if tertiary
+        else None,
+        extra_windows=(),
+        updated_at="2026-07-28T20:52:30Z",
+        error=None,
+    )
+
+
+def _policy_with_gemini_windows():
+    return parse_policy(
+        _policy_raw(
+            headroom={
+                "sources": {
+                    "pool:gemini": {
+                        "source": "codexbar:gemini/operator@example.com",
+                        "windows": {
+                            "primary": "gemini-pro",
+                            "secondary": "gemini-flash",
+                            "tertiary": "gemini-flash-lite",
+                        },
+                    }
+                }
+            },
+            declared=[
+                {
+                    "alias": "claude-gemini-pro",
+                    "litellm_params": {"model": "gemini/gemini-pro"},
+                    "entitlement_pool": "gemini",
+                    "sub_allowance": True,
+                    "sub_allowance_window": "gemini-pro",
+                }
+            ],
+        )
+    )
+
+
+def test_a_declared_slot_still_published_passes():
+    policy = _policy_with_gemini_windows()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_gemini_reading(),)
+
+    checks = _check(diagnose(**kwargs), "headroom.window.pool:gemini.")
+    assert len(checks) == 3
+    assert all(check.ok for check in checks)
+
+
+def test_a_declared_slot_the_reading_no_longer_publishes_fails():
+    policy = _policy_with_gemini_windows()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    # Codexbar dropped 'secondary' from this Reading entirely.
+    kwargs["headroom_readings"] = (_gemini_reading(secondary=False),)
+
+    check = _check(diagnose(**kwargs), "headroom.window.pool:gemini.secondary")[0]
+
+    assert check.ok is False
+    assert "no longer" in check.detail
+    assert check.remedy is not None
+
+    # The other two slots still publish, so they still pass.
+    for slot in ("primary", "tertiary"):
+        assert _check(diagnose(**kwargs), f"headroom.window.pool:gemini.{slot}")[0].ok is True
+
+
+def test_no_windows_declared_produces_no_slot_checks():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(),)
+
+    assert _check(diagnose(**kwargs), "headroom.window.") == []
+
+
+def test_a_sub_allowance_window_resolving_to_a_slot_id_passes():
+    # `sub_allowance_window` may resolve against a Policy-declared slot id
+    # instead of an `extraRateWindows` id -- the mechanism this ticket adds.
+    policy = _policy_with_gemini_windows()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_gemini_reading(),)
+
+    check = _check(diagnose(**kwargs), "headroom.sub_allowance_window.claude-gemini-pro")[0]
+
+    assert check.ok is True
+
+
 def test_an_installed_refresh_job_with_a_mismatched_interval_fails():
     policy = _policy_with_headroom(interval_minutes=15)
     feed = parse_feed(_feed_raw())

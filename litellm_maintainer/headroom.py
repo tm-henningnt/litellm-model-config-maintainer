@@ -26,7 +26,7 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from litellm_maintainer.codexbar import (
     CodexbarError,
@@ -182,32 +182,57 @@ def window_is_void(
     return now - updated_at >= timedelta(hours=maximum_staleness_hours)
 
 
+# codexbar's three named slots, in the order `binding_window` considers
+# them. A provider whose `headroom.sources` entry names one of these under
+# `windows` turns that slot from a parent window into a Sub-allowance — see
+# ticket 09 and `docs/gotchas.md`, "codexbar's three window slots do not
+# mean one thing".
+SLOT_NAMES = ("primary", "secondary", "tertiary")
+
+
 def binding_window(
-    reading: CodexbarReading, *, now: datetime, maximum_staleness_hours: float
+    reading: CodexbarReading,
+    *,
+    now: datetime,
+    maximum_staleness_hours: float,
+    named_slots: frozenset[str] = frozenset(),
 ) -> BindingWindow | None:
     """The Binding Window: the live window with the highest used share.
 
-    Considers only `primary`, `secondary` and `tertiary` (headroom spec,
-    decision 2). `extra_windows` measure Sub-allowances and bind only for
-    the Routes inside them — `route_binding_window` owns that join
-    (ticket 06), and THIS function must never let one affect the figure
-    it returns: it is the parent Allowance's figure, read by every Route
-    on the Allowance, sub-allowance or not.
+    Considers `primary`, `secondary` and `tertiary`, MINUS whichever of
+    those `named_slots` lists (headroom spec, decision 2; ticket 09).
+    `extra_windows` measure Sub-allowances and bind only for the Routes
+    inside them — `route_binding_window` owns that join (ticket 06), and
+    THIS function must never let one affect the figure it returns: it is
+    the parent Allowance's figure, read by every Route on the Allowance,
+    sub-allowance or not.
+
+    `named_slots` is empty for every provider mapped through a plain
+    `headroom.sources` string, so this reads exactly as it always has —
+    nested time windows, where the worst live one binds the whole
+    Allowance. A provider whose slots hold one quota per MODEL instead
+    (Gemini, measured 2026-07-29) names each such slot in Policy, and this
+    function then excludes it: a named slot is a Sub-allowance, and a
+    Sub-allowance's own draw says nothing about its parent (CONTEXT.md,
+    "Sub-allowance"). Where every slot is named, no window is left to
+    bind on, and this returns `None` — correct, because nothing then caps
+    the Allowance as a whole.
 
     A reader that instead picked one named window gets ClinePass wrong:
     measured 2026-07-28, its `primary` and `secondary` both read 0% while
-    `tertiary` read 100% fully drawn. This picks the WORST live window,
-    so ClinePass binds at 100%.
+    `tertiary` read 100% fully drawn. This picks the WORST live window
+    among the ones still eligible, so ClinePass binds at 100%.
 
-    Returns `None` when there is no live window to bind on: every named
-    window is absent, or every one that exists is void
+    Returns `None` when there is no live window to bind on: every
+    eligible window is absent, or every one that exists is void
     (`window_is_void`). Either state yields no Headroom — never a 0%
     that would read as healthy.
     """
     live = [
         window
-        for window in (reading.primary, reading.secondary, reading.tertiary)
-        if window is not None
+        for slot in SLOT_NAMES
+        if slot not in named_slots
+        and (window := getattr(reading, slot)) is not None
         and not window_is_void(
             window,
             reading_updated_at=reading.updated_at,
@@ -231,13 +256,16 @@ def route_binding_window(
     sub_allowance_window_id: str | None,
     now: datetime,
     maximum_staleness_hours: float,
+    slot_windows: Mapping[str, str] | None = None,
 ) -> BindingWindow | None:
     """The Binding Window for ONE Route: the worse of the parent's figure
     and its own Sub-allowance's figure.
 
     Containment runs one way (CONTEXT.md, "Sub-allowance"): the parent
     Allowance's exhaustion reaches every Sub-allowance inside it, so the
-    parent's `binding_window` always takes part. The Sub-allowance's own
+    parent's `binding_window` always takes part — computed here with
+    every slot `slot_windows` names EXCLUDED, because a named slot left
+    the parent computation (ticket 09). The Sub-allowance's own
     exhaustion says nothing about the parent, so its window binds ONLY
     the Route that names it in `sub_allowance_window_id` — never a
     sibling Route on the same Allowance.
@@ -245,6 +273,18 @@ def route_binding_window(
     `sub_allowance_window_id` is `None` for an ordinary Route, and for a
     Sub-allowance that names no window: both read the parent's figure
     alone, exactly as `binding_window` always has.
+
+    `slot_windows` is Policy's own `headroom.sources.<id>.windows`
+    mapping for this Allowance (`Headroom.source_windows`), slot name to
+    the operator's Sub-allowance id — `None` or empty for every provider
+    mapped through a plain string, which keeps this function reading
+    exactly as it always has. `sub_allowance_window_id` resolves first
+    against `reading.extra_windows`, as it always did; where that finds
+    nothing, it resolves against `slot_windows` instead, reading the
+    NAMED slot (`primary`, `secondary` or `tertiary`) directly off
+    `reading` rather than off `extra_windows`. Gemini is the measured
+    case: `gemini-pro` names the `primary` slot, so a Route naming it
+    binds on `reading.primary` alone.
 
     Measured 2026-07-28: Claude's parent window (`secondary`) read 82%
     while its `claude-weekly-scoped-fable` extra window read 59%. The
@@ -259,24 +299,43 @@ def route_binding_window(
     is the one join ticket 05 left for ticket 06, not a second
     derivation.
     """
-    parent = binding_window(reading, now=now, maximum_staleness_hours=maximum_staleness_hours)
+    named_slots = frozenset(slot_windows) if slot_windows else frozenset()
+    parent = binding_window(
+        reading,
+        now=now,
+        maximum_staleness_hours=maximum_staleness_hours,
+        named_slots=named_slots,
+    )
     if sub_allowance_window_id is None:
         return parent
 
     extra = next(
         (w for w in reading.extra_windows if w.id == sub_allowance_window_id), None
     )
+    sub_window: CodexbarWindow | None = extra.window if extra is not None else None
+    if sub_window is None and slot_windows:
+        # No `extraRateWindows` entry matched. Try Policy's own slot
+        # mapping instead: `sub_allowance_window_id` may name an operator-
+        # chosen id for `primary`, `secondary` or `tertiary`, never one of
+        # codexbar's own extra-window ids.
+        slot = next(
+            (name for name, sub_id in slot_windows.items() if sub_id == sub_allowance_window_id),
+            None,
+        )
+        if slot is not None:
+            sub_window = getattr(reading, slot)
+
     sub: BindingWindow | None = None
-    if extra is not None and not window_is_void(
-        extra.window,
+    if sub_window is not None and not window_is_void(
+        sub_window,
         reading_updated_at=reading.updated_at,
         now=now,
         maximum_staleness_hours=maximum_staleness_hours,
     ):
         sub = BindingWindow(
-            used_percent=extra.window.used_percent,
-            window_minutes=extra.window.window_minutes,
-            resets_at=stated_reset(extra.window, reading_updated_at=reading.updated_at),
+            used_percent=sub_window.used_percent,
+            window_minutes=sub_window.window_minutes,
+            resets_at=stated_reset(sub_window, reading_updated_at=reading.updated_at),
         )
 
     if parent is None:
