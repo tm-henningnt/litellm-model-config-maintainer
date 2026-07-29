@@ -908,6 +908,22 @@ ClinePass — none of those names a Tier).
 Re-check `allowances` by hand after every Tier change on every mapped
 credential. Nothing here will ever remind you.
 
+`doctor` reports one thing it CAN see, since 2026-07-29:
+`allowances.tier_unstated.<allowance_id>` fires where an Allowance
+publishes a Headroom and `allowances` names it nowhere. Reported by an
+agent consumer: 24 of 40 Routes carrying a Reading carried no Tier, and 20
+of the 24 were one Allowance.
+
+**A present `allowances` entry silences it, with or without `tier`.** That
+is the only way to tell two states apart, and neither a Route nor
+`entitlements` can express it — both publish `tier: null` for each. An
+entry with no `tier` key says the operator looked and found no
+subscription level to state. No entry at all says nobody looked. Same rule
+as an empty `members` list: silence stated is not silence by default.
+
+The check skips an Allowance no Offering reaches. A Tier there describes
+nothing, and the mapping itself is the fault.
+
 ## codexbar drops an extra window between calls, and restores it
 
 An `extraRateWindows` entry is not stable across consecutive calls.

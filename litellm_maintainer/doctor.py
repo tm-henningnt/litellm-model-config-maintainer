@@ -667,8 +667,13 @@ def _allowances_checks(policy: Policy, feed: Feed) -> list[Check]:
     (whether admitted, withheld or excluded — a Tier describes the
     Allowance, not today's Selection) plus every Declared Offering. Fires
     per unreachable entry; passes per entry that is reached.
+
+    Also checks the reverse: an Allowance that publishes a Headroom and
+    that `allowances` names nowhere. So a Policy with headroom sources and
+    NO `allowances` block at all still runs -- that is the loudest case of
+    the gap, not a reason to skip.
     """
-    if not policy.allowances:
+    if not policy.allowances and not policy.headroom.sources:
         return []
 
     reachable = {allowance_id_for_provider(o.provider_id) for o in feed.offerings}
@@ -700,6 +705,46 @@ def _allowances_checks(policy: Policy, feed: Feed) -> list[Check]:
                     ),
                 )
             )
+
+    # Check: an Allowance that publishes a Headroom and states no Tier.
+    #
+    # A Headroom states a SHARE, and a share is scale-free. A caller is
+    # told to read `tier` beside it, and cannot where Policy states none.
+    # Reported 2026-07-29: 24 of the 40 Routes carrying a Reading carried
+    # no `tier`, and 20 of those 24 were one Allowance.
+    #
+    # A PRESENT `allowances` entry silences this, whether or not it states
+    # `tier`. That is the distinction the report asked for, and neither a
+    # Route nor `entitlements` can express it: an entry with no `tier` says
+    # the operator looked and found no Tier to state, and no entry at all
+    # says nobody has looked. The same rule an empty `members` list follows
+    # -- silence stated is not silence by default.
+    for allowance_id in sorted(policy.headroom.sources):
+        if allowance_id in policy.allowances:
+            continue
+        if allowance_id not in reachable:
+            # No Offering reaches it, so no Route can report its Tier and
+            # stating one would describe nothing. The mapping itself is
+            # what is wrong here, and `headroom.mapped.<id>` says so.
+            continue
+        checks.append(
+            Check(
+                name=f"allowances.tier_unstated.{allowance_id}",
+                ok=False,
+                detail=(
+                    f"{allowance_id!r} publishes a Headroom and 'allowances' names "
+                    "it nowhere, so every Route on it reports 'tier: null'. A share "
+                    "is scale-free: 90% of one subscription level is not 90% of "
+                    "another, and a caller cannot tell which it is reading."
+                ),
+                remedy=(
+                    f"add an 'allowances.{allowance_id}' entry stating 'tier'. "
+                    "Where the source has no subscription level to state, add the "
+                    "entry with no 'tier' key: a present entry states that you "
+                    "looked, and silences this check"
+                ),
+            )
+        )
     return checks
 
 

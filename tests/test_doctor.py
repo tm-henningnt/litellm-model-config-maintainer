@@ -1199,3 +1199,71 @@ def test_a_declared_slot_absent_from_members_still_fails():
 
     assert check.ok is False
     assert check.remedy is not None
+
+
+# --- A mapped Allowance that states no Tier, reported 2026-07-29 ---------
+
+
+def _policy_with_headroom_and_allowances(allowances=None):
+    raw = _policy_raw(
+        headroom={"sources": {"provider:openrouter": "codexbar:openrouter/"}},
+    )
+    if allowances is not None:
+        raw["allowances"] = allowances
+    return parse_policy(raw)
+
+
+def test_a_mapped_allowance_naming_no_tier_entry_at_all_fails():
+    policy = _policy_with_headroom_and_allowances()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(
+        diagnose(**kwargs), "allowances.tier_unstated.provider:openrouter"
+    )[0]
+
+    assert check.ok is False
+    assert check.remedy is not None
+
+
+def test_an_allowance_entry_stating_a_tier_passes():
+    policy = _policy_with_headroom_and_allowances(
+        {"provider:openrouter": {"tier": "openrouter-paid"}}
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    assert _check(diagnose(**kwargs), "allowances.tier_unstated.") == []
+
+
+def test_an_allowance_entry_with_no_tier_key_still_silences_the_check():
+    # A present entry says the operator looked and found no subscription
+    # level to state. No entry says nobody looked. The two must not share
+    # a value -- the same rule an empty `members` list follows.
+    policy = _policy_with_headroom_and_allowances({"provider:openrouter": {}})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    assert _check(diagnose(**kwargs), "allowances.tier_unstated.") == []
+
+
+def test_an_unmapped_allowance_raises_no_tier_check():
+    # Only an Allowance that publishes a Headroom needs a Tier: a share is
+    # what makes the scale matter, and an unmapped Allowance states none.
+    policy = parse_policy(_policy_raw())
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    assert _check(diagnose(**kwargs), "allowances.tier_unstated.") == []
+
+
+def test_a_mapped_allowance_no_offering_reaches_raises_no_tier_check():
+    # A Tier for an Allowance nothing reaches describes nothing, and the
+    # mapping itself is what is wrong. One finding, not two.
+    policy = parse_policy(
+        _policy_raw(headroom={"sources": {"provider:nobody": "codexbar:nobody/"}})
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    assert _check(diagnose(**kwargs), "allowances.tier_unstated.") == []
