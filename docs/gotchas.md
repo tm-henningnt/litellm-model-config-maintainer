@@ -970,10 +970,18 @@ it. Read it before you act on any Allowance-level figure:
 ```
 litellm-maintainer entitlements --json | jq -r '.entitlements[]
   | .allowance_id as $a | .headroom // empty
-  | (.primary, .secondary, .tertiary) | select(. != null)
+  | (.primary, .secondary, .tertiary, (.extra_windows[]?.window))
+  | select(. != null)
   | select(.used_percent > 0 and .admitted_members == [])
   | "\($a)\t\(.sub_allowance_id)\t\(.used_percent)%"'
 ```
+
+**Walk `extra_windows` too.** A Sub-allowance named directly, rather than
+through a slot, lives there and carries both fields. The first published
+version of this query read the three slots only, so a pessimistic extra
+window was invisible to it (reported 2026-07-29). `claude-weekly-scoped-fable`
+is one: remove the Declared Offering that draws on it and leave the
+`members` entry, and it reads `admitted_members: []`.
 
 **An empty LIST and `null` are different claims.** An empty list means
 Policy declares members for this window and none is admitted. `null` means
@@ -985,3 +993,38 @@ windows as idle capacity.
 `admitted` here means what Policy admits, so an Excluded Offering counts.
 Reading only what is answering would empty a window's list the moment its
 one model failed a Probe.
+
+### The query cannot see an Allowance that admits nothing
+
+It reports a window whose Policy DECLARES membership. Where Policy declares
+none, `admitted_members` is `null` and the query is silent — correctly, since
+a parent window governs every Offering on the Allowance.
+
+That leaves one shape unreported: an Allowance whose parent window reads full
+while Policy admits nothing at all. Measured 2026-07-29:
+
+```
+provider:cline-pass   used_percent 100.0   state: empty   in_scope: 0
+                      all 11 Offerings Withheld
+                      "subscription ending, renewal unconfirmed"
+```
+
+Nothing is discarded here, because there is nothing to spend. The hazard is
+what a silent detector implies. A reader who runs the query, sees one row,
+and then meets 100% on `cline-pass` concludes it is live capacity that is
+spent — rather than capacity that no longer exists.
+
+`in_scope` answers it, and no Headroom field does:
+
+```
+litellm-maintainer entitlements --json | jq -r '.entitlements[]
+  | select(.in_scope == 0)
+  | "\(.allowance_id)\tadmits nothing\t\(.withheld) withheld"'
+```
+
+**The Reading is not suppressed on such an Allowance, and will not be.**
+Suppressing it would publish `headroom: null`, which means UNMEASURED — and
+this Allowance is measured. The operator mapped it, the source reads it, and
+`doctor` checks that mapping. Hiding a true figure to spare a reader one join
+is the same trade this project refused for the Gemini Pro window, and the
+answer is the same: state the fact, never hide the measurement.

@@ -210,6 +210,15 @@ reading the parent alone is then optimistic. This is the reverse: the allowance
 rollup is pessimistic. Read the routes, and read `admitted_members` before you
 act on any allowance-level figure.
 
+`admitted_members` appears on windows in `extra_windows` too, not only on the
+three slots. A sub-allowance named directly lives there.
+
+It answers for a window whose policy DECLARES membership, and nothing else.
+An allowance can admit nothing at all while its parent window reads full, and
+every window there reports `admitted_members: null`. Cross-check `in_scope`:
+`0` means policy admits nothing, so the figure describes capacity you no
+longer have rather than capacity you spent.
+
 ### `not_recommended_because` names why a route is not recommendable
 
 An operator may turn on `headroom.demote_at_full` in Policy. Where that

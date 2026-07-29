@@ -17,7 +17,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from litellm_maintainer.codexbar import CodexbarIdentity, CodexbarReading, CodexbarWindow
+from litellm_maintainer.codexbar import (
+    CodexbarExtraWindow,
+    CodexbarIdentity,
+    CodexbarReading,
+    CodexbarWindow,
+)
 from litellm_maintainer.entitlements import (
     FLAT_RATE,
     FREE,
@@ -417,6 +422,7 @@ def _record(
     primary: CodexbarWindow | None = None,
     secondary: CodexbarWindow | None = None,
     tertiary: CodexbarWindow | None = None,
+    extra_windows: tuple[CodexbarExtraWindow, ...] = (),
     updated_at: str | None = "2026-07-26T11:00:00Z",
     read_at: str = "2026-07-26T11:59:00Z",
 ) -> HeadroomRecord:
@@ -429,7 +435,7 @@ def _record(
             primary=primary,
             secondary=secondary,
             tertiary=tertiary,
-            extra_windows=(),
+            extra_windows=extra_windows,
             updated_at=updated_at,
             error=None,
         ),
@@ -1032,3 +1038,83 @@ def test_a_parent_window_declares_no_membership_rather_than_an_empty_one():
     )
 
     assert view.entitlements[0].headroom.primary.admitted_members is None
+
+
+def test_an_extra_window_reports_an_empty_member_list_when_nothing_admitted_draws_on_it():
+    # Reported 2026-07-29: the published detector query read the three slots
+    # only, so a pessimistic window in `extra_windows` was invisible to it.
+    # A named Sub-allowance lives there, and it carries both fields, so the
+    # state the query must catch is reachable.
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=10, window_minutes=300, resets_at=None),
+                extra_windows=(
+                    CodexbarExtraWindow(
+                        id="prov-scoped",
+                        title="Scoped only",
+                        window=CodexbarWindow(
+                            used_percent=100, window_minutes=10080, resets_at=None
+                        ),
+                    ),
+                ),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        headroom={
+            "sources": {
+                "provider:prov": {
+                    "source": "codexbar:provider:prov/",
+                    # Policy declares the membership; nothing admitted matches it.
+                    "members": {"prov-scoped": ["prov:gone"]},
+                }
+            }
+        },
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+    extra = view.entitlements[0].headroom.extra_windows[0]
+
+    assert extra.window.used_percent == 100
+    assert extra.window.sub_allowance_id == "prov-scoped"
+    assert extra.window.admitted_members == ()
+
+
+def test_an_allowance_admitting_nothing_still_publishes_its_reading():
+    # `provider:cline-pass` reads 100% with every Offering Withheld. The
+    # Reading is real and stays published: `headroom: null` means UNMEASURED,
+    # and hiding a true figure to spare a reader one join would make that
+    # word mean two things. `in_scope` is the cross-check.
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=43200, resets_at=None),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        withheld={"prov:a": "subscription ending, renewal unconfirmed"},
+        headroom={"sources": {"provider:prov": "codexbar:provider:prov/"}},
+    )
+    report = PlanReport(withheld=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+    entitlement = view.entitlements[0]
+
+    assert entitlement.in_scope == 0
+    assert entitlement.headroom is not None
+    assert entitlement.headroom.as_dict()["used_percent"] == 100

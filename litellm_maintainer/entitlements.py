@@ -184,6 +184,10 @@ class AllowanceHeadroom:
     returns `None` outright — no object at all — when nothing was
     measured: every window is void, or the Reading carries none.
 
+    The flat `used_percent` / `window_minutes` / `resets_at` that a consumer
+    reads exist in `as_dict` alone, derived from `binding`. This object keeps
+    one field for one fact; only the published shape repeats it.
+
     `binding` is `None` for the one other reason, and it is not absence:
     Policy names every slot as a Sub-allowance, so nothing caps the
     Allowance as a whole and each Route reads its own window. The object
