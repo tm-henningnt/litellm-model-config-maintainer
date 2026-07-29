@@ -619,6 +619,106 @@ def _headroom_mapping_checks(
     return checks
 
 
+# --- Headroom: `all_accounts_providers` is a static Policy fact too --------
+#
+# ticket 11 lets one codexbar provider id hold two accounts. Both ways this
+# can rot show up in Policy alone, with no live Reading needed: a marker
+# naming a provider no `sources` entry reaches, and two `sources` entries
+# sharing a `providerID` with no marker naming it (the shape ADR 0009
+# refuses -- one of the two keys then matches nothing, for a reason
+# invisible from outside).
+
+
+def _headroom_multi_account_checks(policy: Policy) -> list[Check]:
+    """Checks for ticket 11: `all_accounts_providers` against `sources`.
+
+    Both checks read Policy alone. Static, like `_headroom_membership_checks`
+    below, and for the same reason: the failure shape is visible without
+    asking codexbar anything.
+    """
+    from litellm_maintainer.headroom import provider_id_from_source
+
+    sources = policy.headroom.sources
+    all_accounts = policy.headroom.all_accounts_providers
+    if not sources and not all_accounts:
+        return []
+
+    mapped_provider_ids = {provider_id_from_source(source) for source in sources.values()}
+    checks: list[Check] = []
+
+    # Check: a provider named in `all_accounts_providers` that no source
+    # entry reaches at all -- the marker names a provider nothing maps.
+    for provider_id in sorted(all_accounts):
+        name = f"headroom.all_accounts.unreachable.{provider_id}"
+        if provider_id in mapped_provider_ids:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=True,
+                    detail=f"{provider_id!r} is reached by at least one 'headroom.sources' entry.",
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"'headroom.all_accounts_providers' names {provider_id!r}, which no "
+                        "'headroom.sources' entry reaches."
+                    ),
+                    remedy=(
+                        f"map a source to {provider_id!r} under 'headroom.sources', or remove "
+                        f"{provider_id!r} from 'headroom.all_accounts_providers'"
+                    ),
+                )
+            )
+
+    # Check: two source entries share a providerID and that provider is NOT
+    # named in `all_accounts_providers`. Without the marker, a plain call
+    # returns whichever account codexbar treats as default, so one of the
+    # two keys matches no Reading for a reason invisible from here.
+    allowance_ids_by_provider: dict[str, list[str]] = {}
+    for allowance_id, source in sources.items():
+        allowance_ids_by_provider.setdefault(provider_id_from_source(source), []).append(
+            allowance_id
+        )
+
+    for provider_id in sorted(allowance_ids_by_provider):
+        allowance_ids = sorted(allowance_ids_by_provider[provider_id])
+        if len(allowance_ids) <= 1:
+            continue
+        name = f"headroom.all_accounts.unmarked.{provider_id}"
+        if provider_id in all_accounts:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=True,
+                    detail=(
+                        f"{provider_id!r} maps {len(allowance_ids)} Allowances "
+                        f"({', '.join(allowance_ids)}) and is named in "
+                        "'headroom.all_accounts_providers'."
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"{', '.join(allowance_ids)} both declare a 'headroom.sources' entry for "
+                        f"{provider_id!r}, but 'headroom.all_accounts_providers' does not name "
+                        "it. A plain call returns one account, and one of these two keys "
+                        "matches nothing for a reason invisible from here."
+                    ),
+                    remedy=f"add {provider_id!r} to 'headroom.all_accounts_providers'",
+                )
+            )
+
+    return checks
+
+
 # --- Headroom: a member is a static Policy+Feed fact, no codexbar needed ---
 #
 # ticket 10 lets `headroom.sources.<id>.members` name which Health Keys draw
@@ -958,6 +1058,10 @@ def diagnose(
         slot with no members at all, and a member naming no known Health
         Key. Static -- Policy and the Feed alone, no live codexbar
         Reading -- so these run even when `headroom_readings` is `None`.
+    17. Two checks for `headroom.all_accounts_providers` (ticket 11): a
+        marker naming a provider no `sources` entry reaches, and two
+        `sources` entries sharing a `providerID` with no marker naming
+        it. Static, like check 16.
 
     Checks 9 and 10 cover the two ways this system can be fully
     configured and still do nothing: no writer for the Journal, and no
@@ -995,6 +1099,7 @@ def diagnose(
     if interval_check is not None:
         checks.append(interval_check)
     checks.extend(_headroom_membership_checks(policy, feed))
+    checks.extend(_headroom_multi_account_checks(policy))
     return Diagnosis(checks=tuple(checks))
 
 

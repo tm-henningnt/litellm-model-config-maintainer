@@ -74,7 +74,7 @@ def test_headroom_refresh_passes_policys_timeout_seconds_to_the_runner(tmp_path,
         captured["command"] = command
         captured["timeout"] = timeout
 
-        def runner(providers):
+        def runner(providers, all_accounts_provider=None):
             return "[]"
 
         return runner

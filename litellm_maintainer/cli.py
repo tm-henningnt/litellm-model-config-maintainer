@@ -1580,9 +1580,20 @@ def _headroom_readings(policy) -> tuple[tuple | None, str | None]:
     all" a machine with the capability off correctly gets. An empty tuple
     would read as "matched nothing", which is a real finding; `None` is
     the only value that means "could not measure".
+
+    A provider named in `policy.headroom.all_accounts_providers` gets its
+    own `--all-accounts` call, exactly as `refresh_headroom` gives it
+    (ticket 11): `query_codexbar_readings` isolates the two calls, but
+    this diagnosis reports the SAME "could not measure" for either one
+    failing, rather than a partial merge -- a live check that could not
+    fully answer must not let `_headroom_mapping_checks` read the gap as
+    "this Allowance's mapping rotted".
     """
-    from litellm_maintainer.codexbar import parse_codexbar_document
-    from litellm_maintainer.headroom import provider_id_from_source, real_codexbar_runner
+    from litellm_maintainer.headroom import (
+        provider_id_from_source,
+        query_codexbar_readings,
+        real_codexbar_runner,
+    )
 
     if not policy.headroom.sources:
         return None, None
@@ -1591,13 +1602,14 @@ def _headroom_readings(policy) -> tuple[tuple | None, str | None]:
     provider_ids = sorted(
         {provider_id_from_source(source) for source in policy.headroom.sources.values()}
     )
-    try:
-        raw_output = real_codexbar_runner(
-            policy.headroom.command, timeout=policy.headroom.timeout_seconds
-        )(provider_ids)
-        document = parse_codexbar_document(raw_output)
-    except Exception as exc:  # noqa: BLE001 - a failed run is a named Check, not a crash
-        return None, str(exc)
+    runner = real_codexbar_runner(policy.headroom.command, timeout=policy.headroom.timeout_seconds)
+    document, failed_providers, call_errors = query_codexbar_readings(
+        provider_ids=provider_ids,
+        all_accounts_providers=frozenset(policy.headroom.all_accounts_providers),
+        runner=runner,
+    )
+    if failed_providers:
+        return None, "; ".join(call_errors)
     return document.readings, None
 
 

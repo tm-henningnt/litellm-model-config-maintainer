@@ -878,6 +878,94 @@ def test_a_member_key_with_no_live_reading_raises_no_unreachable_check():
     assert _check(diagnose(**kwargs), "headroom.member.unreachable.") == []
 
 
+# --- Ticket 11: `all_accounts_providers` against `sources`, Policy only ---
+#
+# `codexbar --provider codex` alone returns one Reading; two accounts on
+# one provider need `all_accounts_providers` to name it. Both findings
+# below read Policy alone -- no live Reading needed, unlike the mapping
+# checks above.
+
+
+def test_an_all_accounts_provider_no_source_reaches_fails():
+    policy = _policy_with_headroom(all_accounts_providers=["codex"])
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.all_accounts.unreachable.codex")[0]
+
+    assert check.ok is False
+    assert "no 'headroom.sources' entry reaches" in check.detail
+    assert check.remedy is not None
+
+
+def test_an_all_accounts_provider_a_source_reaches_passes():
+    policy = _policy_with_headroom(
+        sources={
+            "credential:SEAT1_KEY": "codexbar:codex/one@example.com",
+            "credential:SEAT2_KEY": "codexbar:codex/two@example.com",
+        },
+        all_accounts_providers=["codex"],
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.all_accounts.unreachable.codex")[0]
+
+    assert check.ok is True
+
+
+def test_two_sources_sharing_a_provider_id_with_no_marker_fails():
+    policy = _policy_with_headroom(
+        sources={
+            "credential:SEAT1_KEY": "codexbar:codex/one@example.com",
+            "credential:SEAT2_KEY": "codexbar:codex/two@example.com",
+        }
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.all_accounts.unmarked.codex")[0]
+
+    assert check.ok is False
+    assert "credential:SEAT1_KEY" in check.detail
+    assert "credential:SEAT2_KEY" in check.detail
+    assert check.remedy is not None
+    assert "all_accounts_providers" in check.remedy
+
+
+def test_two_sources_sharing_a_provider_id_with_the_marker_passes():
+    policy = _policy_with_headroom(
+        sources={
+            "credential:SEAT1_KEY": "codexbar:codex/one@example.com",
+            "credential:SEAT2_KEY": "codexbar:codex/two@example.com",
+        },
+        all_accounts_providers=["codex"],
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.all_accounts.unmarked.codex")[0]
+
+    assert check.ok is True
+
+
+def test_one_source_per_provider_raises_no_unmarked_finding():
+    # A single account needs no marker at all: nothing to discriminate.
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    assert _check(diagnose(**kwargs), "headroom.all_accounts.unmarked.") == []
+
+
+def test_no_headroom_and_no_all_accounts_providers_raises_no_finding():
+    policy = parse_policy(_policy_raw())
+    feed = parse_feed(_feed_raw())
+    diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
+
+    assert not [c for c in diagnosis.checks if c.name.startswith("headroom.all_accounts.")]
+
+
 def test_an_installed_refresh_job_with_a_mismatched_interval_fails():
     policy = _policy_with_headroom(interval_minutes=15)
     feed = parse_feed(_feed_raw())

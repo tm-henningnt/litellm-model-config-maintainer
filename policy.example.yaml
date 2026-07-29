@@ -641,9 +641,32 @@ proxy_settings:
 # trailing slash stays, so `"codexbar:opencodego/"` never collides with
 # an account that starts publishing an email later.
 #
-# Codex stays unmapped. codexbar returns one `codex` Reading, and this
-# example Policy holds two ChatGPT seats with their own credentials, so
-# no Reading can name which seat it measured. See ADR 0009.
+# TWO SEATS, ONE PROVIDER: `all_accounts_providers`. `codexbar --provider
+# codex` alone returns one Reading, and this example Policy holds two
+# ChatGPT seats with their own credentials, so a single call could never
+# name which seat it measured (ADR 0009).
+#
+# Measured 2026-07-29: `codexbar --provider codex --all-accounts --format
+# json` returns BOTH accounts. They state the same `providerID` and
+# differ only by `accountEmail`, so the ordinary join key above already
+# discriminates them once both reach the same document — see
+# `all_accounts_providers` below.
+#
+# codexbar's own `--help` states "Account selection requires a single
+# provider", so `--all-accounts` cannot ride the one batched call every
+# OTHER mapped provider shares. `headroom.all_accounts_providers` names
+# `codex` ONCE, and `headroom refresh` then gives it its own call.
+#
+# STATED, NEVER DETECTED. Two `sources` entries sharing a `providerID`
+# looks like proof enough on its own, but the failing case is one account
+# of two mapped: a plain call then returns whichever account codexbar
+# treats as default, which may not be the mapped one, and the key
+# matches no Reading for a reason invisible from outside. Find each
+# account's id with:
+#
+#     codexbar --provider codex --all-accounts --format json
+#
+# and read `identity.accountEmail` from each entry.
 #
 # `command` defaults to `codexbar` and exists so a test can point it at
 # a fixture script instead of the real binary. `interval_minutes`
@@ -697,6 +720,11 @@ headroom:
   interval_minutes: 15
   timeout_seconds: 40
   demote_at_full: false
+  # Every codexbar provider id that holds more than one account. `codex`
+  # is the operator's own case: two ChatGPT seats, one provider. Named
+  # ONCE here, never on each `sources` entry below — see the comment
+  # above this block.
+  all_accounts_providers: ["codex"]
   sources:
     # Measured 2026-07-28. Only some providers publish an accountEmail.
     # `codex`, `gemini`, `grok` and `antigravity` do. `claude`,
@@ -707,6 +735,13 @@ headroom:
     "pool:claude-subscription": "codexbar:claude/"
     "provider:cline": "codexbar:clinepass/"
     "provider:opencode-go": "codexbar:opencodego/"
+    #
+    # TWO SEATS, ONE PROVIDER. Both share `providerID: "codex"` and
+    # differ only by `accountEmail` — the addresses below are
+    # placeholders; substitute the ones `codexbar --provider codex
+    # --all-accounts --format json` states for your own two seats.
+    "credential:EXAMPLE_CHATGPT_SEAT1_WORKER_KEY": "codexbar:codex/one@example.com"
+    "credential:EXAMPLE_CHATGPT_SEAT2_WORKER_KEY": "codexbar:codex/two@example.com"
     #
     # A PLAIN STRING MAPS A PROVIDER ONLY WHERE ITS THREE SLOTS ARE TIME
     # WINDOWS.

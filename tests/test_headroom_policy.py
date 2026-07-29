@@ -146,7 +146,10 @@ def test_an_unrecognised_headroom_key_is_rejected():
         parse_policy(raw)
 
 
-def test_the_example_policy_declares_headroom_and_leaves_codex_unmapped():
+def test_the_example_policy_declares_headroom_and_maps_two_codex_seats():
+    """Ticket 11: `codexbar --provider codex --all-accounts` returns both
+    ChatGPT seats, so the example now maps both instead of leaving codex
+    unmapped."""
     from pathlib import Path
 
     from litellm_maintainer.policy import load_policy
@@ -155,8 +158,13 @@ def test_the_example_policy_declares_headroom_and_leaves_codex_unmapped():
     policy = load_policy(example)
 
     assert policy.headroom.sources  # the example demonstrates the block, not an empty one
-    for source in policy.headroom.sources.values():
-        assert not source.startswith("codexbar:codex/")
+    assert policy.headroom.all_accounts_providers == ("codex",)
+    codex_sources = [
+        source for source in policy.headroom.sources.values() if source.startswith("codexbar:codex/")
+    ]
+    assert len(codex_sources) == 2
+    assert "codexbar:codex/one@example.com" in codex_sources
+    assert "codexbar:codex/two@example.com" in codex_sources
 
 
 # --- `demote_at_full` (ticket 08) -------------------------------------------
@@ -531,6 +539,59 @@ def test_demote_at_full_must_be_a_bool():
     raw["headroom"] = {"sources": {}, "demote_at_full": "true"}
 
     with pytest.raises(PolicyError, match="headroom.demote_at_full"):
+        parse_policy(raw)
+
+
+# --- Ticket 11: `all_accounts_providers` -----------------------------------
+#
+# `codexbar --provider codex --all-accounts` returns two Readings sharing
+# one `providerID`. `all_accounts_providers` names, once, which codexbar
+# provider ids need that call instead of the batched one.
+
+
+def test_all_accounts_providers_defaults_empty():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}}
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.all_accounts_providers == ()
+
+
+def test_all_accounts_providers_defaults_empty_with_no_headroom_block_at_all():
+    policy = parse_policy(_valid_policy_dict())
+
+    assert policy.headroom.all_accounts_providers == ()
+
+
+def test_all_accounts_providers_may_be_stated():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "credential:SEAT1_KEY": "codexbar:codex/one@example.com",
+            "credential:SEAT2_KEY": "codexbar:codex/two@example.com",
+        },
+        "all_accounts_providers": ["codex"],
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.all_accounts_providers == ("codex",)
+
+
+def test_all_accounts_providers_must_be_a_list():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}, "all_accounts_providers": "codex"}
+
+    with pytest.raises(PolicyError, match="headroom.all_accounts_providers"):
+        parse_policy(raw)
+
+
+def test_all_accounts_providers_rejects_a_non_string_item():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {"sources": {}, "all_accounts_providers": [7]}
+
+    with pytest.raises(PolicyError, match="headroom.all_accounts_providers"):
         parse_policy(raw)
 
 

@@ -134,7 +134,14 @@ DECLARED_PRICING_KEYS = {"input_usd_per_1m_tokens", "output_usd_per_1m_tokens"}
 PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
 SCHEDULE_KEYS = {"enabled", "interval_minutes", "require_proxy", "maximum_staleness_hours"}
 SAFETY_KEYS = {"maximum_removal_share", "snapshot_count"}
-HEADROOM_KEYS = {"command", "interval_minutes", "sources", "demote_at_full", "timeout_seconds"}
+HEADROOM_KEYS = {
+    "command",
+    "interval_minutes",
+    "sources",
+    "demote_at_full",
+    "timeout_seconds",
+    "all_accounts_providers",
+}
 # The three keys a `headroom.sources` entry may carry when it is written as a
 # mapping instead of a plain string. `source` is required. `windows` is
 # optional and, when present, names what each of codexbar's three slots
@@ -637,10 +644,15 @@ class Headroom:
     excludes Pro rather than because the account is out of headroom. See
     `policy.example.yaml`.
 
-    Codex stays unmapped here, in the example and in the operator's own
-    Policy: codexbar returns one `codex` Reading, and Policy holds two
-    ChatGPT seats with their own credentials, so no Reading can name
-    which seat it measured. See ADR 0009.
+    Codex names two ChatGPT seats through `all_accounts_providers`
+    instead of staying unmapped (ticket 11). `codexbar --provider codex`
+    alone returns one Reading, and Policy holds two seats with their own
+    credentials, so a single call could never name which seat it
+    measured (ADR 0009). Measured 2026-07-29: `codexbar --provider codex
+    --all-accounts --format json` returns BOTH accounts, and they carry
+    the same `providerID` and differ only by `accountEmail` — so the
+    ordinary join key here, `codexbar:<providerID>/<accountEmail>`,
+    already discriminates them once both reach the same document.
 
     `command` names the binary `headroom refresh` runs, defaulting to
     `codexbar`. It exists so a test can point it at a fixture script;
@@ -684,6 +696,28 @@ class Headroom:
     sources: dict[str, str] = field(default_factory=dict)
     demote_at_full: bool = False
     timeout_seconds: float = DEFAULT_HEADROOM_TIMEOUT_SECONDS
+    # The codexbar provider ids that hold more than one account. `headroom
+    # refresh` gives each one its own `--all-accounts` call, instead of
+    # riding the batched call every other mapped provider shares (ticket
+    # 11). codexbar's own `--help` states "Account selection requires a
+    # single provider", so a multi-account provider cannot join that
+    # batched call at all.
+    #
+    # Name the provider id ONCE here, never on each `sources` entry: two
+    # entries billed to the same provider would otherwise carry the flag
+    # twice, with nothing to say which copy is authoritative.
+    #
+    # STATED, NEVER DETECTED. Two `sources` entries sharing a `providerID`
+    # looks like it implies this flag, but the failing case is one account
+    # of two mapped: a plain call then returns whichever account codexbar
+    # treats as default, which may not be the mapped one, and the key
+    # matches no Reading for a reason invisible from outside. `doctor`
+    # reports that shape (`headroom.all_accounts.unmarked.<provider_id>`)
+    # instead of this module inferring it.
+    #
+    # Empty by default, so a Policy written before this field existed
+    # behaves exactly as before: every provider rides the one batched call.
+    all_accounts_providers: tuple[str, ...] = ()
     # Which of an Allowance's three named slots are Sub-allowances rather
     # than parent windows, keyed by Allowance id, each value a mapping of
     # slot name (`primary`, `secondary` or `tertiary`) to the operator's
@@ -1238,6 +1272,14 @@ def _parse_headroom(raw: Any) -> Headroom:
     if timeout_seconds <= 0:
         raise PolicyError("'headroom.timeout_seconds' must be a positive number")
 
+    all_accounts_raw = _require_list(
+        raw.get("all_accounts_providers", []), "headroom.all_accounts_providers"
+    )
+    all_accounts_providers = tuple(
+        _require_str(item, f"headroom.all_accounts_providers[{i}]")
+        for i, item in enumerate(all_accounts_raw)
+    )
+
     return Headroom(
         command=command,
         interval_minutes=interval_minutes,
@@ -1246,6 +1288,7 @@ def _parse_headroom(raw: Any) -> Headroom:
         timeout_seconds=timeout_seconds,
         source_windows=source_windows,
         source_members=source_members,
+        all_accounts_providers=all_accounts_providers,
     )
 
 

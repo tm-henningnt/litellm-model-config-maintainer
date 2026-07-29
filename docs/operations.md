@@ -170,6 +170,14 @@ Read the failing check's `remedy` line. It names the exact fix:
   named Health Key matches no Offering the Feed publishes and no Declared
   Offering's Alias — a typo, or a model the Feed dropped. Correct or
   remove it.
+- `headroom.all_accounts.unreachable.<provider_id>` FAILED:
+  `headroom.all_accounts_providers` names a provider no `headroom.sources`
+  entry reaches. Map a source to it, or remove it from
+  `all_accounts_providers`.
+- `headroom.all_accounts.unmarked.<provider_id>` FAILED: two
+  `headroom.sources` entries share a `providerID`, and that provider is
+  not named in `all_accounts_providers`. Add it — see "Map a provider
+  with two accounts" below.
 - `headroom.refresh_interval` FAILED: you edited
   `headroom.interval_minutes` and did not re-install the job. Run:
 
@@ -188,6 +196,43 @@ is loaded (`launchctl list | grep headroom-refresh`), and read
 A warning naming an allowance that has "never been refreshed" is
 ordinary right after you first declare it: give the job one interval to
 run, then check again.
+
+## Map a provider with two accounts
+
+You hold two subscriptions with one codexbar provider — two ChatGPT
+seats are the operator's own case. `codexbar --provider codex` alone
+returns one Reading, so `headroom.sources` cannot join the second
+account to its Allowance.
+
+Find each account's id:
+
+```
+codexbar --provider codex --all-accounts --format json
+```
+
+Read `identity.accountEmail` in each entry. That is the value that goes
+after the slash in `headroom.sources`.
+
+State the provider once, in `all_accounts_providers`, and map each
+account under its own Allowance:
+
+```yaml
+headroom:
+  all_accounts_providers: ["codex"]
+  sources:
+    "credential:LITELLM_CHATGPT_SEAT1_WORKER_KEY": "codexbar:codex/one@example.com"
+    "credential:LITELLM_CHATGPT_SEAT2_WORKER_KEY": "codexbar:codex/two@example.com"
+```
+
+Name the provider id once. Two `sources` entries billed to it would
+otherwise carry the same flag twice, with nothing to say which copy is
+authoritative.
+
+Never add a provider to `all_accounts_providers` to find out whether it
+has two accounts. State it only once you have read two accounts back
+from the command above. A plain call for a provider with one account
+mapped there costs one extra `--all-accounts` call every refresh for no
+reason.
 
 ## Read status
 

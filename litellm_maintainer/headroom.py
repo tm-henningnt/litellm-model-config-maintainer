@@ -29,11 +29,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from litellm_maintainer.codexbar import (
+    CodexbarDocument,
+    CodexbarEntryFailure,
     CodexbarError,
     CodexbarExtraWindow,
     CodexbarIdentity,
     CodexbarReading,
-    CodexbarShapeError,
     CodexbarWindow,
     parse_codexbar_document,
 )
@@ -44,10 +45,14 @@ _SCHEMA_VERSION = 1
 
 DEFAULT_TIMEOUT_SECONDS = 40.0
 
-# Takes the codexbar provider ids to ask for, and returns codexbar's
-# stdout as text. Raises on any failure to run the tool at all: a
-# missing binary, a non-zero exit, a timeout.
-CodexbarRunner = Callable[[list[str]], str]
+# Takes the codexbar provider ids to ask for in one batched call, and the
+# single provider id (or `None`) to ask for with `--all-accounts` instead.
+# Exactly one of the two forms is used per call: `(providers, None)` asks
+# the batched way, `([], provider_id)` asks for one multi-account
+# provider's every account (ticket 11). Returns codexbar's stdout as
+# text. Raises on any failure to run the tool at all: a missing binary, a
+# non-zero exit, a timeout.
+CodexbarRunner = Callable[[list[str], str | None], str]
 
 
 @dataclass(frozen=True)
@@ -607,28 +612,149 @@ def write_headroom(path: Path, state: HeadroomState) -> None:
 def real_codexbar_runner(
     command: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
 ) -> CodexbarRunner:
-    """Build the real codexbar runner: one subprocess call.
+    """Build the real codexbar runner: one subprocess call per invocation.
 
     `command` is Policy's `headroom.command`, defaulting to `codexbar`.
     Ask only for the given providers; never `--provider all`. Measured
     2026-07-28: `--provider all` took 21-31 seconds, and four mapped
     providers took 24 seconds.
+
+    `all_accounts_provider`, when given, asks for that ONE provider with
+    `--all-accounts` instead of the batched `providers` list — codexbar's
+    own `--help` states "Account selection requires a single provider", so
+    the two forms never combine in one call (ticket 11).
+
+    READ THE OUTPUT, NEVER THE EXIT CODE. Measured 2026-07-29 on the
+    operator's machine: `codexbar --format json --provider
+    claude,clinepass,gemini,opencodego` exited 1 on three runs of three,
+    wrote `[codex notify] remoteControl/status/changed` to stderr, and
+    wrote a complete, valid JSON array of nine Readings to stdout. The
+    exit code carried no information about the answer.
+
+    Trusting it discarded every batched Reading on every run, so the
+    capability reported nothing and kept reporting nothing. An answer that
+    parses is an answer. A non-zero exit beside one is reported to the
+    caller, never a reason to throw the document away.
     """
 
-    def runner(providers: list[str]) -> str:
+    def runner(providers: list[str], all_accounts_provider: str | None = None) -> str:
         args = [command, "--format", "json"]
-        if providers:
+        if all_accounts_provider is not None:
+            args += ["--provider", all_accounts_provider, "--all-accounts"]
+        elif providers:
             args += ["--provider", ",".join(providers)]
         completed = subprocess.run(
             args, capture_output=True, text=True, timeout=timeout, check=False
         )
-        if completed.returncode != 0:
-            raise RuntimeError(
-                f"{command} exited {completed.returncode}: {completed.stderr.strip()}"
-            )
-        return completed.stdout
+        if _parses_as_readings(completed.stdout):
+            return completed.stdout
+        raise RuntimeError(
+            f"{command} exited {completed.returncode} and wrote no readable document: "
+            f"{completed.stderr.strip()}"
+        )
 
     return runner
+
+
+def _parses_as_readings(raw_output: str) -> bool:
+    """Whether `raw_output` holds a document `parse_codexbar_document` reads.
+
+    The shape check stays in `codexbar.py`. This asks only the narrower
+    question the runner needs: did the tool answer at all, whatever it
+    then said about its own exit status.
+    """
+    try:
+        return isinstance(json.loads(raw_output), list)
+    except (ValueError, TypeError):
+        return False
+
+
+def query_codexbar_readings(
+    *,
+    provider_ids: list[str],
+    all_accounts_providers: frozenset[str],
+    runner: CodexbarRunner,
+) -> tuple[CodexbarDocument, frozenset[str], tuple[str, ...]]:
+    """Ask codexbar for `provider_ids`, in as many calls as the mapping needs.
+
+    Every provider named in `all_accounts_providers` leaves the batched
+    call and gets its own `--all-accounts` call (ticket 11): codexbar's
+    own `--help` states "Account selection requires a single provider", so
+    a multi-account provider cannot ride the one call every other
+    provider shares. Its Readings merge into the same `CodexbarDocument`
+    the batched call produced — the caller's own source-key match then
+    attaches each one to its Allowance exactly as it always has (ADR
+    0009's join key already discriminates two accounts sharing one
+    `providerID`, with no change to it at all).
+
+    Never probes: a provider not named in `all_accounts_providers` never
+    sees `--all-accounts`, whatever its `sources` entries look like.
+
+    Returns `(document, failed_providers, call_errors)`. Each call —
+    the one batched call, and one per multi-account provider — is
+    isolated from the others: a runner exception or a
+    `CodexbarShapeError` on ONE call is caught here and named in
+    `failed_providers` (the provider ids that call covered) and
+    `call_errors` (one message per failed call), while every OTHER
+    call's Readings still reach `document`. A failed batched call
+    therefore never discards an extra call's Readings, and a failed
+    extra call never discards the batched providers' Readings — the
+    same per-provider discipline `refresh_headroom` already applies
+    inside one document, extended to the call boundary itself.
+    """
+    batched_ids = [p for p in provider_ids if p not in all_accounts_providers]
+    extra_ids = sorted(p for p in provider_ids if p in all_accounts_providers)
+
+    readings: list[CodexbarReading] = []
+    entry_failures: list[CodexbarEntryFailure] = []
+    failed_providers: set[str] = set()
+    call_errors: list[str] = []
+
+    if batched_ids:
+        try:
+            document = parse_codexbar_document(runner(batched_ids, None))
+        except Exception as exc:  # noqa: BLE001 - isolated to these providers only
+            failed_providers.update(batched_ids)
+            call_errors.append(
+                f"codexbar did not answer for {', '.join(batched_ids)}: {exc}"
+            )
+        else:
+            # Drop any Reading for a provider that gets its own call, even
+            # though this call did not ask for one.
+            #
+            # Measured 2026-07-29: `--provider claude,clinepass,gemini,
+            # opencodego` returned nine providers, `codex` among them.
+            # codexbar's own `--help` states it "Honors your in-app
+            # toggles", so `--provider` widens the answer rather than
+            # narrowing it.
+            #
+            # Keeping those entries made one account arrive twice, once
+            # from each call. The ambiguity guard then read two Readings
+            # under one source key and kept the previous one. That guard
+            # is right — two accounts must never share a key — so the
+            # duplicate must not reach it. A provider asked about
+            # separately is answered by that call alone.
+            readings.extend(
+                reading
+                for reading in document.readings
+                if reading.identity.provider_id not in all_accounts_providers
+            )
+            entry_failures.extend(document.failures)
+
+    for provider_id in extra_ids:
+        try:
+            document = parse_codexbar_document(runner([], provider_id))
+        except Exception as exc:  # noqa: BLE001 - isolated to this provider only
+            failed_providers.add(provider_id)
+            call_errors.append(
+                f"codexbar did not answer for {provider_id!r} (--all-accounts): {exc}"
+            )
+        else:
+            readings.extend(document.readings)
+            entry_failures.extend(document.failures)
+
+    merged = CodexbarDocument(readings=tuple(readings), failures=tuple(entry_failures))
+    return merged, frozenset(failed_providers), tuple(call_errors)
 
 
 @dataclass(frozen=True)
@@ -674,6 +800,19 @@ def refresh_headroom(
     happened to reach last (headroom spec, decision 4: "a reading that
     cannot name its credential attaches to nothing").
 
+    A provider named in `headroom_policy.all_accounts_providers` leaves
+    the batched call entirely and gets its own `--all-accounts` call
+    instead (ticket 11): codexbar's own `--help` states "Account
+    selection requires a single provider", so a multi-account provider
+    cannot ride the one call every other provider shares. Its Readings
+    merge into the same set the batched call produced, and the ordinary
+    per-source match above then attaches each one to its own Allowance —
+    no second join. `query_codexbar_readings` isolates the two calls from
+    each other: a failed extra call keeps the previous Reading for every
+    Allowance mapped to THAT provider and never touches an Allowance the
+    batched call updated, and a failed batched call is the same rule run
+    the other way.
+
     An Allowance Policy no longer declares is pruned from the stored
     records here, not merely left unread. Reading alone cannot fix this:
     `entitlements` and `guidance` both key their own lookup by Allowance
@@ -685,6 +824,7 @@ def refresh_headroom(
         return RefreshOutcome(ran=False, message="Policy declares no headroom sources; nothing to do")
 
     provider_ids = sorted({provider_id_from_source(source) for source in headroom_policy.sources.values()})
+    all_accounts_providers = frozenset(headroom_policy.all_accounts_providers)
 
     with maintainer_lock(lock_path):
         previous = read_headroom(path)
@@ -697,25 +837,11 @@ def refresh_headroom(
             if allowance_id in headroom_policy.sources
         }
 
-        try:
-            raw_output = runner(provider_ids)
-        except Exception as exc:  # noqa: BLE001 - a runner failure reports, never crashes
-            write_headroom(path, HeadroomState(records=records))
-            return RefreshOutcome(
-                ran=True,
-                message=f"codexbar did not answer: {exc}; kept the previous Headroom State",
-                kept_previous=tuple(sorted(headroom_policy.sources)),
-            )
-
-        try:
-            document = parse_codexbar_document(raw_output)
-        except CodexbarShapeError as exc:
-            write_headroom(path, HeadroomState(records=records))
-            return RefreshOutcome(
-                ran=True,
-                message=f"codexbar's output did not parse: {exc}; kept the previous Headroom State",
-                kept_previous=tuple(sorted(headroom_policy.sources)),
-            )
+        document, failed_providers, call_errors = query_codexbar_readings(
+            provider_ids=provider_ids,
+            all_accounts_providers=all_accounts_providers,
+            runner=runner,
+        )
 
         readings_by_source_key: dict[str, list[CodexbarReading]] = {}
         for reading in document.readings:
@@ -726,6 +852,13 @@ def refresh_headroom(
         kept: list[str] = []
         ambiguous_failures: list[str] = []
         for allowance_id, source in headroom_policy.sources.items():
+            if provider_id_from_source(source) in failed_providers:
+                # The ONE call that would have covered this Allowance's
+                # provider failed outright. The OTHER call's Readings
+                # never substitute for it: keep whatever this Allowance
+                # held before (ticket 11).
+                kept.append(allowance_id)
+                continue
             matches = readings_by_source_key.get(source, [])
             if len(matches) > 1:
                 # Two codexbar entries name the same credential. Neither
@@ -762,6 +895,8 @@ def refresh_headroom(
         message += f"; {len(document.failures)} codexbar entries failed their shape check"
     if ambiguous_failures:
         message += f"; {len(ambiguous_failures)} declared sources matched more than one entry"
+    if call_errors:
+        message += f"; {len(call_errors)} codexbar calls failed outright"
     return RefreshOutcome(
         ran=True,
         message=message,
@@ -770,6 +905,7 @@ def refresh_headroom(
         failures=(
             tuple(f"{failure.provider or '?'}: {failure.message}" for failure in document.failures)
             + tuple(ambiguous_failures)
+            + call_errors
         ),
     )
 
