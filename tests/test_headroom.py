@@ -1476,3 +1476,38 @@ def test_the_batched_call_never_supplies_a_provider_that_has_its_own_call():
     codex_readings = [r for r in document.readings if r.identity.provider_id == "codex"]
     assert len(codex_readings) == 1
     assert codex_readings[0].primary.used_percent == 30
+
+
+def test_an_all_accounts_call_answers_about_its_own_provider_alone():
+    """The duplicate guard runs both ways.
+
+    The batched call already drops a provider answered separately. This
+    pins the other direction: an `--all-accounts` call keeps only the
+    provider it asked about.
+
+    Measured 2026-07-29: `--provider` WIDENS codexbar's answer rather than
+    narrowing it — four providers asked, nine returned, because it "Honors
+    your in-app toggles". An `--all-accounts` call narrows correctly today.
+    Relying on that is the assumption that already cost one Allowance its
+    figure, so the guard does not depend on it: a runner that answers every
+    provider on both calls must still yield one Reading per provider.
+    """
+    every_provider = json.dumps(
+        [
+            _entry("claude", used_percent=40),
+            _entry("codex", used_percent=50, account_email="a@x"),
+        ]
+    )
+
+    def runner(providers: list[str], all_accounts_provider: str | None = None) -> str:
+        return every_provider  # answers everything, whatever was asked
+
+    document, failed, errors = query_codexbar_readings(
+        provider_ids=["claude", "codex"],
+        all_accounts_providers=frozenset({"codex"}),
+        runner=runner,
+    )
+
+    assert not failed and not errors
+    by_provider = [r.identity.provider_id for r in document.readings]
+    assert sorted(by_provider) == ["claude", "codex"]

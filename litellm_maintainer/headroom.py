@@ -750,7 +750,23 @@ def query_codexbar_readings(
                 f"codexbar did not answer for {provider_id!r} (--all-accounts): {exc}"
             )
         else:
-            readings.extend(document.readings)
+            # Keep only the provider this call asked about. The guard runs
+            # both ways: the batched call drops a provider answered
+            # separately, and this call drops every provider it did not
+            # ask for.
+            #
+            # Measured 2026-07-29: `--provider` WIDENS codexbar's answer
+            # rather than narrowing it, because it "Honors your in-app
+            # toggles" — four providers asked, nine returned. An
+            # `--all-accounts` call narrows correctly today, but relying
+            # on that is the same assumption that already cost one
+            # Allowance its figure. A call made to answer about one
+            # provider answers about that provider alone.
+            readings.extend(
+                reading
+                for reading in document.readings
+                if reading.identity.provider_id == provider_id
+            )
             entry_failures.extend(document.failures)
 
     merged = CodexbarDocument(readings=tuple(readings), failures=tuple(entry_failures))

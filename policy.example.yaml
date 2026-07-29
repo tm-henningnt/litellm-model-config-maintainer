@@ -735,21 +735,22 @@ headroom:
     "pool:claude-subscription": "codexbar:claude/"
     "provider:cline": "codexbar:clinepass/"
     #
+    "provider:opencode-go": "codexbar:opencodego/"
+    #
     # VERIFY A SOURCE AGAINST THE PROVIDER'S DASHBOARD BEFORE MAPPING IT.
     # `doctor` reports a mapping that broke. Nothing reports one that was
-    # wrong from the start.
+    # wrong from the start, so check each provider once, by hand, and
+    # compare a drawn Allowance against an untouched one.
     #
-    # OpenCode Go is deliberately absent. Measured 2026-07-29: `codexbar
-    # --provider opencodego` stated 0% on its weekly window while the
-    # provider's own dashboard read 43%. Its source reads `(local)`, so it
-    # reports what this machine's CLI last recorded and never what the
-    # server counts. The error runs in the permissive direction, which is
-    # the one that costs: with `demote_at_full` set, a drained Allowance
-    # would never be demoted.
+    # Measured 2026-07-29: Claude and ClinePass agreed with their
+    # dashboards exactly, and ClinePass is the case the binding rule
+    # exists for -- two windows read 0% while the third read 100%.
     #
-    # Compare a drawn Allowance against an untouched one, once, by hand.
-    # See `docs/gotchas.md`, "Verify a source against the provider's own
-    # dashboard before you map it".
+    # OpenCode Go looked wrong at first read and was not. codexbar states
+    # `(local)` as its source for that provider, which reads as a stale
+    # local cache, and its figure disagreed with a dashboard read minutes
+    # earlier. The operator checked, and codexbar was right. A source
+    # reading `(local)` is worth confirming, never worth assuming wrong.
     #
     # TWO SEATS, ONE PROVIDER. Both share `providerID: "codex"` and
     # differ only by `accountEmail` — the addresses below are

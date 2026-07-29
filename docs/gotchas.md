@@ -819,12 +819,16 @@ opencodego   0% weekly                            WRONG: the dashboard read 43%
 gemini       Pro / Flash / Flash Lite             a shape the dashboard does not show
 ```
 
-**OpenCode Go reads its figure from local state.** `codexbar --provider
-opencodego` states `(local)` as its source, so it reports what the CLI on
-this machine last recorded, never what the server counts. It stated 0%
-against a dashboard reading 43%. That error runs in the permissive
-direction, which is the one that costs: with `headroom.demote_at_full`
-set, a drained Allowance would never be demoted. Leave it unmapped.
+**A source reading `(local)` is worth confirming, never assuming wrong.**
+`codexbar --provider opencodego` states `(local)` as its source, so it
+reports what the CLI on this machine recorded rather than what the server
+counts. Its weekly figure read 0% against a dashboard read minutes earlier
+at 43%, and the provider was unmapped on that evidence. The operator then
+checked, and codexbar was right. It is mapped again.
+
+Two lessons, and the second matters more. A local source is worth
+confirming before you trust it. And one disagreement is not proof: read
+both again, at the same moment, before you act on the difference.
 
 **Codex states a reset it computes.** `resetsAt` reads exactly
 `updatedAt` plus the window, recomputed on every call, so it moves 15
