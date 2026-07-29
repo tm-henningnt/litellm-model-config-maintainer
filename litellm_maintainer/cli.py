@@ -1758,45 +1758,47 @@ def cmd_status(args: argparse.Namespace) -> int:
     State (see `litellm_maintainer.health`, "written only by this
     path") and never writes the Generated Config.
     """
+    import json as _json
+
+    from litellm_maintainer.paths import health_path
+    from litellm_maintainer.report import status_document
+
     env_path = Path(args.env) if args.env else _default_env_path()
     mapping = build_redaction_map(env_path)
     home = Path(args.home) if args.home else None
 
-    try:
-        policy = load_policy(Path(args.policy))
-    except PolicyError as exc:
-        print(redact(f"Policy is invalid: {exc}", mapping), file=sys.stderr)
+    # The same loader `guidance` and `entitlements` use, so all three
+    # resolve a missing `--feed` or `--policy` the same way and report a
+    # read failure in the same words.
+    loaded = _load_read_inputs(args, mapping)
+    if loaded is None:
         return 1
-
-    try:
-        feed = load_feed(Path(args.feed))
-    except Exception as exc:  # noqa: BLE001 - a read failure reports, it never crashes
-        print(redact(f"Could not read the Feed: {exc}", mapping), file=sys.stderr)
-        return 1
-
-    from litellm_maintainer.fetch import staleness_warning
-    from litellm_maintainer.paths import health_path
+    policy, feed, _health, report, warnings, now = loaded
 
     health_state = read_health(health_path(home))
-    _report_skipped_health_records(health_state, mapping)
-    now = datetime.now(timezone.utc)
-    result = plan(feed=feed, policy=policy, health=health_state.offerings, now=now)
+
+    if args.json:
+        document = status_document(
+            policy=policy,
+            health=health_state.offerings,
+            report=report,
+            feed=feed,
+            now=now,
+        )
+        document["warnings"] = list(warnings)
+        print(redact(_json.dumps(document, indent=2), mapping))
+        return 0
 
     # A stale Feed Document makes every section below describe a
     # catalogue that has moved on. Warn before the picture, never after
     # it: a warning under 80 lines of status is a warning nobody reads.
-    stale = staleness_warning(
-        generated_at=feed.generated_at,
-        maximum_age_hours=policy.feed.maximum_age_hours if policy.feed else 24.0,
-        now=now,
-    )
-    if stale is not None:
-        print(redact(f"warning: {stale}", mapping))
+    for warning in warnings:
+        print(redact(f"warning: {warning}", mapping))
 
     print_status(
         policy=policy,
         health=health_state.offerings,
-        report=result.report,
+        report=report,
         feed=feed,
         now=now,
         mapping=mapping,
@@ -3069,13 +3071,24 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser = subparsers.add_parser(
         "status", help="Print what is offered, Excluded, Withheld, Sunsetting, and awaiting approval"
     )
-    status_parser.add_argument("--feed", required=True, help="Path to the Feed document")
-    status_parser.add_argument("--policy", required=True, help="Path to the Policy file")
+    # `--feed` and `--policy` default to the instance directory, exactly as
+    # `guidance`, `entitlements` and `headroom` do. They were required
+    # here, and a consumer reading all four hit one command that refused
+    # the same invocation the other three accepted (reported 2026-07-29).
+    status_parser.add_argument(
+        "--feed", default=None, help="Path to the Feed document (default: the instance directory)"
+    )
+    status_parser.add_argument(
+        "--policy", default=None, help="Path to the Policy file (default: the instance directory)"
+    )
     status_parser.add_argument(
         "--home", default=None, help="Instance directory (default: $LITELLM_MAINTAINER_HOME)"
     )
     status_parser.add_argument(
         "--env", default=None, help="Path to a .env-style file to redact from output"
+    )
+    status_parser.add_argument(
+        "--json", action="store_true", help="Print the same view as JSON"
     )
     status_parser.set_defaults(func=cmd_status)
 

@@ -116,6 +116,30 @@ class HeadroomWindowView:
     window_minutes: float | None
     resets_at: str | None
     void: bool
+    # What this window is a quota OF, and which admitted Offerings draw on
+    # it. Both are `None` / `()` unless Policy names the slot in
+    # `headroom.sources.<id>.windows`.
+    #
+    # A window can be permanently full and govern nothing you can spend.
+    # Measured 2026-07-29: the operator's free Gemini plan reads
+    # `primary.used_percent: 100.0`, because the plan includes no Pro at
+    # all. The two Pro Offerings it describes are Withheld, and three
+    # admitted free Routes on the same Allowance read 0%. Reading the 100%
+    # as the Allowance's state discards working capacity.
+    #
+    # `binding: null` already said so, and a reader beside a non-null
+    # `primary` missed it. `admitted_members: []` says it on the window
+    # itself.
+    sub_allowance_id: str | None = None
+    # `None` where Policy declares no membership for this window. An empty
+    # LIST is a different claim: Policy declares members for this window
+    # and none of them is admitted.
+    #
+    # The two must not share a value. A parent window on a plain-string
+    # mapping governs every Offering on the Allowance and declares no
+    # members, so `[]` there would read as "governs nothing" and mark
+    # every ordinary Allowance as idle capacity.
+    admitted_members: tuple[str, ...] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -123,6 +147,10 @@ class HeadroomWindowView:
             "window_minutes": self.window_minutes,
             "resets_at": self.resets_at,
             "void": self.void,
+            "sub_allowance_id": self.sub_allowance_id,
+            "admitted_members": (
+                list(self.admitted_members) if self.admitted_members is not None else None
+            ),
         }
 
 
@@ -193,6 +221,25 @@ class AllowanceHeadroom:
             "updated_at": self.updated_at,
             "read_at": self.read_at,
             "age_seconds": self.age_seconds,
+            # The binding figure appears TWICE, and deliberately.
+            #
+            # A `guidance` route publishes its binding figure flat, as
+            # `headroom.used_percent`. This object publishes the full
+            # window set, so the same fact sat one level down under
+            # `binding` and nowhere else. One field name then carried two
+            # shapes, and `.headroom.used_percent` answered on a route and
+            # returned `null` on every entitlement, mapped or not. A
+            # consumer could not tell that `null` from an unmapped
+            # Allowance. Reported 2026-07-29 by an agent whose runbook
+            # shipped exactly that expression.
+            #
+            # So the three binding fields are repeated at the top, where a
+            # route carries them. `binding` stays, because it names what
+            # they ARE. Both read from `self.binding`, so they cannot
+            # disagree.
+            "used_percent": self.binding.used_percent if self.binding else None,
+            "window_minutes": self.binding.window_minutes if self.binding else None,
+            "resets_at": self.binding.resets_at if self.binding else None,
             "binding": (
                 {
                     "used_percent": self.binding.used_percent,
@@ -216,6 +263,8 @@ def _window_view(
     reading_updated_at: str | None,
     now: datetime,
     maximum_staleness_hours: float,
+    sub_allowance_id: str | None = None,
+    admitted_members: tuple[str, ...] | None = None,
 ) -> HeadroomWindowView | None:
     """One window as `entitlements` reports it, or `None` when absent.
 
@@ -239,6 +288,8 @@ def _window_view(
         window_minutes=window.window_minutes,
         resets_at=stated_reset(window, reading_updated_at=reading_updated_at),
         void=void,
+        sub_allowance_id=sub_allowance_id,
+        admitted_members=admitted_members,
     )
 
 
@@ -265,6 +316,8 @@ def describe_headroom(
     now: datetime,
     maximum_staleness_hours: float,
     named_slots: frozenset[str] = frozenset(),
+    slot_windows: dict[str, str] | None = None,
+    admitted_members_by_slot: dict[str, tuple[str, ...]] | None = None,
 ) -> AllowanceHeadroom | None:
     """Build the Headroom `entitlements` publishes for one Allowance.
 
@@ -311,12 +364,20 @@ def describe_headroom(
         if not named_slots:
             return None
 
-    def view(window: CodexbarWindow | None) -> HeadroomWindowView | None:
+    slots = slot_windows or {}
+    members = admitted_members_by_slot or {}
+
+    def view(
+        window: CodexbarWindow | None, *, slot: str | None = None
+    ) -> HeadroomWindowView | None:
+        sub_id = slots.get(slot) if slot is not None else None
         return _window_view(
             window,
             reading_updated_at=reading.updated_at,
             now=now,
             maximum_staleness_hours=maximum_staleness_hours,
+            sub_allowance_id=sub_id,
+            admitted_members=members.get(sub_id) if sub_id is not None else None,
         )
 
     return AllowanceHeadroom(
@@ -328,11 +389,22 @@ def describe_headroom(
         read_at=record.read_at,
         age_seconds=reading_age_seconds(reading, now=now),
         binding=binding,
-        primary=view(reading.primary),
-        secondary=view(reading.secondary),
-        tertiary=view(reading.tertiary),
+        primary=view(reading.primary, slot="primary"),
+        secondary=view(reading.secondary, slot="secondary"),
+        tertiary=view(reading.tertiary, slot="tertiary"),
         extra_windows=tuple(
-            HeadroomExtraWindowView(id=extra.id, title=extra.title, window=view(extra.window))
+            HeadroomExtraWindowView(
+                id=extra.id,
+                title=extra.title,
+                window=_window_view(
+                    extra.window,
+                    reading_updated_at=reading.updated_at,
+                    now=now,
+                    maximum_staleness_hours=maximum_staleness_hours,
+                    sub_allowance_id=extra.id,
+                    admitted_members=members.get(extra.id),
+                ),
+            )
             for extra in reading.extra_windows
         ),
         error=_codexbar_error_view(reading),
@@ -714,15 +786,46 @@ def derive(
     maximum_staleness_hours = policy.schedule.maximum_staleness_hours
     headroom_by_allowance: dict[str, AllowanceHeadroom] = {}
     if headroom_state is not None:
+        # Which admitted Health Keys reach each Allowance. A window states
+        # the ones that draw on it, so a reader can see a window that is
+        # full and governs nothing spendable -- see `HeadroomWindowView`.
+        #
+        # Admitted means what Policy admits, so `report.excluded` counts
+        # too: an Excluded Offering is admitted and temporarily not
+        # answering. Reading `report.admitted` alone would empty a window's
+        # list the moment its one model failed a Probe, which reads as
+        # "this window governs nothing" when Policy still admits it.
+        # Withheld and Candidate Offerings are correctly absent.
+        admitted_keys_by_allowance: dict[str, set[str]] = {}
+        for offering_id in (*report.admitted, *report.excluded):
+            allowance = allowance_id_for_provider(offering_id.partition(":")[0])
+            admitted_keys_by_allowance.setdefault(allowance, set()).add(offering_id)
+        for declared in policy.declared:
+            if declared.variant_of is not None:
+                # Shares its sibling's Health Key (ADR 0007).
+                continue
+            allowance = allowance_id_for_declared(declared)
+            admitted_keys_by_allowance.setdefault(allowance, set()).add(declared.health_key)
+
         for allowance_id, record in headroom_state.records.items():
             declared_source = policy.headroom.sources.get(allowance_id)
             if declared_source is None or record.source != declared_source:
                 continue
+            slot_windows = policy.headroom.source_windows.get(allowance_id, {})
+            admitted_here = admitted_keys_by_allowance.get(allowance_id, set())
+            admitted_members_by_slot = {
+                sub_id: tuple(sorted(k for k in health_keys if k in admitted_here))
+                for sub_id, health_keys in policy.headroom.source_members.get(
+                    allowance_id, {}
+                ).items()
+            }
             described = describe_headroom(
                 record,
                 now=now,
                 maximum_staleness_hours=maximum_staleness_hours,
-                named_slots=frozenset(policy.headroom.source_windows.get(allowance_id, {})),
+                named_slots=frozenset(slot_windows),
+                slot_windows=dict(slot_windows),
+                admitted_members_by_slot=admitted_members_by_slot,
             )
             if described is not None:
                 headroom_by_allowance[allowance_id] = described
@@ -992,10 +1095,22 @@ def _headroom_line(headroom: AllowanceHeadroom | None) -> str | None:
         return None
     binding = headroom.binding
     if binding is None:
+        # Name any window that is full and governs nothing admitted. A
+        # reader who sees only "100%" beside the Allowance discards working
+        # capacity -- the measured Gemini Pro case, see
+        # `HeadroomWindowView`.
+        idle = [
+            w.sub_allowance_id or "?"
+            for w in (headroom.primary, headroom.secondary, headroom.tertiary)
+            if w is not None and w.admitted_members == () and w.used_percent
+        ]
+        note = (
+            f" ({', '.join(idle)} reads full and governs no admitted Offering)" if idle else ""
+        )
         return (
             "  headroom: no single window caps this Allowance; every slot is a "
-            f"Sub-allowance — read each Route in guidance — {format_age(headroom.age_seconds)} "
-            f"({headroom.source})"
+            f"Sub-allowance — read each Route in guidance{note} — "
+            f"{format_age(headroom.age_seconds)} ({headroom.source})"
         )
     window = f" ({binding.window_minutes:.0f} min)" if binding.window_minutes else ""
     resets = f", resets {binding.resets_at}" if binding.resets_at else ""

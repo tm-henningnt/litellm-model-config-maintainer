@@ -14,7 +14,7 @@ Reference for parsing `litellm-maintainer` output programmatically. Read
 
 ## Command surface
 
-Shared flags on `guidance`, `entitlements` and `doctor`:
+Shared flags on `guidance`, `entitlements`, `status` and `doctor`:
 
 | Flag | Default | Notes |
 | --- | --- | --- |
@@ -34,6 +34,12 @@ Shared flags on `guidance`, `entitlements` and `doctor`:
 | `--limit` | none | caps rows; the cap is announced in `warnings` |
 
 `doctor` adds `--proxy-base` (default `http://localhost:4000`).
+
+`status` answers `--json` too, at its own `schema_version`. Read it for the
+data no other JSON command carries: why each offering is Withheld, and why
+each is Excluded with its `bucket` and `reset_at` as separate fields. Those
+reasons explain a headroom window that reads full and governs nothing
+spendable. `status` takes no `--for`; it describes the whole instance.
 
 `--format markdown` exists so a scheduled task can write a page into a project:
 `litellm-maintainer guidance --for coding --format markdown > docs/models.md`.
@@ -99,7 +105,7 @@ last but is always present — never dropped.
 | `allowance_id` | **what gets billed.** Two routes sharing this share one ceiling. `provider:<id>` for a feed provider; `pool:<name>`, `credential:<VARIABLE>` or `alias:<alias>` for a declared one. **Filter on this, not `provider_id`**, which reads `declared` for every declared route. Never build one from an alias |
 | `fair_use` | the allowance is unmetered under a fair-use clause. `cost_basis` still says who bills; this says it tolerates load badly. Require it be named rather than failing over into it. Changes no ranking |
 | `tier` | the subscription level this route's allowance bills under, as the operator stated it in Policy's `allowances` block, or `null` when they named none. A label: published verbatim, never parsed, ranked or derived from. A headroom `used_percent` is a SHARE of this tier's own ceiling, so read the two together |
-| `headroom` | this route's binding figure, or `null`. An object with `used_percent`, `window_minutes`, `resets_at` and `age_seconds` (how long ago the SOURCE measured it, never how long ago you asked). `null` means one of: no source is mapped, no reading yet, every window expired, or the source dropped this route's sub-allowance window on the call that produced the reading (it restores it -- one route `null` beside siblings with figures is unknown, never uncapped). `null` NEVER means free — do not print it as `0%`. It is measured and it lags: another caller can spend from the same credential before you dispatch. On most Policy it changes no ranking and no `recommendable` — read it and decide for yourself, unless `headroom.demote_at_full` is on (see `recommendable` below). `entitlements` publishes the full window set for the same allowance; this is the one figure that binds. For a route on a declared sub-allowance (see `headroom.sources.<id>.members` in Policy), this is the WORSE of the allowance's own figure and the sub-allowance's own window, never the allowance's figure alone — a sibling route on the same allowance that names no sub-allowance is unaffected |
+| `headroom` | this route's BINDING WINDOW figure, flat, or `null`. The same three fields also read flat on an `entitlements` headroom, so `.headroom.used_percent` answers identically on both. An object with `used_percent`, `window_minutes`, `resets_at` and `age_seconds` (how long ago the SOURCE measured it, never how long ago you asked). `null` means one of: no source is mapped, no reading yet, every window expired, or the source dropped this route's sub-allowance window on the call that produced the reading (it restores it -- one route `null` beside siblings with figures is unknown, never uncapped). `null` NEVER means free — do not print it as `0%`. It is measured and it lags: another caller can spend from the same credential before you dispatch. On most Policy it changes no ranking and no `recommendable` — read it and decide for yourself, unless `headroom.demote_at_full` is on (see `recommendable` below). `entitlements` publishes the full window set for the same allowance; this is the one figure that binds. For a route on a declared sub-allowance (see `headroom.sources.<id>.members` in Policy), this is the WORSE of the allowance's own figure and the sub-allowance's own window, never the allowance's figure alone — a sibling route on the same allowance that names no sub-allowance is unaffected |
 | `entitlement` | `shared_pool`, `per_model`, or `declared` |
 | `available` | the proxy still serves this alias. `false` means "model not found" if you call it |
 | `exhausted` | a recorded quota exhaustion has not cleared. The alias IS served and IS callable, but will almost certainly refuse until `refills_at` |
@@ -183,7 +189,8 @@ From the classifier, on both routes and entitlement entries:
 | `allowance_id` | the same key a route carries, so the two answers join |
 | `fair_use` | true when any offering in this allowance declares it |
 | `tier` | the same string a route carries for the same allowance, or `null`. Read it beside `headroom` below: a used share means nothing without the tier it is a share of |
-| `headroom` | how drawn this allowance is, or `null`. `null` means UNMEASURED: no source mapped, no reading yet, or every window void. Never free — do not print it as `0%`. When present it carries `source`, `updated_at`, `read_at`, `age_seconds`, `binding`, the three slots `primary` / `secondary` / `tertiary`, and `extra_windows`. Each slot has `used_percent`, `window_minutes`, `resets_at` and `void`; a void slot reports `used_percent: null`, since its own reset has passed and the stored figure describes a period that ended. `resets_at` is `null` where the source states no reset |
+| `headroom` | how drawn this allowance is, or `null`. `null` means UNMEASURED: no source mapped, no reading yet, or every window void. Never free — do not print it as `0%`. When present it carries the binding figure FLAT — `used_percent`, `window_minutes`, `resets_at`, the same three names a guidance route uses — plus `source`, `updated_at`, `read_at`, `age_seconds`, `binding`, the three slots `primary` / `secondary` / `tertiary`, and `extra_windows`. The flat fields and `binding` hold the same figure and cannot disagree |
+| a window inside `headroom` | `used_percent`, `window_minutes`, `resets_at`, `void`, `sub_allowance_id` and `admitted_members`. A void window reports `used_percent: null`: its own reset has passed, so the stored figure describes a period that ended. `resets_at` is `null` where the source states no reset. **an empty LIST in `admitted_members` on a full window means it governs nothing you can spend** — a free Gemini plan reads 100% on its Pro slot, whose offerings are all withheld, while admitted Flash routes on the same allowance read 0%. Do not read that 100% as the allowance's state. `admitted_members` is `null` — not `[]` — where policy declares no membership for the window, which is the ordinary case: a parent window governs every offering on the allowance. `sub_allowance_id` is the operator's own name for the window, or `null` where policy names no slot |
 | `headroom.binding` | the one window that caps the whole allowance, or `null`. **A `null` here is not the same as a `null` `headroom`.** It means the allowance WAS measured and nothing caps it as a whole: policy names every slot a sub-allowance, because the source fills the three slots with one quota per MODEL rather than nested time windows (Gemini: Pro, Flash, Flash Lite). Read the per-route `headroom` in `guidance` for those figures — each route carries its own model's window. The text and Markdown renderings print "per-Route" rather than a dash |
 | `cost_bases` | every basis present |
 | `answering` / `unavailable` / `in_scope` | counts of admitted offerings |

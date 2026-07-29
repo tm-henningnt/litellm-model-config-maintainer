@@ -314,3 +314,45 @@ def test_guidance_refuses_a_non_positive_min_context(tmp_path, capsys):
 
     assert exit_code == 1
     assert "min_context" in capsys.readouterr().err
+
+
+# --- `status` takes the same defaults as its siblings ---------------------
+#
+# Reported 2026-07-29: `guidance`, `entitlements` and `headroom` all default
+# `--feed` and `--policy` to the instance directory. `status` required both,
+# so one command refused the invocation the other three accepted.
+
+
+def test_status_defaults_its_feed_and_policy_to_the_instance_directory(
+    tmp_path, capsys, monkeypatch
+):
+    policy_path, feed_path, home = _inputs(tmp_path)
+    (home / "policy.yaml").write_text(policy_path.read_text())
+    (home / "feed.json").write_text(feed_path.read_text())
+    monkeypatch.setenv("LITELLM_MAINTAINER_HOME", str(home))
+
+    assert main(["status"]) == 0
+
+    assert "Offered:" in capsys.readouterr().out
+
+
+def test_status_json_parses_and_states_its_schema_version(tmp_path, capsys):
+    assert main(_argv("status", tmp_path, "--json")) == 0
+
+    answer = json.loads(capsys.readouterr().out)
+
+    assert answer["schema_version"]
+    assert "offered" in answer
+    assert "withheld" in answer
+    assert "excluded" in answer
+    assert "warnings" in answer
+
+
+def test_status_writes_no_file(tmp_path, capsys):
+    argv = _argv("status", tmp_path)
+    before = sorted(p.name for p in tmp_path.rglob("*"))
+
+    assert main(argv) == 0
+    capsys.readouterr()
+
+    assert sorted(p.name for p in tmp_path.rglob("*")) == before

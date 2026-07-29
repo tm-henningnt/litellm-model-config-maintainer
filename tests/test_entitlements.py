@@ -894,3 +894,141 @@ def test_a_window_stating_no_reset_publishes_null_not_the_placeholder():
     )
 
     assert view.entitlements[0].headroom.primary.resets_at is None
+
+
+# --- Reported 2026-07-29 by an agent consumer ----------------------------
+
+
+def test_the_binding_figure_reads_flat_the_way_a_guidance_route_reads_it():
+    # One field name carried two shapes: `.headroom.used_percent` answered
+    # on a guidance route and returned `null` on every entitlement, mapped
+    # or not, so a consumer could not tell that `null` from an unmapped
+    # allowance.
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=42, window_minutes=300, resets_at=None),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        headroom={"sources": {"provider:prov": "codexbar:provider:prov/"}},
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+    published = view.entitlements[0].headroom.as_dict()
+
+    assert published["used_percent"] == 42
+    assert published["window_minutes"] == 300
+    assert published["binding"]["used_percent"] == 42
+
+
+def test_a_window_states_which_admitted_offerings_draw_on_it():
+    # A window can be permanently full and govern nothing spendable. The
+    # measured case: a free Gemini plan reads 100% on its Pro slot, whose
+    # Offerings are all Withheld, while admitted Flash routes read 0%.
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=1440, resets_at=None),
+                secondary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        headroom={
+            "sources": {
+                "provider:prov": {
+                    "source": "codexbar:provider:prov/",
+                    "windows": {"primary": "prov-pro", "secondary": "prov-flash"},
+                    "members": {"prov-pro": [], "prov-flash": ["prov:a"]},
+                }
+            }
+        },
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+    headroom = view.entitlements[0].headroom
+
+    assert headroom.primary.used_percent == 100
+    assert headroom.primary.sub_allowance_id == "prov-pro"
+    assert headroom.primary.admitted_members == ()
+    assert headroom.secondary.admitted_members == ("prov:a",)
+
+
+def test_an_excluded_offering_still_counts_as_an_admitted_member():
+    # Reading `report.admitted` alone would empty a window's member list
+    # the moment its one model failed a Probe, which reads as "this window
+    # governs nothing" when Policy still admits it.
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=10, window_minutes=1440, resets_at=None),
+                secondary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        headroom={
+            "sources": {
+                "provider:prov": {
+                    "source": "codexbar:provider:prov/",
+                    "windows": {"primary": "prov-pro", "secondary": "prov-flash"},
+                    "members": {"prov-pro": ["prov:a"], "prov-flash": []},
+                }
+            }
+        },
+    )
+    report = PlanReport(admitted=(), excluded=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    assert view.entitlements[0].headroom.primary.admitted_members == ("prov:a",)
+
+
+def test_a_parent_window_declares_no_membership_rather_than_an_empty_one():
+    # `null` and `[]` are different claims. A parent window on a plain-string
+    # mapping governs every Offering on the Allowance and declares no
+    # members, so `[]` there would mark every ordinary Allowance as idle
+    # capacity. Caught by the very query written to find the Gemini case.
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=90, window_minutes=300, resets_at=None),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        headroom={"sources": {"provider:prov": "codexbar:provider:prov/"}},
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    assert view.entitlements[0].headroom.primary.admitted_members is None

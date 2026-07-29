@@ -937,3 +937,51 @@ A related earlier measurement, on 2026-07-28: codexbar published
 `claude-weekly-scoped-all-model` at 18:48Z and had dropped it by 20:52Z.
 That looked like a vendor removing a window. Read against the 2026-07-29
 measurement, it is more likely the same flap.
+
+## An Allowance rollup can be pessimistic, not only optimistic
+
+A Sub-allowance usually binds TIGHTER than its parent. `claude-fable-5` can
+drain while the Claude weekly quota still reports room, so a reader that
+takes the Allowance figure gets a Route that is about to refuse. That
+direction is documented above.
+
+The reverse happens too, and it costs capacity rather than a refusal.
+
+Measured 2026-07-29 on a free Gemini plan. `provider:gemini` reports
+`primary.used_percent: 100.0`. That window is the Pro quota, the plan
+includes no Pro at all, and both Pro Offerings are Withheld:
+
+```
+gemini:gemini-2.5-pro: 429 quota exceeded — Pro tier needs Cloud billing
+gemini:gemini-3.1-pro-preview: 429 quota exceeded — Pro tier needs Cloud billing
+```
+
+Three admitted Flash and Flash Lite Routes on the same Allowance read 0%.
+So the Allowance looks exhausted while every Offering it actually serves is
+untouched. Excluding it discards working capacity.
+
+`binding: null` already stated that nothing caps the Allowance as a whole.
+An agent consumer read a non-null `primary` beside it and missed the point,
+which is fair: a 100% figure is louder than an absent one.
+
+So each window now states `admitted_members`, the Health Keys that draw on
+it. Read it before you act on any Allowance-level figure:
+
+```
+litellm-maintainer entitlements --json | jq -r '.entitlements[]
+  | .allowance_id as $a | .headroom // empty
+  | (.primary, .secondary, .tertiary) | select(. != null)
+  | select(.used_percent > 0 and .admitted_members == [])
+  | "\($a)\t\(.sub_allowance_id)\t\(.used_percent)%"'
+```
+
+**An empty LIST and `null` are different claims.** An empty list means
+Policy declares members for this window and none is admitted. `null` means
+Policy declares no membership at all, which is the ordinary case: a parent
+window governs every Offering on the Allowance. The first draft of that
+query used `length == 0`, which matched both, and it named five healthy
+windows as idle capacity.
+
+`admitted` here means what Policy admits, so an Excluded Offering counts.
+Reading only what is answering would empty a window's list the moment its
+one model failed a Probe.

@@ -772,3 +772,60 @@ def test_a_gone_offering_is_reported_with_advice_to_remove_it_from_policy():
     assert "acme:retired-model" in gone_line
     assert "remove" in gone_line.lower()
     assert "policy" in gone_line.lower()
+
+
+# --- status as JSON, reported 2026-07-29 by an agent consumer -------------
+#
+# `guidance` and `entitlements` both answer JSON. `status` answered text
+# only, and the Withheld and Excluded reasons it prints are the data that
+# explains a Headroom window governing nothing spendable.
+
+
+def test_status_json_carries_the_withheld_reason_as_its_own_field():
+    from litellm_maintainer.report import status_document
+
+    policy = _empty_policy(
+        withheld={"gemini:gemini-2.5-pro": "429 quota exceeded — Pro tier needs Cloud billing"}
+    )
+    report = PlanReport(withheld=("gemini:gemini-2.5-pro",))
+
+    document = status_document(policy=policy, health={}, report=report, now=NOW)
+
+    entry = document["withheld"][0]
+    assert entry["offering_id"] == "gemini:gemini-2.5-pro"
+    assert "Cloud billing" in entry["reason"]
+
+
+def test_status_json_splits_an_excluded_reason_from_its_reset_time():
+    # A consumer must never parse the prose line the text view prints.
+    from litellm_maintainer.report import status_document
+
+    policy = _empty_policy()
+    reset_at = datetime(2026, 7, 29, 21, 45, 0, tzinfo=timezone.utc)
+    report = PlanReport(excluded=("qwencloud-token-plan:glm-5",))
+    health = {
+        "qwencloud-token-plan:glm-5": OfferingHealth(
+            excluded=True, reason="quota_exhausted", bucket="self_healing", reset_at=reset_at
+        )
+    }
+
+    document = status_document(policy=policy, health=health, report=report, now=NOW)
+
+    entry = document["excluded"][0]
+    assert entry["reason"] == "quota_exhausted"
+    assert entry["bucket"] == "self_healing"
+    assert entry["reset_at"].startswith("2026-07-29T21:45:00")
+    assert entry["gone"] is False
+
+
+def test_status_json_and_status_text_agree_on_what_is_offered():
+    from litellm_maintainer.report import status_document
+
+    policy = _empty_policy()
+    report = PlanReport(admitted=("groq:a", "groq:b"), aliases={"groq:a": "claude-groq-a"})
+
+    document = status_document(policy=policy, health={}, report=report, now=NOW)
+    lines = status_lines(policy=policy, health={}, report=report, now=NOW)
+
+    assert len(document["offered"]) == 2
+    assert any("Offered: 2" in line for line in lines)

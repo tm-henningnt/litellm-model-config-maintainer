@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 from litellm_maintainer.classify import GONE
 from litellm_maintainer.feed import Feed
@@ -309,6 +309,107 @@ def _excluded_reason_line(record: OfferingHealth | None) -> str:
     if record.reset_at is None:
         return f"{reason}, no expected return"
     return f"{reason}, expected to return at {record.reset_at.isoformat()}"
+
+
+# --- The same view as JSON ------------------------------------------------
+#
+# `guidance` and `entitlements` both answer JSON. `status` answered text
+# only, so a consumer had to grep it. The Withheld and Excluded reasons are
+# the data that explains a Headroom window governing nothing spendable, and
+# no JSON command exposed them. Reported 2026-07-29 by an agent consumer.
+#
+# Same source as `status_lines`: both read one `PlanReport`, so the two
+# renderings cannot disagree about what is offered.
+
+STATUS_SCHEMA_VERSION = "1"
+
+
+def status_document(
+    *,
+    policy: Policy,
+    health: dict[str, OfferingHealth],
+    report: PlanReport,
+    feed: Feed | None = None,
+    now: datetime,
+) -> dict[str, Any]:
+    """Build the `status` view as a JSON-ready mapping. Pure.
+
+    Every section `status_lines` prints appears here under its own key.
+    An Excluded entry carries `reason`, `bucket` and `reset_at` as
+    separate fields rather than one prose line, so a consumer never
+    parses the sentence.
+    """
+    excluded = []
+    for offering_id in sorted(report.excluded):
+        record = health.get(offering_id)
+        excluded.append(
+            {
+                "offering_id": offering_id,
+                "reason": record.reason if record else None,
+                "bucket": record.bucket if record else None,
+                "reset_at": (
+                    record.reset_at.isoformat() if record and record.reset_at else None
+                ),
+                "gone": bool(record and record.bucket == GONE),
+            }
+        )
+
+    passthrough = []
+    for alias in sorted(report.passthrough_auth_failures):
+        record = health.get(alias)
+        passthrough.append(
+            {
+                "alias": alias,
+                "reason": record.reason if record else None,
+                "bucket": record.bucket if record else None,
+                "reset_at": (
+                    record.reset_at.isoformat() if record and record.reset_at else None
+                ),
+            }
+        )
+
+    document: dict[str, Any] = {
+        "schema_version": STATUS_SCHEMA_VERSION,
+        "derived_at": now.isoformat(),
+        "feed_generated_at": feed.generated_at if feed else None,
+        "offered": [
+            {"offering_id": oid, "alias": report.aliases.get(oid)}
+            for oid in sorted(report.admitted)
+        ],
+        "excluded": excluded,
+        "passthrough_auth_failures": passthrough,
+        "withheld": [
+            {"offering_id": oid, "reason": policy.withheld.get(oid)}
+            for oid in sorted(report.withheld)
+        ],
+        "withheld_stale": [
+            {
+                "offering_id": entry.offering_id,
+                "reason": policy.withheld.get(entry.offering_id),
+                "unknown_provider": entry.unknown_provider,
+            }
+            for entry in sorted(report.withheld_stale, key=lambda e: e.offering_id)
+        ],
+        "sunsetting": [
+            {"offering_id": oid, "alias": report.aliases.get(oid)}
+            for oid in sorted(report.sunsetting)
+        ],
+        "candidates": sorted(report.candidates),
+    }
+
+    if feed is not None:
+        picks = profile_picks(feed, admitted=frozenset(report.admitted), now=now)
+        document["feed_profile_picks"] = [
+            {
+                "profile_id": pick.profile_id,
+                "display_name": pick.display_name,
+                "offering_id": pick.offering_id,
+                "offered": pick.offered,
+            }
+            for pick in picks
+        ]
+
+    return document
 
 
 def print_status(

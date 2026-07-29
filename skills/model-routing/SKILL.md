@@ -183,12 +183,32 @@ field existed. Route around it yourself when the figure is high.
 including the windows that are not binding; `guidance` publishes only the one
 that binds, so a route stays one line to read.
 
+`.headroom.used_percent` reads the same on both. A route carries the binding
+figure flat; an entitlement carries it flat AND under `binding`, which names
+what it is. Neither command needs a different expression.
+
 On `entitlements`, `headroom.binding` can be `null` while `headroom` itself is
 present. That is not absence. It means nothing caps the allowance as a whole,
 because the source measures one quota per MODEL rather than a nested time
 window — a free Gemini plan reports Pro, Flash and Flash Lite that way. Read
 the per-route figures in `guidance` for those; each route carries its own
 model's window.
+
+### A full window can govern nothing you can spend
+
+Each window inside an `entitlements` headroom states `admitted_members`: the
+health keys that draw on it. An empty list beside a high `used_percent` means
+policy admits nothing on that window, so the figure is not capacity you lost.
+
+A free Gemini plan is the measured case. Its Pro slot reads 100% used, because
+the plan includes no Pro at all, and both Pro offerings are withheld. Three
+admitted Flash routes on the same allowance read 0%. Excluding that allowance
+on the 100% discards working capacity.
+
+Note the direction. A sub-allowance normally binds TIGHTER than its parent, and
+reading the parent alone is then optimistic. This is the reverse: the allowance
+rollup is pessimistic. Read the routes, and read `admitted_members` before you
+act on any allowance-level figure.
 
 ### `not_recommended_because` names why a route is not recommendable
 
