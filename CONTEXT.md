@@ -366,6 +366,13 @@ An Allowance is a key, never a balance. Nothing here knows how much of one
 is left, unless a Headroom names it — see ADR 0013.
 _Avoid_: pool, account, quota, budget
 
+**Tier**: The subscription level an Allowance bills under, as the operator
+states it. A Headroom states a share of the Tier's own ceiling, so two
+Allowances reading 50% are not the same amount of work. Nothing measures
+it: the source publishes no usable name, so a stale Tier after a
+downgrade reads exactly like a current one.
+_Avoid_: plan, level, seat, subscription
+
 **Headroom**:
 How much of an Allowance is spent, as a source measured it. An Allowance
 stays a key; a Headroom is a Reading about it. Measured, and it lags: a

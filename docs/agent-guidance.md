@@ -143,6 +143,24 @@ while it was about to refuse. Containment runs one way: the Sub-allowance's
 own figure never reaches a sibling Route on the same Allowance that names no
 Sub-allowance.
 
+## The Tier states what the Headroom is a share of
+
+Each Route carries `tier`, a string or `null`. It names the subscription
+level the Route's Allowance bills under, as the operator states it in
+Policy — for example `"claude-max-5x"`.
+
+Read it beside `headroom`. A Headroom states a SHARE, and a share is
+scale-free: 89% used means far more work on a Claude Max 5x seat than on
+a Max 1x seat, and the percentage alone cannot tell you which one you
+are looking at.
+
+`tier` is a label. Nothing here verifies it, ranks by it, or derives
+anything from it — print it verbatim beside the Headroom figure and read
+it with your own knowledge of what the Tier means. `null` means the
+operator named no Tier for this Allowance; it is not a claim that none
+exists. `entitlements` publishes the same string for the same Allowance,
+so the two answers never disagree.
+
 ## A fair-use allowance needs naming, not failover
 
 `fair_use: true` means the allowance is unmetered under a fair-use clause,
@@ -204,13 +222,15 @@ this row carries), `capabilities`, `callable_now`, `why` (one line stating
 why the row ranks where it does), and `routes`.
 
 Each route carries `alias`, `offering_id`, `provider_id`, `cost_basis`,
-`allowance_id`, `fair_use`, `headroom`, `entitlement`, `available`,
+`allowance_id`, `fair_use`, `tier`, `headroom`, `entitlement`, `available`,
 `rate_is_list_price`, `input_usd_per_1m_tokens`, `output_usd_per_1m_tokens`,
 `rate_source`, `context_tokens`, `max_output_tokens`, `wide_alias`,
 `exhausted`, `recommendable`, `not_recommended_because`, `reason`, and
 `refills_at`. `reason` and `refills_at` are set only when the Route
 currently refuses. `headroom` is `null` unless a source measures this
 Route's Allowance; see "How drawn is this Route's allowance right now"
+above. `tier` is `null` unless the operator named one in Policy's
+`allowances` block; see "The Tier states what the Headroom is a share of"
 above.
 
 `not_recommended_because` is `null` when `recommendable` is `true`.
@@ -303,6 +323,12 @@ Each entry carries `allowance_id`, the same key `guidance` puts on a Route,
 so the two answers join. A Declared allowance gets a full entry — a private
 host used to report one aggregate count with no `state` and no refill time,
 so the only way to find its ceiling was to hit it.
+
+Each entry also carries `tier`, the same string `guidance` puts on a Route
+for the same Allowance — `null` unless the operator named one in Policy's
+`allowances` block. Read it beside `headroom`: a Headroom is a share of the
+Tier's own ceiling, so the percentage alone does not say how much work that
+is.
 
 WARNING: `declared` still reports the same Offerings in aggregate, kept so an
 older consumer does not break. Never sum `answering` across `entitlements`

@@ -843,3 +843,40 @@ headroom:
       source: "codexbar:claude/"
       members:
         "claude-weekly-scoped-fable": ["claude-example-fable"]
+
+# ─────────────────────────────────────────────────────────────
+# ALLOWANCES: the Tier each Allowance bills under (ticket 12).
+#
+# A Headroom states a SHARE, and a share is scale-free. 89% used on a
+# Claude Max 5x seat is far more work than 89% used on a Max 1x seat, and
+# the figure alone cannot tell the two apart. State the Tier here, keyed
+# on the same Allowance id `headroom.sources` uses, so a reader gets
+# "89% of a Claude Max 5x" instead of a bare "89%".
+#
+# `tier` IS OPERATOR-STATED, LIKE `cost_basis`. Nothing here verifies it.
+# The source this project reads publishes no usable name for a
+# subscription level — `codexbar`'s own `loginMethod` field states "6"
+# for Claude, "team" for Codex, "Free" for Gemini, "API key" for
+# ClinePass, none of which names a Tier a caller could act on. So you
+# type it once, and it goes stale exactly like `policy.headroom.sources`
+# does: a downgraded seat you forget to edit here reads exactly like a
+# current one. See `docs/gotchas.md`, "A stale Tier reads exactly like a
+# current one".
+#
+# EVERY ENTRY IS A LABEL, NEVER A MEASUREMENT. `entitlements` and
+# `guidance` publish the string verbatim, beside the Allowance's
+# Headroom, and rank nothing by it. An Allowance this block does not
+# name still publishes `tier: null` — silence, not a claim that no Tier
+# exists.
+#
+# `doctor` reports one thing about this block: an `allowance_id` here
+# that no Offering, Discovered or Declared, reaches — a typo, or a
+# provider removed from Policy since. It cannot catch a Tier gone stale;
+# nothing can.
+allowances:
+  "pool:example-claude-subscription":
+    tier: "claude-max-5x"
+  "credential:EXAMPLE_CHATGPT_SEAT1_WORKER_KEY":
+    tier: "chatgpt-plus"
+  "credential:EXAMPLE_CHATGPT_SEAT2_WORKER_KEY":
+    tier: "chatgpt-plus"

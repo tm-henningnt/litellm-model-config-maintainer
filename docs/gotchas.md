@@ -848,3 +848,30 @@ allowance, and it draws faster per token than its siblings. Measured
 every Claude Route bound at 89% and fable looked no worse than the rest.
 Reading that as "fable is as safe as the others" is wrong, and no figure
 here can say so. Price the output, not the Headroom.
+
+## A stale Tier reads exactly like a current one
+
+`policy.allowances.<id>.tier` states the Tier an Allowance bills under
+(CONTEXT.md, "Tier"). It is the operator's own word, typed once, and
+nothing in this project reads it back against anything live.
+
+The hazard is the same standing one the `members` mapping carries: a
+fact the operator states once and the world can change underneath.
+Move a Claude Allowance from Tier `claude-max-5x` to Tier `claude-max-1x`,
+forget to edit `allowances`, and every Headroom for that Allowance keeps
+reporting a share of the Tier it no longer holds. A Reading of 50% used
+against `claude-max-5x` is five times the work of 50% against
+`claude-max-1x`, and the figure alone cannot tell you which Tier you are
+looking at.
+
+`doctor` reports only what it can see: an `allowances` entry naming an
+`allowance_id` no Offering reaches (a typo, or a provider removed from
+Policy). It cannot check whether the STRING still names the right Tier,
+because nothing this project calls states a Tier a caller could compare
+it against — the same reason `codexbar`'s own `loginMethod` field cannot
+stand in for one (see the ticket that added this field: `"6"` for
+Claude, `"team"` for Codex, `"Free"` for Gemini, `"API key"` for
+ClinePass — none of those names a Tier).
+
+Re-check `allowances` by hand after every Tier change on every mapped
+credential. Nothing here will ever remind you.

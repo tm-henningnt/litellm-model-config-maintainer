@@ -619,6 +619,63 @@ def _headroom_mapping_checks(
     return checks
 
 
+# --- Allowances: a Tier stated for an Allowance nothing reaches -----------
+#
+# `policy.allowances` states operator facts about an Allowance itself (today,
+# only `tier` — CONTEXT.md, "Tier"). The one shape this can rot into that
+# `parse_policy` cannot refuse: an `allowance_id` well-formed enough to parse,
+# but naming no Allowance any Offering, Discovered or Declared, actually
+# reaches. A typo or a removed provider produces exactly this, silently,
+# since a Tier is never read back against anything live.
+#
+# Static, like `_headroom_membership_checks`: Policy and the Feed alone, no
+# codexbar Reading needed.
+
+
+def _allowances_checks(policy: Policy, feed: Feed) -> list[Check]:
+    """Check: an `allowances` entry naming an `allowance_id` no Offering
+    reaches.
+
+    Reachable Allowance ids come from every Offering the Feed publishes
+    (whether admitted, withheld or excluded — a Tier describes the
+    Allowance, not today's Selection) plus every Declared Offering. Fires
+    per unreachable entry; passes per entry that is reached.
+    """
+    if not policy.allowances:
+        return []
+
+    reachable = {allowance_id_for_provider(o.provider_id) for o in feed.offerings}
+    reachable |= {allowance_id_for_declared(d) for d in policy.declared}
+
+    checks: list[Check] = []
+    for allowance_id in sorted(policy.allowances):
+        name = f"allowances.{allowance_id}"
+        if allowance_id in reachable:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=True,
+                    detail=f"{allowance_id!r} is reached by at least one Offering.",
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"'allowances' names {allowance_id!r}, which no Offering — "
+                        "Discovered or Declared — reaches."
+                    ),
+                    remedy=(
+                        f"check {allowance_id!r} against the Feed and against "
+                        "'declared', then correct or remove it from 'allowances'"
+                    ),
+                )
+            )
+    return checks
+
+
 # --- Headroom: `all_accounts_providers` is a static Policy fact too --------
 #
 # ticket 11 lets one codexbar provider id hold two accounts. Both ways this
@@ -1062,6 +1119,9 @@ def diagnose(
         marker naming a provider no `sources` entry reaches, and two
         `sources` entries sharing a `providerID` with no marker naming
         it. Static, like check 16.
+    18. One check per `allowances` entry, for whether its `allowance_id`
+        is reached by at least one Offering, Discovered or Declared.
+        Static, like checks 16 and 17.
 
     Checks 9 and 10 cover the two ways this system can be fully
     configured and still do nothing: no writer for the Journal, and no
@@ -1100,6 +1160,7 @@ def diagnose(
         checks.append(interval_check)
     checks.extend(_headroom_membership_checks(policy, feed))
     checks.extend(_headroom_multi_account_checks(policy))
+    checks.extend(_allowances_checks(policy, feed))
     return Diagnosis(checks=tuple(checks))
 
 

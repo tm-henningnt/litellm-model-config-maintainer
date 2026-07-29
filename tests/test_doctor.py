@@ -1030,3 +1030,61 @@ def test_a_healthy_machine_with_headroom_mapped_still_exits_ok():
     headroom_checks = [c for c in diagnosis.checks if c.name.startswith("headroom.")]
     assert headroom_checks
     assert all(c.ok for c in headroom_checks)
+
+
+# --- Ticket 12: an `allowances` entry naming an unreachable Allowance ------
+
+
+def test_an_allowances_entry_a_discovered_offering_reaches_passes():
+    policy = parse_policy(
+        _policy_raw(allowances={"provider:openrouter": {"tier": "openrouter-free"}})
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "allowances.provider:openrouter")[0]
+
+    assert check.ok is True
+
+
+def test_an_allowances_entry_no_offering_reaches_fails():
+    policy = parse_policy(
+        _policy_raw(allowances={"provider:not-a-real-provider": {"tier": "some-tier"}})
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "allowances.provider:not-a-real-provider")[0]
+
+    assert check.ok is False
+    assert "no Offering" in check.detail
+    assert check.remedy is not None
+
+
+def test_an_allowances_entry_a_declared_offering_reaches_passes():
+    policy = parse_policy(
+        _policy_raw(
+            declared=[
+                {
+                    "alias": "claude-direct-1",
+                    "litellm_params": {"model": "anthropic/claude-x"},
+                    "entitlement_pool": "claude-subscription",
+                }
+            ],
+            allowances={"pool:claude-subscription": {"tier": "claude-max-5x"}},
+        )
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "allowances.pool:claude-subscription")[0]
+
+    assert check.ok is True
+
+
+def test_no_allowances_block_raises_no_finding():
+    policy = parse_policy(_policy_raw())
+    feed = parse_feed(_feed_raw())
+    diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
+
+    assert not [c for c in diagnosis.checks if c.name.startswith("allowances.")]

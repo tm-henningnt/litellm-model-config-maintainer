@@ -431,6 +431,55 @@ def test_route_rate_is_list_price_is_true_for_free_and_flat_rate_false_for_meter
     assert metered_route.rate_is_list_price is False
 
 
+# --- Route.tier (ticket 12) ---------------------------------------------------
+
+
+def test_a_route_with_no_policy_allowances_entry_publishes_no_tier():
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov", canonical_model_id="m"))
+    policy = _policy(providers={"prov": {"mode": "all"}})
+    report = PlanReport(admitted=("prov:a",))
+
+    guidance = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+
+    route = guidance.rows[0].routes[0]
+    assert route.tier is None
+    assert route.as_dict()["tier"] is None
+
+
+def test_a_route_publishes_its_allowances_tier_verbatim():
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov", canonical_model_id="m"))
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        allowances={"provider:prov": {"tier": "claude-max-5x"}},
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    guidance = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+
+    route = guidance.rows[0].routes[0]
+    assert route.tier == "claude-max-5x"
+    assert route.as_dict()["tier"] == "claude-max-5x"
+
+
+def test_a_declared_routes_tier_comes_from_its_own_allowance():
+    policy = _policy(
+        declared=[
+            {
+                "alias": "claude-direct-1",
+                "litellm_params": {"model": "anthropic/claude-x"},
+                "entitlement_pool": "claude-subscription",
+            }
+        ],
+        allowances={"pool:claude-subscription": {"tier": "claude-max-5x"}},
+    )
+    report = PlanReport(admitted=("claude-direct-1",))
+
+    guidance = derive(feed=_feed_with(), policy=policy, health={}, report=report, now=NOW)
+
+    route = guidance.rows[0].routes[0]
+    assert route.tier == "claude-max-5x"
+
+
 # --- Client Advisory ---------------------------------------------------------
 
 

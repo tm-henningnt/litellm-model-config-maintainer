@@ -50,12 +50,16 @@ TOP_LEVEL_KEYS = {
     "feed",
     "client_facing_variants",
     "headroom",
+    "allowances",
 }
 CLIENT_FACING_VARIANT_KEYS = {
     "suffix",
     "minimum_context_tokens",
     "operator_stated",
 }
+# The one key an `allowances.<allowance_id>` entry may carry. See
+# `AllowanceInfo`.
+ALLOWANCE_ENTRY_KEYS = {"tier"}
 
 # `translation_overrides` and `proxy_settings` are optional. Neither is
 # the norm: leave `translation_overrides` out of a Policy that needs no
@@ -71,6 +75,7 @@ REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {
     "feed",
     "client_facing_variants",
     "headroom",
+    "allowances",
 }
 
 PROVIDER_RULE_KEYS = {
@@ -215,6 +220,24 @@ def _reject_unknown_keys(raw: dict, allowed: set[str], prefix: str) -> None:
     if unknown:
         bad = sorted(unknown)[0]
         raise PolicyError(f"'{prefix}.{bad}' is not a recognised key")
+
+
+def _require_allowance_id(allowance_id: Any, key: str) -> str:
+    """Validate one Allowance id key, shared by `headroom.sources` and
+    `allowances`.
+
+    An Allowance id names one of the four namespaces CONTEXT.md's
+    "Allowance" entry states: `provider:`, `pool:`, `credential:` or
+    `alias:`. Both blocks key on the same string, so both refuse the same
+    malformed key rather than each inventing its own rule.
+    """
+    allowance_id = _require_str(allowance_id, key)
+    if not allowance_id.startswith(_ALLOWANCE_ID_PREFIXES):
+        raise PolicyError(
+            f"'{key}' is not a well-formed Allowance id; it must start with one of "
+            f"{list(_ALLOWANCE_ID_PREFIXES)}"
+        )
+    return allowance_id
 
 
 @dataclass(frozen=True)
@@ -739,6 +762,27 @@ class Headroom:
 
 
 @dataclass(frozen=True)
+class AllowanceInfo:
+    """One fact the operator states about an Allowance itself, not about
+    any Reading of it.
+
+    `tier` is the subscription level this Allowance bills under, as the
+    operator states it — CONTEXT.md, "Tier". A Headroom states a SHARE of
+    that Tier's own ceiling, so two Allowances both reading 50% are not
+    the same amount of work unless their Tiers match too. Nothing here
+    verifies the string: it is a label, published verbatim, never parsed,
+    ranked or derived from. `None` when the operator states none.
+
+    Kept its own dataclass, separate from `Headroom`, because a Tier
+    belongs to the Allowance itself: it holds whether or not `codexbar`
+    can read that Allowance at all, and more Allowance-level facts may
+    join it later.
+    """
+
+    tier: str | None = None
+
+
+@dataclass(frozen=True)
 class Policy:
     """The operator's full, validated Policy."""
 
@@ -778,6 +822,13 @@ class Policy:
     # nothing, so a Policy written before this feature behaves exactly
     # as before.
     headroom: Headroom = field(default_factory=Headroom)
+    # What the operator states about each Allowance itself — currently
+    # only `tier` (CONTEXT.md, "Tier"). Keyed on the WHOLE Allowance id,
+    # the same key `headroom.sources` and `entitlements` use. Empty when
+    # the Policy names no `allowances` block, and every Allowance then
+    # publishes `tier: null`, so a Policy written before this field
+    # behaves exactly as before.
+    allowances: dict[str, AllowanceInfo] = field(default_factory=dict)
 
 
 def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
@@ -1189,6 +1240,7 @@ def parse_policy(raw: Any) -> Policy:
             raw.get("client_facing_variants")
         ),
         headroom=_parse_headroom(raw.get("headroom")),
+        allowances=_parse_allowances(raw.get("allowances")),
     )
 
 
@@ -1244,12 +1296,7 @@ def _parse_headroom(raw: Any) -> Headroom:
     source_members: dict[str, dict[str, tuple[str, ...]]] = {}
     for allowance_id, entry in sources_raw.items():
         key = f"headroom.sources.{allowance_id}"
-        allowance_id = _require_str(allowance_id, key)
-        if not allowance_id.startswith(_ALLOWANCE_ID_PREFIXES):
-            raise PolicyError(
-                f"'{key}' is not a well-formed Allowance id; it must start with one of "
-                f"{list(_ALLOWANCE_ID_PREFIXES)}"
-            )
+        allowance_id = _require_allowance_id(allowance_id, key)
         source, windows, members = _parse_headroom_source_entry(entry, key)
         rest = source.removeprefix("codexbar:")
         if rest == source or "/" not in rest:
@@ -1393,6 +1440,30 @@ def _parse_headroom_members(
     return members
 
 
+def _parse_allowances(raw: Any) -> dict[str, AllowanceInfo]:
+    """Parse the `allowances` block, or return an empty mapping.
+
+    An absent block means the operator states no Tier at all: every
+    Allowance then publishes `tier: null`. Each key is validated the same
+    way `headroom.sources` validates one, through `_require_allowance_id`,
+    because both blocks key on the same Allowance id.
+    """
+    if raw is None:
+        return {}
+    raw = _require_dict(raw, "allowances")
+    allowances: dict[str, AllowanceInfo] = {}
+    for allowance_id, entry in raw.items():
+        key = f"allowances.{allowance_id}"
+        allowance_id = _require_allowance_id(allowance_id, key)
+        entry = _require_dict(entry, key)
+        _reject_unknown_keys(entry, ALLOWANCE_ENTRY_KEYS, key)
+        tier = entry.get("tier")
+        if tier is not None:
+            tier = _require_str(tier, f"{key}.tier")
+        allowances[allowance_id] = AllowanceInfo(tier=tier)
+    return allowances
+
+
 def load_policy(path: Path) -> Policy:
     """Read, parse and validate the Policy at `path`.
 
@@ -1501,5 +1572,10 @@ def describe_policy(policy: Policy) -> str:
         f"{len(proxy_settings.general_settings)} key(s), litellm_settings="
         f"{len(proxy_settings.litellm_settings)} key(s)"
     )
+
+    lines.append(f"Allowances: {len(policy.allowances)}")
+    for allowance_id in sorted(policy.allowances):
+        tier = policy.allowances[allowance_id].tier
+        lines.append(f"  {allowance_id}: tier={tier if tier is not None else 'unstated'}")
 
     return "\n".join(lines)

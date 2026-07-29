@@ -303,6 +303,74 @@ def test_cost_basis_for_pricing_kind_maps_every_kind():
     assert cost_basis_for_pricing_kind("a-kind-nobody-has-seen") == UNKNOWN_BASIS
 
 
+# --- Tier (ticket 12) --------------------------------------------------------
+
+
+def test_an_allowance_with_no_policy_entry_publishes_no_tier():
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(providers={"prov": _provider_rule()})
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+
+    assert view.entitlements[0].tier is None
+    assert view.entitlements[0].as_dict()["tier"] is None
+
+
+def test_an_allowance_with_a_stated_tier_publishes_it_verbatim():
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        allowances={"provider:prov": {"tier": "claude-max-5x"}},
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+
+    entitlement = view.entitlements[0]
+    assert entitlement.tier == "claude-max-5x"
+    assert entitlement.as_dict()["tier"] == "claude-max-5x"
+
+
+def test_a_declared_allowances_tier_is_published_too():
+    policy = _policy(
+        declared=[
+            {
+                "alias": "claude-direct-1",
+                "litellm_params": {"model": "anthropic/claude-x"},
+                "entitlement_pool": "claude-subscription",
+            }
+        ],
+        allowances={"pool:claude-subscription": {"tier": "claude-max-5x"}},
+    )
+    report = PlanReport(admitted=("claude-direct-1",))
+
+    view = derive(feed=_feed_with(), policy=policy, health={}, report=report, now=NOW)
+
+    declared_entitlement = next(
+        e for e in view.entitlements if e.allowance_id == "pool:claude-subscription"
+    )
+    assert declared_entitlement.tier == "claude-max-5x"
+
+
+def test_guidance_and_entitlements_agree_on_the_same_allowances_tier():
+    from litellm_maintainer.guidance import derive as guidance_derive
+
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        allowances={"provider:prov": {"tier": "claude-max-5x"}},
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    entitlement_view = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+    guidance = guidance_derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+
+    entitlement_tier = entitlement_view.entitlements[0].tier
+    route_tier = guidance.rows[0].routes[0].tier
+    assert entitlement_tier == route_tier == "claude-max-5x"
+
+
 # --- rendering on an empty view ---------------------------------------------
 
 

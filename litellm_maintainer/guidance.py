@@ -39,6 +39,7 @@ from litellm_maintainer.entitlements import (
     METERED,
     PASSTHROUGH,
     UNKNOWN_BASIS,
+    _tier_for_allowance,
     allowance_id_for_declared,
     allowance_id_for_provider,
     cost_basis_for_pricing_kind,
@@ -217,6 +218,13 @@ class Route:
     # Route still sorts by its cost basis and a caller filters on this
     # field. See ADR 0012.
     fair_use: bool = False
+    # The subscription level this Route's Allowance bills under, as the
+    # operator states it in `policy.allowances.<id>.tier` (CONTEXT.md,
+    # "Tier"). `None` when Policy names no entry. Published verbatim: a
+    # label, never parsed, ranked or derived from, and it does NOT change
+    # this Route's rank. `entitlements` publishes the same string for the
+    # same Allowance — one read answers the question either way.
+    tier: str | None = None
     # This Route's Binding Window figure, or `None`. `None` covers every
     # case that must never read as free capacity: Policy names no
     # `headroom_source` for this Allowance, no Reading has been captured
@@ -346,6 +354,7 @@ class Route:
             "cost_basis": self.cost_basis,
             "allowance_id": self.allowance_id,
             "fair_use": self.fair_use,
+            "tier": self.tier,
             "headroom": self.headroom.as_dict() if self.headroom else None,
             "entitlement": self.entitlement,
             "available": self.available,
@@ -840,6 +849,7 @@ def derive(
                 # absence must not read as a claim either way. `False` is the
                 # operator's default too, so both kinds agree.
                 fair_use=False,
+                tier=_tier_for_allowance(policy, allowance_id),
                 headroom=route_headroom,
                 demoted_by_headroom=_demoted_by_headroom(
                     route_headroom, demote_at_full=policy.headroom.demote_at_full
@@ -926,6 +936,7 @@ def derive(
                 cost_basis=_declared_cost_basis(declared),
                 allowance_id=declared_allowance_id,
                 fair_use=declared.fair_use,
+                tier=_tier_for_allowance(policy, declared_allowance_id),
                 headroom=declared_route_headroom,
                 demoted_by_headroom=_demoted_by_headroom(
                     declared_route_headroom, demote_at_full=policy.headroom.demote_at_full
@@ -1269,10 +1280,10 @@ def render_text(guidance: Guidance) -> str:
             basis = route.cost_basis
             if route.fair_use:
                 basis += " (fair use)"
-            detail = (
-                f"   {position}. {route.alias}  {basis}  "
-                f"{route.allowance_id or route.provider_id}  {state}"
-            )
+            allowance_label = route.allowance_id or route.provider_id
+            if route.tier:
+                allowance_label += f" ({route.tier})"
+            detail = f"   {position}. {route.alias}  {basis}  {allowance_label}  {state}"
             rate = _rate_note(route)
             if rate:
                 detail += f"  {rate}"
@@ -1392,8 +1403,10 @@ def render_markdown(guidance: Guidance) -> str:
         # their case.
         lines.append(row.why[:1].upper() + row.why[1:] + ".")
         lines.append("")
-        lines.append("| # | Alias | Cost | Rate per 1M | Allowance | State | Headroom |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        lines.append(
+            "| # | Alias | Cost | Rate per 1M | Allowance | Tier | State | Headroom |"
+        )
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
         for position, route in enumerate(row.routes, start=1):
             state = _route_state(route)
             if route.refills_at is not None:
@@ -1404,8 +1417,8 @@ def render_markdown(guidance: Guidance) -> str:
             lines.append(
                 f"| {position} | `{route.alias}` | {basis} | "
                 f"{_rate_note(route) or 'unstated'} | "
-                f"`{route.allowance_id or route.provider_id}` | {state} | "
-                f"{_route_headroom_cell(route.headroom)} |"
+                f"`{route.allowance_id or route.provider_id}` | {route.tier or '—'} | "
+                f"{state} | {_route_headroom_cell(route.headroom)} |"
             )
         lines.append("")
 

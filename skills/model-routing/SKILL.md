@@ -141,6 +141,21 @@ So a Role accepting `flat_rate` by default walks into it when its free routes
 drain. Require it be named, the way `metered` and `passthrough` already must be,
 and pace bulk work when you use it. It changes no ranking.
 
+### `tier` names what a headroom percentage is a share of
+
+Each route carries `tier`: a string, or `null`. It is the subscription level
+the route's allowance bills under, as the operator stated it in Policy —
+`"claude-max-5x"`, say.
+
+A headroom `used_percent` is a SHARE, and a share is scale-free: 89% used
+means far more work on a Claude Max 5x seat than on a Max 1x seat. Read
+`tier` beside `headroom` to know which one you are looking at.
+
+It is a label. Nothing ranks by it, parses it, or derives anything from it
+— print it verbatim. `null` means the operator named no tier for this
+allowance, not that none exists. `entitlements` publishes the same string
+for the same allowance, so the two answers agree.
+
 ### `headroom` says how drawn a route's allowance is, or nothing at all
 
 Each route carries `headroom`: an object with `used_percent`, `window_minutes`,
@@ -241,7 +256,8 @@ litellm-maintainer entitlements --json
 One entry per ALLOWANCE, with `state` reading `healthy`, `degraded`, `dry` or
 `empty`, plus every offering that is admitted but not currently callable, with
 its reason and refill time. Each carries the same `allowance_id` a route does,
-so the two answers join:
+so the two answers join, and the same `tier` a route does, for the same
+reason:
 
 ```
 <provider-b>-token-plan  dry  shared_pool  flat_rate

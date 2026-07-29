@@ -330,6 +330,13 @@ class Entitlement:
     # Whether this Allowance tolerates load badly. True when any Offering in
     # it declares `fair_use`. See ADR 0012.
     fair_use: bool = False
+    # The subscription level this Allowance bills under, as the operator
+    # states it in `policy.allowances.<id>.tier` (CONTEXT.md, "Tier"). `None`
+    # when Policy names no entry for this Allowance. Published verbatim: a
+    # label, never parsed, ranked or derived from. A Headroom states a SHARE
+    # of this Tier's own ceiling, so it means nothing without the Tier
+    # beside it.
+    tier: str | None = None
     # How much of this Allowance a source has measured, or `None`. `None`
     # covers three cases alike: Policy declares no `headroom_source`, no
     # Reading has been captured yet, or every window in the Reading is void.
@@ -376,6 +383,7 @@ class Entitlement:
             "provider_id": self.provider_id,
             "allowance_id": self.allowance_id,
             "fair_use": self.fair_use,
+            "tier": self.tier,
             "entitlement": self.kind,
             "state": self.state,
             "cost_basis": self.cost_basis,
@@ -737,6 +745,7 @@ def derive(
                 unavailable_offerings=unavailable,
                 withheld=withheld_counts.get(provider_id, 0),
                 candidates=candidate_counts.get(provider_id, 0),
+                tier=_tier_for_allowance(policy, allowance_id),
                 headroom=headroom_by_allowance.get(allowance_id),
             )
         )
@@ -853,10 +862,23 @@ def _declared_entitlements(
                 answering=sum(1 for d in group if d.alias in report.admitted),
                 unavailable_offerings=unavailable,
                 fair_use=any(d.fair_use for d in group),
+                tier=_tier_for_allowance(policy, allowance),
                 headroom=headroom_by_allowance.get(allowance),
             )
         )
     return entitlements
+
+
+def _tier_for_allowance(policy: Policy, allowance_id: str) -> str | None:
+    """The Tier the operator states for `allowance_id`, or `None`.
+
+    Reads `policy.allowances`, the block keyed on the same Allowance id
+    `headroom.sources` and this module's own `allowance_id` use. `None`
+    when the operator names no entry, or names one that states no `tier`
+    — both read as "the operator has not said". See CONTEXT.md, "Tier".
+    """
+    entry = policy.allowances.get(allowance_id)
+    return entry.tier if entry is not None else None
 
 
 def _health_field(health: dict[str, OfferingHealth], offering_id: str, name: str):
@@ -972,10 +994,10 @@ def render_text(view: EntitlementView) -> str:
         basis = entitlement.cost_basis or "/".join(entitlement.cost_bases) or "unknown"
         if entitlement.fair_use:
             basis += " (fair use)"
-        lines.append(
-            f"{_entitlement_label(entitlement)}  {entitlement.state}  "
-            f"{entitlement.kind}  {basis}"
-        )
+        label = _entitlement_label(entitlement)
+        if entitlement.tier:
+            label += f" ({entitlement.tier})"
+        lines.append(f"{label}  {entitlement.state}  {entitlement.kind}  {basis}")
         lines.append(
             f"  {entitlement.answering} of {entitlement.in_scope} answering"
             + (f", {entitlement.withheld} withheld" if entitlement.withheld else "")
@@ -1035,15 +1057,17 @@ def render_markdown(view: EntitlementView) -> str:
         lines.append("Policy names no provider.")
         return "\n".join(lines) + "\n"
 
-    lines.append("| Allowance | State | Pool | Cost | Answering | Earliest refill | Headroom |")
-    lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+    lines.append(
+        "| Allowance | Tier | State | Pool | Cost | Answering | Earliest refill | Headroom |"
+    )
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
     for e in view.entitlements:
         basis = e.cost_basis or "/".join(e.cost_bases) or "unknown"
         if e.fair_use:
             basis += " (fair use)"
         refill = e.earliest_refill_at
         lines.append(
-            f"| `{_entitlement_label(e)}` | {e.state} | {e.kind} | {basis} | "
+            f"| `{_entitlement_label(e)}` | {e.tier or '—'} | {e.state} | {e.kind} | {basis} | "
             f"{e.answering}/{e.in_scope} | {refill.isoformat() if refill else '—'} | "
             f"{_headroom_cell(e.headroom)} |"
         )
