@@ -10,6 +10,8 @@ import argparse
 import dataclasses
 import functools
 import os
+import plistlib
+import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -987,6 +989,178 @@ def cmd_fetch(args: argparse.Namespace, *, transport=None) -> int:
     return 0 if outcome.promoted else 1
 
 
+def cmd_headroom(args: argparse.Namespace) -> int:
+    """Dispatch a `headroom` verb."""
+    if args.verb == "refresh":
+        return cmd_headroom_refresh(args)
+    if args.verb == "install":
+        return cmd_headroom_install(args)
+    if args.verb == "uninstall":
+        return cmd_headroom_uninstall(args)
+    raise ValueError(f"unknown headroom verb: {args.verb!r}")  # pragma: no cover
+
+
+def cmd_headroom_refresh(args: argparse.Namespace) -> int:
+    """Run `headroom refresh`: ask codexbar and write Headroom State.
+
+    Reads only the providers Policy's `headroom.sources` names — never
+    every provider codexbar knows. This command holds Headroom State's
+    OWN lock and never the maintainer lock, because codexbar takes 21-31
+    seconds to answer and the maintainer lock protects the Observation
+    Journal watcher's reset times (ADR 0002).
+
+    A provider that errors, or whose entry fails codexbar's shape
+    check, keeps its previous Reading; every other mapped Allowance
+    still updates. Exit 0 whenever the refresh ran, including when
+    Policy names no source at all. Exit 1 only when Policy itself
+    cannot be read.
+    """
+    from litellm_maintainer.headroom import real_codexbar_runner, refresh_headroom
+    from litellm_maintainer.paths import (
+        ensure_instance_dirs,
+        headroom_lock_path,
+        headroom_path,
+        policy_path,
+    )
+
+    env_path = Path(args.env) if args.env else _default_env_path()
+    mapping = build_redaction_map(env_path)
+    home = Path(args.home) if args.home else None
+
+    resolved_policy = Path(args.policy) if args.policy else policy_path(home)
+    try:
+        policy = load_policy(resolved_policy)
+    except FileNotFoundError:
+        print(
+            redact(
+                f"No Policy at {resolved_policy}. Run init to write one, or pass --policy.",
+                mapping,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    except PolicyError as exc:
+        print(redact(f"Policy is invalid: {exc}", mapping), file=sys.stderr)
+        return 1
+
+    ensure_instance_dirs(home)
+
+    try:
+        outcome = refresh_headroom(
+            headroom_policy=policy.headroom,
+            path=headroom_path(home),
+            lock_path=headroom_lock_path(home),
+            runner=real_codexbar_runner(
+                policy.headroom.command, timeout=policy.headroom.timeout_seconds
+            ),
+            now=datetime.now(timezone.utc),
+        )
+    except LockBusy as busy:
+        print(redact(f"Headroom State not written: {busy}", mapping), file=sys.stderr)
+        return 1
+
+    print(redact(outcome.message, mapping))
+    for failure in outcome.failures:
+        print(redact(f"  {failure}", mapping), file=sys.stderr)
+    return 0
+
+
+def cmd_headroom_install(args: argparse.Namespace) -> int:
+    """Write the launchd plist that ticks `headroom refresh`.
+
+    A job SEPARATE from the tick's (`cmd_install`): its own label
+    (`schedule.HEADROOM_LABEL`), its own plist file, its own interval.
+    Never calls `launchctl`; prints the command that registers the job,
+    the same rule `cmd_install` follows.
+
+    When Policy declares no `headroom.sources`, the capability is off:
+    write no plist. When one is already installed from an earlier
+    Policy, say so plainly instead of leaving a stale job the operator
+    never asked about again.
+    """
+    from litellm_maintainer.paths import instance_home
+    from litellm_maintainer.schedule import (
+        HEADROOM_LABEL,
+        build_headroom_plist_spec,
+        default_headroom_log_paths,
+        plist_path,
+    )
+
+    resolved_policy = Path(args.policy)
+    try:
+        policy = load_policy(resolved_policy)
+    except FileNotFoundError:
+        print(f"No Policy at {resolved_policy}. Run init to write one, or pass --policy.")
+        return 1
+    except PolicyError as exc:
+        print(f"Policy is invalid: {exc}")
+        return 1
+
+    target_dir = Path(args.target_dir)
+    existing = plist_path(target_dir, HEADROOM_LABEL)
+
+    if not policy.headroom.sources:
+        message = "Policy declares no headroom sources; installing no job."
+        if existing.exists():
+            message += (
+                f" A job is already installed at {existing}. Remove it with "
+                f"'litellm-maintainer headroom uninstall --target-dir {target_dir}', "
+                "since Policy no longer maps any Allowance to it."
+            )
+        print(message)
+        return 0
+
+    resolved_home = args.home or str(instance_home(None))
+    standard_out_path, standard_error_path = default_headroom_log_paths(resolved_home)
+
+    # Resolve every path to absolute before it enters the plist. launchd
+    # runs a job from '/', so a relative '--policy' or '--home' resolves
+    # against the wrong directory and the job fails on every tick into a
+    # log nobody reads. `--env` already gets this treatment below; a
+    # relative `--policy` was missed when this command was added.
+    spec = build_headroom_plist_spec(
+        python_executable=args.python,
+        policy_path=str(Path(args.policy).resolve()),
+        home=str(Path(args.home).resolve()) if args.home else None,
+        env_path=str(Path(args.env).resolve()) if args.env else None,
+        interval_minutes=policy.headroom.interval_minutes,
+        standard_out_path=standard_out_path,
+        standard_error_path=standard_error_path,
+    )
+    path = install_plist(target_dir, spec)
+    print(f"Wrote {path}")
+    print(f"Refresh interval: {policy.headroom.interval_minutes} minutes")
+    if args.env is None:
+        print(
+            "WARNING: no --env given. launchd runs a job from '/', and the "
+            "default '.env.local' lookup is relative to the working "
+            "directory, so codexbar may resolve no credential."
+        )
+    print(f"Logs: {standard_out_path} and {standard_error_path}")
+    print(f"Run this to register the job: {launchctl_load_command(path)}")
+    return 0
+
+
+def cmd_headroom_uninstall(args: argparse.Namespace) -> int:
+    """Remove the headroom-refresh launchd plist. Safe when nothing is installed.
+
+    Mirrors `cmd_uninstall`, on `schedule.HEADROOM_LABEL` instead of the
+    tick's label, so removing one job never touches the other.
+    """
+    from litellm_maintainer.schedule import HEADROOM_LABEL, plist_path
+
+    target_dir = Path(args.target_dir)
+    path = plist_path(target_dir, HEADROOM_LABEL)
+    print(f"Run this first, to unregister the job: {launchctl_unload_command(path)}")
+
+    removed = uninstall_plist(target_dir, HEADROOM_LABEL)
+    if removed is None:
+        print("Nothing was installed.")
+    else:
+        print(f"Removed {removed}")
+    return 0
+
+
 def _load_read_inputs(args: argparse.Namespace, mapping: dict[str, str]):
     """Read Policy, the Feed Document and Health State, then plan over them.
 
@@ -1072,6 +1246,8 @@ def cmd_entitlements(args: argparse.Namespace) -> int:
     import json as _json
 
     from litellm_maintainer import entitlements as entitlements_module
+    from litellm_maintainer.headroom import headroom_source_warnings, read_headroom
+    from litellm_maintainer.paths import headroom_path
 
     env_path = Path(args.env) if args.env else _default_env_path()
     mapping = build_redaction_map(env_path)
@@ -1081,6 +1257,12 @@ def cmd_entitlements(args: argparse.Namespace) -> int:
         return 1
     policy, feed, health, report, warnings, now = loaded
 
+    home = Path(args.home) if args.home else None
+    headroom_state = read_headroom(headroom_path(home))
+    warnings = warnings + headroom_source_warnings(
+        headroom_policy=policy.headroom, headroom_state=headroom_state, now=now
+    )
+
     view = entitlements_module.derive(
         feed=feed,
         policy=policy,
@@ -1088,6 +1270,7 @@ def cmd_entitlements(args: argparse.Namespace) -> int:
         report=report,
         now=now,
         warnings=warnings,
+        headroom_state=headroom_state,
     )
 
     output_format = "json" if getattr(args, "json", False) else args.format
@@ -1111,8 +1294,9 @@ def cmd_guidance(args: argparse.Namespace) -> int:
     import json as _json
 
     from litellm_maintainer import guidance as guidance_module
+    from litellm_maintainer.headroom import headroom_source_warnings, read_headroom
     from litellm_maintainer.notify import previous_run_state_path, read_previous_run_state
-    from litellm_maintainer.paths import instance_home
+    from litellm_maintainer.paths import headroom_path, instance_home
 
     env_path = Path(args.env) if args.env else _default_env_path()
     mapping = build_redaction_map(env_path)
@@ -1124,6 +1308,10 @@ def cmd_guidance(args: argparse.Namespace) -> int:
 
     home = Path(args.home) if args.home else None
     previous = read_previous_run_state(previous_run_state_path(instance_home(home)))
+    headroom_state = read_headroom(headroom_path(home))
+    warnings = warnings + headroom_source_warnings(
+        headroom_policy=policy.headroom, headroom_state=headroom_state, now=now
+    )
 
     try:
         answer = guidance_module.derive(
@@ -1137,6 +1325,7 @@ def cmd_guidance(args: argparse.Namespace) -> int:
             previous=previous,
             min_context=args.min_context,
             warnings=tuple(warnings),
+            headroom_state=headroom_state,
         )
     except guidance_module.GuidanceError as exc:
         print(redact(str(exc), mapping), file=sys.stderr)
@@ -1346,13 +1535,121 @@ def _tick_plist_path(args: argparse.Namespace) -> Path | None:
     return plist_path(target, DEFAULT_LABEL)
 
 
+def _headroom_installed_interval_seconds(args: argparse.Namespace) -> tuple[int | None, str]:
+    """The installed headroom-refresh job's baked `StartInterval`, and its path.
+
+    Mirrors `_tick_plist_path`: `None` means either no job is installed or
+    the LaunchAgents directory could not be read, and `doctor` must not
+    fail a check (`_headroom_interval_check`) it cannot measure.
+    """
+    from litellm_maintainer.schedule import HEADROOM_LABEL, plist_path
+
+    target = Path(getattr(args, "target_dir", None) or Path.home() / "Library" / "LaunchAgents")
+    if not target.is_dir():
+        return None, ""
+    path = plist_path(target, HEADROOM_LABEL)
+    if not path.exists():
+        return None, str(path)
+    try:
+        document = plistlib.loads(path.read_bytes())
+    except Exception:  # noqa: BLE001 - an unreadable plist is "not checked", not a failure
+        return None, str(path)
+    interval = document.get("StartInterval")
+    if isinstance(interval, bool) or not isinstance(interval, int):
+        return None, str(path)
+    return interval, str(path)
+
+
+def _headroom_stored_extra_window_ids(home: Path) -> dict[str, frozenset[str]]:
+    """Which extra windows each Allowance's stored Reading publishes.
+
+    Read from Headroom State, never from a live call. `doctor` uses it for
+    exactly one purpose: to pass a `members` key that the live Reading
+    omits and a stored Reading holds. codexbar drops an extra window and
+    restores it between consecutive calls, and a check that failed on that
+    flap would send the operator to correct a correct line.
+
+    Returns an empty mapping when no state file exists. Never raises: an
+    unreadable state file leaves the check exactly as strict as it was.
+    """
+    from litellm_maintainer.headroom import read_headroom
+    from litellm_maintainer.paths import headroom_path
+
+    try:
+        state = read_headroom(headroom_path(home))
+    except Exception:  # noqa: BLE001 - an unreadable state file weakens no check
+        return {}
+    return {
+        allowance_id: frozenset(window.id for window in record.reading.extra_windows)
+        for allowance_id, record in state.records.items()
+    }
+
+
+def _headroom_readings(policy) -> tuple[tuple | None, str | None]:
+    """Ask codexbar for every mapped provider's CURRENT identity.
+
+    This is `doctor`'s one extra network call, made only when Policy
+    declares a `headroom` source at all -- a machine with the capability
+    off makes it never. It exists because Headroom State on disk cannot
+    answer whether a mapping still matches: `refresh_headroom` keeps a
+    stale Reading under its Allowance forever once one match ever
+    succeeded, so only asking codexbar again can say a mapping stopped
+    working (see `doctor._headroom_mapping_checks`).
+
+    Returns `(readings, run_error)`. `readings` is `None` -- never raises
+    -- when Policy declares no source, the binary is missing, or the run
+    fails; `run_error` is `None` in the first two cases (nothing to check,
+    or `doctor._headroom_binary_check` already names the missing binary)
+    and states why in the third, so `doctor._headroom_run_check` can turn
+    a failed run into its own Check instead of the silent "no check at
+    all" a machine with the capability off correctly gets. An empty tuple
+    would read as "matched nothing", which is a real finding; `None` is
+    the only value that means "could not measure".
+
+    A provider named in `policy.headroom.all_accounts_providers` gets its
+    own `--all-accounts` call, exactly as `refresh_headroom` gives it
+    (ticket 11): `query_codexbar_readings` isolates the two calls, but
+    this diagnosis reports the SAME "could not measure" for either one
+    failing, rather than a partial merge -- a live check that could not
+    fully answer must not let `_headroom_mapping_checks` read the gap as
+    "this Allowance's mapping rotted".
+    """
+    from litellm_maintainer.headroom import (
+        provider_id_from_source,
+        query_codexbar_readings,
+        real_codexbar_runner,
+    )
+
+    if not policy.headroom.sources:
+        return None, None
+    if shutil.which(policy.headroom.command) is None:
+        return None, None
+    provider_ids = sorted(
+        {provider_id_from_source(source) for source in policy.headroom.sources.values()}
+    )
+    runner = real_codexbar_runner(policy.headroom.command, timeout=policy.headroom.timeout_seconds)
+    document, failed_providers, call_errors = query_codexbar_readings(
+        provider_ids=provider_ids,
+        all_accounts_providers=frozenset(policy.headroom.all_accounts_providers),
+        runner=runner,
+    )
+    if failed_providers:
+        return None, "; ".join(call_errors)
+    return document.readings, None
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Report every reason this instance is not working.
 
-    Read-only: writes no file and makes no provider call. The one network
-    call is the proxy liveliness check, which is the same check `run`
-    already makes. Exit 0 when every check passed, 1 when any failed, so
-    a script can gate on it.
+    Read-only: writes no file. Two network calls, both read-only: the
+    proxy liveliness check `run` already makes, and — only when Policy
+    declares a `headroom` source — one call to `headroom.command` to
+    check whether the mapping still matches (`_headroom_readings`).
+    Headroom State on disk cannot answer that: it keeps a stale Reading
+    forever once one match ever succeeded, so only asking codexbar again
+    can say a mapping stopped working. A machine that declares no
+    `headroom` source makes this call never. Exit 0 when every check
+    passed, 1 when any failed, so a script can gate on it.
     """
     import json as _json
 
@@ -1396,6 +1693,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         return 1
 
     tick_plist = _tick_plist_path(args)
+    headroom_interval_seconds, headroom_plist_path = _headroom_installed_interval_seconds(args)
+    headroom_readings, headroom_run_error = _headroom_readings(policy)
 
     checker = functools.partial(_live_proxy_check, args.proxy_base)
     diagnosis = doctor_module.diagnose(
@@ -1424,6 +1723,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         ),
         tick_installed=tick_plist.exists() if tick_plist is not None else None,
         tick_plist_path=str(tick_plist) if tick_plist is not None else "",
+        # The one call to codexbar this command makes, only when Policy
+        # declares a headroom source at all; see `_headroom_readings`.
+        headroom_readings=headroom_readings,
+        headroom_run_error=headroom_run_error,
+        headroom_binary_present=(
+            bool(policy.headroom.sources) and shutil.which(policy.headroom.command) is not None
+        ),
+        headroom_installed_interval_seconds=headroom_interval_seconds,
+        headroom_plist_path=headroom_plist_path,
+        # Headroom State's own view of which extra windows exist. Read
+        # only to keep a `members` check from failing on a window codexbar
+        # drops between calls; see `_headroom_mapping_checks`.
+        headroom_stored_extra_window_ids=_headroom_stored_extra_window_ids(home),
     )
 
     if getattr(args, "json", False):
@@ -2351,6 +2663,84 @@ def build_parser() -> argparse.ArgumentParser:
         "--env", default=None, help="Path to a .env-style file to redact from output"
     )
     fetch_parser.set_defaults(func=cmd_fetch)
+
+    headroom_parser = subparsers.add_parser(
+        "headroom",
+        help="Capture Readings of each mapped Allowance",
+        description=(
+            "Reads codexbar and writes Headroom State: one Reading per "
+            "Allowance Policy's 'headroom.sources' names. Nothing else "
+            "reads that file yet.\n\n"
+            "Example:\n"
+            "  litellm-maintainer headroom refresh --policy policy.yaml"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    headroom_verbs = headroom_parser.add_subparsers(dest="verb", required=True)
+
+    headroom_refresh_verb = headroom_verbs.add_parser(
+        "refresh", help="Ask codexbar for the mapped providers and update Headroom State"
+    )
+    headroom_refresh_verb.add_argument(
+        "--policy",
+        default=None,
+        help="Path to the Policy file (default: <home>/policy.yaml)",
+    )
+    headroom_refresh_verb.add_argument(
+        "--home",
+        default=None,
+        help="Instance directory (default: $LITELLM_MAINTAINER_HOME)",
+    )
+    headroom_refresh_verb.add_argument(
+        "--env", default=None, help="Path to a .env-style file to redact from output"
+    )
+    headroom_refresh_verb.set_defaults(func=cmd_headroom)
+
+    headroom_install_verb = headroom_verbs.add_parser(
+        "install",
+        help=(
+            "Write the launchd plist that ticks 'headroom refresh'. A "
+            "SEPARATE job from the tick's own 'install'. Never calls "
+            "launchctl."
+        ),
+    )
+    headroom_install_verb.add_argument(
+        "--policy", required=True, help="Path the installed job passes to 'headroom refresh --policy'"
+    )
+    headroom_install_verb.add_argument(
+        "--home", default=None, help="Path the installed job passes to 'headroom refresh --home'"
+    )
+    headroom_install_verb.add_argument(
+        "--env",
+        default=None,
+        help=(
+            "Path the installed job passes to 'headroom refresh --env', "
+            "stored absolute. launchd runs from '/', so without this "
+            "codexbar may resolve no credential."
+        ),
+    )
+    headroom_install_verb.add_argument(
+        "--python",
+        default=sys.executable,
+        help="Python executable the plist invokes (default: %(default)s)",
+    )
+    headroom_install_verb.add_argument(
+        "--target-dir",
+        default=str(Path.home() / "Library" / "LaunchAgents"),
+        help="Directory to write the plist into (default: %(default)s)",
+    )
+    headroom_install_verb.set_defaults(func=cmd_headroom)
+
+    headroom_uninstall_verb = headroom_verbs.add_parser(
+        "uninstall",
+        help="Remove the headroom-refresh launchd plist. Safe when nothing is installed.",
+    )
+    headroom_uninstall_verb.add_argument(
+        "--target-dir",
+        default=str(Path.home() / "Library" / "LaunchAgents"),
+        help="Directory the plist was written into (default: %(default)s)",
+    )
+    headroom_uninstall_verb.set_defaults(func=cmd_headroom)
 
     def add_read_arguments(target: argparse.ArgumentParser) -> None:
         """The arguments both read commands share.

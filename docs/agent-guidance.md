@@ -93,6 +93,74 @@ the naming rule is an operator setting, so a guess breaks the day it changes.
 `entitlements` reports one entry per allowance under the same id, so pick a
 Route here and read its ceiling there.
 
+## How drawn is this Route's allowance right now
+
+Each Route carries `headroom`, either an object or `null`. When present, it
+states how much of the Route's Allowance a source has measured:
+`used_percent`, `window_minutes`, `resets_at`, and `age_seconds` — how long
+ago the source, not this proxy, took the reading.
+
+`null` means one of four things: no source is mapped to this Allowance, no
+Reading has been captured yet, every window in the Reading has expired, or
+you asked for `guidance` before `headroom refresh` first ran. `null` never
+means the allowance is free. Do not print it as `0%`, and do not treat its
+absence as good news.
+
+The figure is measured, and it lags: another caller can spend from the same
+credential between the Reading and the moment you read it, so never treat
+it as a reservation.
+
+On most operators' Policy, `headroom` still never changes `recommendable` or
+a Route's order — a drained Route ranks and sorts exactly as it did before
+this field existed, and you must read `headroom` yourself and decide whether
+to route around it.
+
+An operator MAY turn on `headroom.demote_at_full` in Policy. Where that flag
+is on, a Route whose `headroom.used_percent` reads 100 stops being
+`recommendable`, and a row whose every Route reads 100 reports
+`callable_now: false` — the same demotion ADR 0010 already applies to an
+observed quota exhaustion, applied here to a Reading instead. The flag
+defaults off, because the Reading travels through a hand-written mapping
+that can rot; check `not_recommended_because` on a demoted Route to tell a
+measured refusal from a report through that mapping. This never Excludes
+the Route: it stays in the Generated Config and you can still reach it, and
+a Reading never clears an exhaustion Health State already recorded.
+
+This is the BINDING figure only: the one window, among the source's several,
+that is most used. `entitlements` publishes the full window set for the same
+Allowance, including the ones that are not binding; `guidance` does not, so
+that a Route stays one line to read.
+
+A Route's figure can come from its own Sub-allowance, not from its parent
+Allowance. The operator's Claude subscription caps `claude-fable-5` inside its
+own weekly pool: Policy names the window that measures the cap, and that
+Route then binds on the WORSE of its Allowance's own windows and that
+window. Measured 2026-07-28: the parent read 82% while the fable window read
+59%, so fable bound at 82% that day — but the case Policy exists for is the
+reverse, fable running dry with the rest of the Allowance untouched, and a Route
+that ignored its own window would then report the parent's healthy figure
+while it was about to refuse. Containment runs one way: the Sub-allowance's
+own figure never reaches a sibling Route on the same Allowance that names no
+Sub-allowance.
+
+## The Tier states what the Headroom is a share of
+
+Each Route carries `tier`, a string or `null`. It names the subscription
+level the Route's Allowance bills under, as the operator states it in
+Policy — for example `"claude-max-5x"`.
+
+Read it beside `headroom`. A Headroom states a SHARE, and a share is
+scale-free: 89% used means far more work on a Claude Max 5x seat than on
+a Max 1x seat, and the percentage alone cannot tell you which one you
+are looking at.
+
+`tier` is a label. Nothing here verifies it, ranks by it, or derives
+anything from it — print it verbatim beside the Headroom figure and read
+it with your own knowledge of what the Tier means. `null` means the
+operator named no Tier for this Allowance; it is not a claim that none
+exists. `entitlements` publishes the same string for the same Allowance,
+so the two answers never disagree.
+
 ## A fair-use allowance needs naming, not failover
 
 `fair_use: true` means the allowance is unmetered under a fair-use clause,
@@ -154,11 +222,24 @@ this row carries), `capabilities`, `callable_now`, `why` (one line stating
 why the row ranks where it does), and `routes`.
 
 Each route carries `alias`, `offering_id`, `provider_id`, `cost_basis`,
-`allowance_id`, `fair_use`, `entitlement`, `available`, `rate_is_list_price`,
-`input_usd_per_1m_tokens`, `output_usd_per_1m_tokens`, `rate_source`,
-`context_tokens`, `max_output_tokens`, `wide_alias`, `exhausted`,
-`recommendable`, `reason`, and `refills_at`. `reason` and `refills_at` are
-set only when the Route currently refuses.
+`allowance_id`, `fair_use`, `tier`, `headroom`, `entitlement`, `available`,
+`rate_is_list_price`, `input_usd_per_1m_tokens`, `output_usd_per_1m_tokens`,
+`rate_source`, `context_tokens`, `max_output_tokens`, `wide_alias`,
+`exhausted`, `recommendable`, `not_recommended_because`, `reason`, and
+`refills_at`. `reason` and `refills_at` are set only when the Route
+currently refuses. `headroom` is `null` unless a source measures this
+Route's Allowance; see "How drawn is this Route's allowance right now"
+above. `tier` is `null` unless the operator named one in Policy's
+`allowances` block; see "The Tier states what the Headroom is a share of"
+above.
+
+`not_recommended_because` is `null` when `recommendable` is `true`.
+Otherwise it names one of three causes: `"health"` — the Offering is
+Excluded; `"exhausted"` — a recorded quota exhaustion has not cleared; or
+`"headroom"` — `headroom.demote_at_full` demoted it on a 100% Reading. The
+first two are facts the maintainer measured by calling the Offering; the
+third is a report through a Policy mapping that can rot. Read this field
+before assuming a demoted Route was ever actually called and refused.
 
 ## The Client Advisory
 
@@ -242,6 +323,12 @@ Each entry carries `allowance_id`, the same key `guidance` puts on a Route,
 so the two answers join. A Declared allowance gets a full entry — a private
 host used to report one aggregate count with no `state` and no refill time,
 so the only way to find its ceiling was to hit it.
+
+Each entry also carries `tier`, the same string `guidance` puts on a Route
+for the same Allowance — `null` unless the operator named one in Policy's
+`allowances` block. Read it beside `headroom`: a Headroom is a share of the
+Tier's own ceiling, so the percentage alone does not say how much work that
+is.
 
 WARNING: `declared` still reports the same Offerings in aggregate, kept so an
 older consumer does not break. Never sum `answering` across `entitlements`

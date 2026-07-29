@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from litellm_maintainer.codexbar import CodexbarReading
+from litellm_maintainer.entitlements import allowance_id_for_declared, allowance_id_for_provider
 from litellm_maintainer.feed import Feed
 from litellm_maintainer.fetch import staleness_warning
 from litellm_maintainer.litellm_patches import PatchStatus
@@ -436,6 +438,694 @@ def _tick_installed_check(tick_installed: bool | None, plist_path: str) -> Check
     )
 
 
+# --- Headroom: a rotted mapping is a named finding -------------------------
+#
+# Every part of the Headroom capability degrades to the same symptom: no
+# Headroom. That is indistinguishable from "this Allowance was never
+# mapped", the normal state of most Allowances here. The four checks below
+# turn a broken mapping into a named finding instead of a quiet return to
+# silence. See CONTEXT.md, "Headroom", "Reading" and "Sub-allowance", and
+# the headroom spec, decision 9.
+#
+# `headroom_readings` is a LIVE codexbar document -- the caller's own
+# invocation of `policy.headroom.command` for exactly the mapped
+# providers, made fresh for this diagnosis. Headroom State on disk cannot
+# answer these checks: `refresh_headroom` keeps a stale Reading under its
+# Allowance forever once one match ever succeeded, so a mapping that
+# worked once and then silently rotted still shows a record on disk with
+# nothing to say it stopped matching. Only asking codexbar again can tell.
+#
+# `None` covers every reason this run could not measure: Policy declares
+# no source, the binary is not on the PATH, or the run failed. Each of
+# those already produces its own Check (`_headroom_binary_check` for a
+# missing binary, `_headroom_run_check` for a binary that ran and failed),
+# and a check that cannot measure must not fail -- the same rule
+# `_litellm_patch_checks` applies.
+
+
+def _headroom_mapping_checks(
+    policy: Policy,
+    headroom_readings: tuple[CodexbarReading, ...] | None,
+    stored_extra_window_ids: dict[str, frozenset[str]] | None = None,
+) -> list[Check]:
+    """Checks 1, 2 and 4: a declared source that matches no Reading, one
+    that matches several, and a declared slot
+    (`headroom.sources.<id>.windows`) the Reading no longer publishes.
+
+    One `headroom.mapped.<allowance_id>` Check per declared source, plus
+    one `headroom.window.<allowance_id>.<slot>` Check per declared slot
+    (ticket 09). `_headroom_membership_checks` covers `members` (ticket
+    10) separately, since those three checks need no live Reading at all.
+    """
+    sources = policy.headroom.sources
+    if not sources or headroom_readings is None:
+        return []
+
+    by_source_key: dict[str, list[CodexbarReading]] = {}
+    for reading in headroom_readings:
+        by_source_key.setdefault(reading.source_key, []).append(reading)
+
+    checks: list[Check] = []
+    matched: dict[str, CodexbarReading] = {}
+    for allowance_id in sorted(sources):
+        source = sources[allowance_id]
+        name = f"headroom.mapped.{allowance_id}"
+        matches = by_source_key.get(source, [])
+        if not matches:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"{allowance_id!r} declares headroom_source {source!r}, "
+                        "which matches no Reading codexbar published just now. "
+                        "The tool may have renamed the provider, or the account "
+                        "logged out."
+                    ),
+                    remedy=(
+                        f"run '{policy.headroom.command} --format json' by hand, "
+                        "read the identity it now states for this provider, and "
+                        f"correct 'headroom.sources.{allowance_id}' in Policy"
+                    ),
+                )
+            )
+            continue
+        if len(matches) > 1:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"{allowance_id!r} declares headroom_source {source!r}, "
+                        f"which matches {len(matches)} Readings codexbar "
+                        "published just now. The key no longer discriminates "
+                        "one account from another."
+                    ),
+                    remedy=(
+                        f"name the account explicitly in "
+                        f"'headroom.sources.{allowance_id}': "
+                        "'codexbar:<providerID>/<accountEmail>'"
+                    ),
+                )
+            )
+            continue
+        checks.append(
+            Check(
+                name=name,
+                ok=True,
+                detail=f"{allowance_id!r} matches exactly one Reading.",
+            )
+        )
+        matched[allowance_id] = matches[0]
+
+    # Check 4a: a declared slot (`headroom.sources.<id>.windows`) the
+    # Reading no longer publishes at all. A rename or a dropped field
+    # reads identically here: `getattr(reading, slot)` is `None` either
+    # way, and both mean the operator's mapping now measures nothing.
+    for allowance_id in sorted(policy.headroom.source_windows):
+        windows = policy.headroom.source_windows[allowance_id]
+        reading = matched.get(allowance_id)
+        if reading is None:
+            # Either this Allowance names no headroom_source, or its own
+            # mapping already failed above; that Check names the root
+            # cause, and adding a second failure here would only repeat it.
+            continue
+        for slot in sorted(windows):
+            sub_id = windows[slot]
+            name = f"headroom.window.{allowance_id}.{slot}"
+            if getattr(reading, slot) is not None:
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=True,
+                        detail=f"{allowance_id!r}'s {slot!r} slot ({sub_id!r}) is still published.",
+                    )
+                )
+            else:
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=False,
+                        detail=(
+                            f"{allowance_id!r} declares 'windows.{slot}' as {sub_id!r}, "
+                            f"which codexbar's Reading for {allowance_id!r} no longer "
+                            "publishes."
+                        ),
+                        remedy=(
+                            f"run '{policy.headroom.command} --provider <id> --format json' "
+                            f"by hand, confirm the '{slot}' slot still exists, and correct "
+                            f"'headroom.sources.{allowance_id}.windows.{slot}' in Policy"
+                        ),
+                    )
+                )
+
+    # Check 4b: a `members` key that reaches no window at all. A key names
+    # either a slot id `windows` declares, or a codexbar `extraRateWindows`
+    # id -- `route_binding_window` resolves an extra window first and a
+    # declared slot second, so both forms are legal in Policy.
+    #
+    # Policy cannot reject the second form, because only a Reading knows
+    # which extra windows exist. Measured 2026-07-28: codexbar published
+    # `claude-weekly-scoped-all-model` at 18:48Z and had dropped it by
+    # 20:52Z. A parse failure there would stop the Generator for every
+    # provider over one vendor release, so the gap is reported here instead.
+    for allowance_id in sorted(policy.headroom.source_members):
+        reading = matched.get(allowance_id)
+        if reading is None:
+            continue
+        declared_slot_ids = set(policy.headroom.source_windows.get(allowance_id, {}).values())
+        extra_window_ids = {window.id for window in reading.extra_windows}
+        stored_ids = (stored_extra_window_ids or {}).get(allowance_id, frozenset())
+        for member_key in sorted(policy.headroom.source_members[allowance_id]):
+            if member_key in declared_slot_ids or member_key in extra_window_ids:
+                continue
+            if member_key in stored_ids:
+                # The live Reading omits this window, and a Reading already
+                # on disk publishes it. codexbar drops an extra window and
+                # restores it between consecutive calls -- measured
+                # 2026-07-29, `claude-weekly-scoped-fable` was present,
+                # absent and present again across three calls one minute
+                # apart, with no Policy change and no vendor release.
+                #
+                # A mapping this check failed on that flap would send the
+                # operator to correct a line that is already correct. So
+                # report the flap and pass: the window is reachable, and a
+                # Reading that catches it fills the Headroom in.
+                checks.append(
+                    Check(
+                        name=f"headroom.member.unreachable.{allowance_id}.{member_key}",
+                        ok=True,
+                        detail=(
+                            f"{member_key!r} is missing from the Reading codexbar "
+                            "published just now, and Headroom State holds one that "
+                            "publishes it. The mapping is correct; codexbar drops "
+                            "this window intermittently."
+                        ),
+                    )
+                )
+                continue
+            checks.append(
+                Check(
+                    name=f"headroom.member.unreachable.{allowance_id}.{member_key}",
+                    ok=False,
+                    detail=(
+                        f"{allowance_id!r} names members under {member_key!r}, which is "
+                        f"neither a slot 'headroom.sources.{allowance_id}.windows' "
+                        "declares nor an extra window codexbar's Reading publishes. "
+                        "Every Offering listed under it reads no Headroom."
+                    ),
+                    remedy=(
+                        f"run '{policy.headroom.command} --provider <id> --format json' "
+                        "by hand and read the ids under 'extraRateWindows', or declare "
+                        f"{member_key!r} under "
+                        f"'headroom.sources.{allowance_id}.windows'"
+                    ),
+                )
+            )
+
+    return checks
+
+
+# --- Allowances: a Tier stated for an Allowance nothing reaches -----------
+#
+# `policy.allowances` states operator facts about an Allowance itself (today,
+# only `tier` — CONTEXT.md, "Tier"). The one shape this can rot into that
+# `parse_policy` cannot refuse: an `allowance_id` well-formed enough to parse,
+# but naming no Allowance any Offering, Discovered or Declared, actually
+# reaches. A typo or a removed provider produces exactly this, silently,
+# since a Tier is never read back against anything live.
+#
+# Static, like `_headroom_membership_checks`: Policy and the Feed alone, no
+# codexbar Reading needed.
+
+
+def _allowances_checks(policy: Policy, feed: Feed) -> list[Check]:
+    """Check: an `allowances` entry naming an `allowance_id` no Offering
+    reaches.
+
+    Reachable Allowance ids come from every Offering the Feed publishes
+    (whether admitted, withheld or excluded — a Tier describes the
+    Allowance, not today's Selection) plus every Declared Offering. Fires
+    per unreachable entry; passes per entry that is reached.
+    """
+    if not policy.allowances:
+        return []
+
+    reachable = {allowance_id_for_provider(o.provider_id) for o in feed.offerings}
+    reachable |= {allowance_id_for_declared(d) for d in policy.declared}
+
+    checks: list[Check] = []
+    for allowance_id in sorted(policy.allowances):
+        name = f"allowances.{allowance_id}"
+        if allowance_id in reachable:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=True,
+                    detail=f"{allowance_id!r} is reached by at least one Offering.",
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"'allowances' names {allowance_id!r}, which no Offering — "
+                        "Discovered or Declared — reaches."
+                    ),
+                    remedy=(
+                        f"check {allowance_id!r} against the Feed and against "
+                        "'declared', then correct or remove it from 'allowances'"
+                    ),
+                )
+            )
+    return checks
+
+
+# --- Headroom: `all_accounts_providers` is a static Policy fact too --------
+#
+# ticket 11 lets one codexbar provider id hold two accounts. Both ways this
+# can rot show up in Policy alone, with no live Reading needed: a marker
+# naming a provider no `sources` entry reaches, and two `sources` entries
+# sharing a `providerID` with no marker naming it (the shape ADR 0009
+# refuses -- one of the two keys then matches nothing, for a reason
+# invisible from outside).
+
+
+def _headroom_multi_account_checks(policy: Policy) -> list[Check]:
+    """Checks for ticket 11: `all_accounts_providers` against `sources`.
+
+    Both checks read Policy alone. Static, like `_headroom_membership_checks`
+    below, and for the same reason: the failure shape is visible without
+    asking codexbar anything.
+    """
+    from litellm_maintainer.headroom import provider_id_from_source
+
+    sources = policy.headroom.sources
+    all_accounts = policy.headroom.all_accounts_providers
+    if not sources and not all_accounts:
+        return []
+
+    mapped_provider_ids = {provider_id_from_source(source) for source in sources.values()}
+    checks: list[Check] = []
+
+    # Check: a provider named in `all_accounts_providers` that no source
+    # entry reaches at all -- the marker names a provider nothing maps.
+    for provider_id in sorted(all_accounts):
+        name = f"headroom.all_accounts.unreachable.{provider_id}"
+        if provider_id in mapped_provider_ids:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=True,
+                    detail=f"{provider_id!r} is reached by at least one 'headroom.sources' entry.",
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"'headroom.all_accounts_providers' names {provider_id!r}, which no "
+                        "'headroom.sources' entry reaches."
+                    ),
+                    remedy=(
+                        f"map a source to {provider_id!r} under 'headroom.sources', or remove "
+                        f"{provider_id!r} from 'headroom.all_accounts_providers'"
+                    ),
+                )
+            )
+
+    # Check: two source entries share a providerID and that provider is NOT
+    # named in `all_accounts_providers`. Without the marker, a plain call
+    # returns whichever account codexbar treats as default, so one of the
+    # two keys matches no Reading for a reason invisible from here.
+    allowance_ids_by_provider: dict[str, list[str]] = {}
+    for allowance_id, source in sources.items():
+        allowance_ids_by_provider.setdefault(provider_id_from_source(source), []).append(
+            allowance_id
+        )
+
+    for provider_id in sorted(allowance_ids_by_provider):
+        allowance_ids = sorted(allowance_ids_by_provider[provider_id])
+        if len(allowance_ids) <= 1:
+            continue
+        name = f"headroom.all_accounts.unmarked.{provider_id}"
+        if provider_id in all_accounts:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=True,
+                    detail=(
+                        f"{provider_id!r} maps {len(allowance_ids)} Allowances "
+                        f"({', '.join(allowance_ids)}) and is named in "
+                        "'headroom.all_accounts_providers'."
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"{', '.join(allowance_ids)} both declare a 'headroom.sources' entry for "
+                        f"{provider_id!r}, but 'headroom.all_accounts_providers' does not name "
+                        "it. A plain call returns one account, and one of these two keys "
+                        "matches nothing for a reason invisible from here."
+                    ),
+                    remedy=f"add {provider_id!r} to 'headroom.all_accounts_providers'",
+                )
+            )
+
+    return checks
+
+
+# --- Headroom: a member is a static Policy+Feed fact, no codexbar needed ---
+#
+# ticket 10 lets `headroom.sources.<id>.members` name which Health Keys draw
+# on each declared slot. Every way this can rot is visible from Policy and
+# the Feed alone -- an admitted Offering nobody assigned, a slot with no
+# members, or a member naming no known Health Key -- so these three checks
+# take no live codexbar Reading at all, unlike `_headroom_mapping_checks`
+# above. See CONTEXT.md, "Sub-allowance" and "Health Key".
+
+
+def _headroom_membership_checks(policy: Policy, feed: Feed) -> list[Check]:
+    """Checks for ticket 10: an unclaimed admitted Health Key, a declared
+    Sub-allowance with no members, and a member naming no known Health Key.
+
+    Only an Allowance naming at least one slot in
+    `headroom.sources.<id>.windows` gets any of these three: an Allowance
+    mapped through a plain string, or through a mapping naming no
+    `windows`, has no Sub-allowance to misconfigure.
+    """
+    from litellm_maintainer.prober import _discovered_admitted
+
+    windows_by_allowance = policy.headroom.source_windows
+    members_by_allowance = policy.headroom.source_members
+    if not windows_by_allowance:
+        return []
+
+    admitted_discovered = set(_discovered_admitted(feed, policy))
+    admitted_by_allowance: dict[str, set[str]] = {}
+    for offering_id in admitted_discovered:
+        offering = feed.offering(offering_id)
+        if offering is None:
+            continue
+        allowance_id = allowance_id_for_provider(offering.provider_id)
+        admitted_by_allowance.setdefault(allowance_id, set()).add(offering_id)
+    for declared in policy.declared:
+        if declared.variant_of is not None:
+            # Shares its sibling's Health Key (ADR 0007); it names no
+            # separate one of its own.
+            continue
+        allowance_id = allowance_id_for_declared(declared)
+        admitted_by_allowance.setdefault(allowance_id, set()).add(declared.health_key)
+
+    checks: list[Check] = []
+
+    # Check: an admitted Health Key no Sub-allowance claims. Fires even
+    # when `members` is absent entirely -- silence must not read as "every
+    # Health Key is already assigned".
+    for allowance_id in sorted(windows_by_allowance):
+        claimed: set[str] = set()
+        for health_keys in members_by_allowance.get(allowance_id, {}).values():
+            claimed.update(health_keys)
+        # A key the operator states draws on no published window counts as
+        # accounted for. Stating it is the honest alternative to listing it
+        # under a slot that does not measure it.
+        claimed.update(policy.headroom.source_unmeasured.get(allowance_id, ()))
+        unclaimed = sorted(admitted_by_allowance.get(allowance_id, set()) - claimed)
+        name = f"headroom.member.unclaimed.{allowance_id}"
+        if unclaimed:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"{allowance_id!r} declares one or more Sub-allowance slots, "
+                        f"but 'members' claims none of: {', '.join(unclaimed)}. Nobody "
+                        "knows what these draw on."
+                    ),
+                    remedy=(
+                        f"run '{policy.headroom.command} --provider <id>', read the "
+                        f"labels, and add each Health Key to "
+                        f"'headroom.sources.{allowance_id}.members' under the slot it "
+                        "measures"
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=True,
+                    detail=f"every admitted Health Key on {allowance_id!r} is claimed.",
+                )
+            )
+
+    # Check: a declared Sub-allowance (a slot named in `windows`) with no
+    # members at all.
+    #
+    # An ABSENT slot key fails: nobody has assigned this window yet. A slot
+    # key present with an EMPTY list passes: the operator states that
+    # nothing draws on it. The two look alike and mean opposite things.
+    #
+    # Measured 2026-07-29 on the operator's Gemini free plan: its `primary`
+    # slot measures Pro, the free plan includes no Pro, and no Pro model is
+    # admitted. Dropping the slot from `windows` was the only other way to
+    # pass, and it is the wrong one -- an undeclared slot rejoins the
+    # parent's worst-of computation, and Pro reads 100% used, so the whole
+    # Allowance would report exhausted while Flash and Flash Lite sit
+    # untouched. Declaring the slot empty keeps Pro out of that computation
+    # and keeps a truthful home for a Pro model admitted later.
+    for allowance_id in sorted(windows_by_allowance):
+        declared_slot_ids = set(windows_by_allowance[allowance_id].values())
+        members = members_by_allowance.get(allowance_id, {})
+        for slot_id in sorted(declared_slot_ids):
+            name = f"headroom.member.empty.{allowance_id}.{slot_id}"
+            if slot_id in members and not members[slot_id]:
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=True,
+                        detail=(
+                            f"{allowance_id!r} declares the Sub-allowance {slot_id!r} "
+                            "with an empty member list: nothing admitted draws on it."
+                        ),
+                    )
+                )
+            elif members.get(slot_id):
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=True,
+                        detail=f"{slot_id!r} on {allowance_id!r} names at least one member.",
+                    )
+                )
+            else:
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=False,
+                        detail=(
+                            f"{allowance_id!r} declares the Sub-allowance {slot_id!r}, "
+                            "but 'members' names no Health Key for it."
+                        ),
+                        remedy=(
+                            f"run '{policy.headroom.command} --provider <id>', read the "
+                            f"labels, and add each Health Key that draws on {slot_id!r} "
+                            f"to 'headroom.sources.{allowance_id}.members.{slot_id}'"
+                        ),
+                    )
+                )
+
+    # Check: a member naming no known Health Key -- a typo, or a model the
+    # Feed dropped.
+    known_health_keys = {o.id for o in feed.offerings} | {
+        d.health_key for d in policy.declared
+    }
+    for allowance_id in sorted(members_by_allowance):
+        for slot_id, health_keys in sorted(members_by_allowance[allowance_id].items()):
+            for health_key in health_keys:
+                name = f"headroom.member.unknown.{allowance_id}.{slot_id}.{health_key}"
+                if health_key in known_health_keys:
+                    checks.append(
+                        Check(
+                            name=name,
+                            ok=True,
+                            detail=f"{health_key!r} is a known Health Key.",
+                        )
+                    )
+                else:
+                    checks.append(
+                        Check(
+                            name=name,
+                            ok=False,
+                            detail=(
+                                f"'headroom.sources.{allowance_id}.members.{slot_id}' "
+                                f"names {health_key!r}, which matches no Offering the "
+                                "Feed publishes and no Declared Offering's Alias. It "
+                                "may be a typo, or a model the Feed dropped."
+                            ),
+                            remedy=(
+                                f"check {health_key!r} against the Feed and against "
+                                "'declared', then correct or remove it from "
+                                f"'headroom.sources.{allowance_id}.members.{slot_id}'"
+                            ),
+                        )
+                    )
+
+    # Check: an `unmeasured` entry naming no known Health Key. It rots the
+    # same way a `members` entry does, and it rots more quietly: the key it
+    # names publishes nothing either way, so a typo here reads exactly like
+    # a correct line until the real key fires `member.unclaimed`.
+    for allowance_id in sorted(policy.headroom.source_unmeasured):
+        for health_key in policy.headroom.source_unmeasured[allowance_id]:
+            name = f"headroom.unmeasured.unknown.{allowance_id}.{health_key}"
+            if health_key in known_health_keys:
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=True,
+                        detail=f"{health_key!r} is a known Health Key.",
+                    )
+                )
+            else:
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=False,
+                        detail=(
+                            f"'headroom.sources.{allowance_id}.unmeasured' names "
+                            f"{health_key!r}, which matches no Offering the Feed "
+                            "publishes and no Declared Offering's Alias. It may be a "
+                            "typo, or a model the Feed dropped."
+                        ),
+                        remedy=(
+                            f"check {health_key!r} against the Feed and against "
+                            "'declared', then correct or remove it from "
+                            f"'headroom.sources.{allowance_id}.unmeasured'"
+                        ),
+                    )
+                )
+    return checks
+
+
+def _headroom_run_check(policy: Policy, run_error: str | None) -> Check | None:
+    """Check: whether the LIVE codexbar run made for the checks above
+    actually answered.
+
+    `None` when Policy declares no headroom source (the capability is
+    off, and there is nothing to check) or the run succeeded (`run_error`
+    is `None`, and `_headroom_mapping_checks` already reports what that
+    run found). A missing binary is `_headroom_binary_check`'s Check, not
+    this one -- reporting the same absence under two names would be
+    noise, not a second finding.
+
+    Before this check existed, a non-zero exit, a timeout, or output
+    codexbar's own parser could not read all made `cli._headroom_readings`
+    return `None` with no `run_error` of its own, which
+    `_headroom_mapping_checks` read exactly like "Policy declares no
+    headroom source": no Check, no failure, `doctor` exits 0. Codexbar
+    could then fail on every real invocation with nothing here to say so,
+    though this module's own note above claims "each of those already
+    produces its own Check" -- true for a missing binary, false for a
+    binary that runs and fails.
+    """
+    if not policy.headroom.sources or run_error is None:
+        return None
+    return Check(
+        name="headroom.readings",
+        ok=False,
+        detail=f"running {policy.headroom.command!r} to check the mapping failed: {run_error}",
+        remedy=(
+            f"run '{policy.headroom.command} --format json' by hand and confirm it answers "
+            "within 'headroom.timeout_seconds'"
+        ),
+    )
+
+
+def _headroom_binary_check(policy: Policy, binary_present: bool) -> Check | None:
+    """Check 3: whether Policy's `headroom.command` binary is on the PATH.
+
+    `None` when Policy declares no headroom source at all: the capability
+    is off, and silence is the correct output for it.
+    """
+    if not policy.headroom.sources:
+        return None
+    command = policy.headroom.command
+    if binary_present:
+        return Check(
+            name="headroom.binary",
+            ok=True,
+            detail=f"{command!r} is on the PATH.",
+        )
+    return Check(
+        name="headroom.binary",
+        ok=False,
+        detail=f"{command!r} is not on the PATH, so 'headroom refresh' cannot run.",
+        remedy=f"install {command!r}, or correct 'headroom.command' in Policy",
+    )
+
+
+def _headroom_interval_check(
+    policy: Policy,
+    installed_interval_seconds: int | None,
+    plist_path: str,
+) -> Check | None:
+    """Check 5: whether the installed refresh job's interval matches Policy.
+
+    `headroom refresh`'s launchd job bakes `headroom.interval_minutes`
+    into `StartInterval` at install time (`schedule.build_headroom_plist_spec`),
+    because the job has no gate of its own to re-read Policy against on
+    every tick. An operator who edits the interval and does not run
+    `headroom install` again keeps the old cadence with no symptom.
+
+    `None` when Policy declares no source at all, or the caller could not
+    read a `StartInterval` -- no job is installed, or the LaunchAgents
+    directory could not be read. Both read the same as `_tick_installed_check`
+    reads a `None` `tick_installed`: not checked, not failed.
+    """
+    if not policy.headroom.sources:
+        return None
+    if installed_interval_seconds is None:
+        return Check(
+            name="headroom.refresh_interval",
+            ok=True,
+            detail=(
+                "not checked: no headroom-refresh job is installed, or the "
+                "LaunchAgents directory could not be read."
+            ),
+        )
+    expected_seconds = policy.headroom.interval_minutes * 60
+    if installed_interval_seconds == expected_seconds:
+        return Check(
+            name="headroom.refresh_interval",
+            ok=True,
+            detail=(
+                f"the installed job at {plist_path} ticks every "
+                f"{policy.headroom.interval_minutes} minutes, matching Policy."
+            ),
+        )
+    installed_minutes = installed_interval_seconds / 60
+    return Check(
+        name="headroom.refresh_interval",
+        ok=False,
+        detail=(
+            f"the installed job at {plist_path} ticks every "
+            f"{installed_minutes:g} minutes, but Policy's "
+            f"'headroom.interval_minutes' now states "
+            f"{policy.headroom.interval_minutes}. The job bakes its interval in "
+            "at install time and does not re-read Policy on its own."
+        ),
+        remedy="run 'litellm-maintainer headroom install' again, then reload the job",
+    )
+
+
 def diagnose(
     *,
     policy: Policy,
@@ -449,6 +1139,12 @@ def diagnose(
     served_configs: dict[str, tuple[bool, bool]] | None = None,
     tick_installed: bool | None = None,
     tick_plist_path: str = "",
+    headroom_readings: tuple[CodexbarReading, ...] | None = None,
+    headroom_run_error: str | None = None,
+    headroom_binary_present: bool = False,
+    headroom_installed_interval_seconds: int | None = None,
+    headroom_plist_path: str = "",
+    headroom_stored_extra_window_ids: dict[str, frozenset[str]] | None = None,
 ) -> Diagnosis:
     """Run every check and return the `Diagnosis`.
 
@@ -482,10 +1178,50 @@ def diagnose(
        empty mapping to skip them.
     10. Whether the launchd tick is installed. Pass `None` for
         `tick_installed` when the caller could not look.
+    11. One check per declared `headroom.sources` entry, for whether it
+        matches exactly one Reading in `headroom_readings` -- a LIVE
+        codexbar document the caller reads fresh for this diagnosis, never
+        Headroom State on disk (see the module note above
+        `_headroom_mapping_checks`). Pass `None` to skip these: Policy
+        declares no source, the binary is missing, or the run failed.
+    12. One check per slot named in a `headroom.sources.<id>.windows`
+        mapping (ticket 09), for whether `headroom_readings` still
+        publishes that slot at all.
+    13. Whether the live codexbar run made for checks 11 and 12 succeeded
+        at all (`headroom_run_error`; `None` on success). A Policy
+        declaring a source whose run raised -- a non-zero exit, a timeout,
+        unparsable output -- gets its own failed Check here,
+        `headroom.readings`, distinct from a missing binary (check 15)
+        and from "the capability is off".
+    14. Whether Policy's `headroom.command` binary is on the PATH
+        (`headroom_binary_present`).
+    15. Whether the installed headroom-refresh job's `StartInterval`
+        matches Policy's `headroom.interval_minutes`
+        (`headroom_installed_interval_seconds`). Pass `None` when no job
+        is installed, or the caller could not read the LaunchAgents
+        directory.
+    16. Three checks per Allowance naming a Sub-allowance slot (ticket
+        10): an admitted Health Key no `members` entry claims, a declared
+        slot with no members at all, and a member naming no known Health
+        Key. Static -- Policy and the Feed alone, no live codexbar
+        Reading -- so these run even when `headroom_readings` is `None`.
+    17. Two checks for `headroom.all_accounts_providers` (ticket 11): a
+        marker naming a provider no `sources` entry reaches, and two
+        `sources` entries sharing a `providerID` with no marker naming
+        it. Static, like check 16.
+    18. One check per `allowances` entry, for whether its `allowance_id`
+        is reached by at least one Offering, Discovered or Declared.
+        Static, like checks 16 and 17.
 
     Checks 9 and 10 cover the two ways this system can be fully
     configured and still do nothing: no writer for the Journal, and no
-    process that reads it.
+    process that reads it. Checks 11 through 16 cover the ways the
+    Headroom mapping can rot silently: every part of that capability
+    degrades to the same symptom, no Headroom, which reads exactly like
+    "this Allowance was never mapped" (headroom spec, and CONTEXT.md,
+    "Headroom"). A Policy naming no `headroom` source produces none of
+    checks 11-16, at all: silence is the correct output for a capability
+    that is switched off.
 
     Every failed check carries a non-`None` `remedy`.
     """
@@ -500,6 +1236,23 @@ def diagnose(
     checks.extend(_litellm_patch_checks(litellm_patches))
     checks.extend(_journal_callback_checks(served_configs or {}))
     checks.append(_tick_installed_check(tick_installed, tick_plist_path))
+    checks.extend(
+        _headroom_mapping_checks(policy, headroom_readings, headroom_stored_extra_window_ids)
+    )
+    run_check = _headroom_run_check(policy, headroom_run_error)
+    if run_check is not None:
+        checks.append(run_check)
+    binary_check = _headroom_binary_check(policy, headroom_binary_present)
+    if binary_check is not None:
+        checks.append(binary_check)
+    interval_check = _headroom_interval_check(
+        policy, headroom_installed_interval_seconds, headroom_plist_path
+    )
+    if interval_check is not None:
+        checks.append(interval_check)
+    checks.extend(_headroom_membership_checks(policy, feed))
+    checks.extend(_headroom_multi_account_checks(policy))
+    checks.extend(_allowances_checks(policy, feed))
     return Diagnosis(checks=tuple(checks))
 
 

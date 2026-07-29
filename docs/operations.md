@@ -81,6 +81,195 @@ litellm-maintainer probe --feed $LITELLM_MAINTAINER_HOME/feed.json --policy $LIT
 
 Add `--provider <provider-id>` to force only one provider.
 
+## Map an Allowance to a Headroom source
+
+No Headroom appears until you state the mapping. The tool infers none of
+it. Do this once per Allowance.
+
+**Verify the source against the provider's own dashboard first.** Nothing
+here can catch a source that was wrong from the start.
+
+1.  List what the source measures. Run `codexbar --format json`.
+2.  Read `providerID` and `accountEmail` on each entry. The source key is
+    `codexbar:<providerID>/<accountEmail>`. Some providers publish no
+    `accountEmail`; their key ends at the slash.
+3.  Read the same provider's slot labels. Run `codexbar --provider <id>`.
+    The JSON never labels the three slots; the text output does.
+4.  Decide the shape from those labels. `Session`, `5-hour`, `Weekly` and
+    `Monthly` name nested time windows, so a plain string is correct.
+    `Pro` and `Flash` name models, so state a `windows` mapping instead.
+5.  Find the Allowance id. Run
+    `litellm-maintainer entitlements --json | jq -r '.entitlements[].allowance_id'`.
+6.  Open the provider's dashboard. Compare its figure against the
+    source's. Do not continue while the two disagree, unless you
+    establish which is right.
+7.  Write the entry under `headroom.sources` in your Policy, keyed on the
+    Allowance id. Copy the shapes from `policy.example.yaml`.
+8.  State the Tier under `allowances`, on the same key.
+9.  Check the mapping. Run
+    `litellm-maintainer doctor --policy $LITELLM_MAINTAINER_HOME/policy.yaml --env <env file>`
+    and read every `headroom.*` check.
+10. Take a first Reading. Run
+    `litellm-maintainer headroom refresh --policy $LITELLM_MAINTAINER_HOME/policy.yaml --env <env file>`.
+11. Read the result back with `litellm-maintainer entitlements --json`.
+
+A provider that caps one model inside a wider window needs a `members`
+entry too. Claude's Fable window is that case. Read the `members` comments
+in `policy.example.yaml` before you write one.
+
+## Install the headroom-refresh job
+
+You mapped an Allowance to a codexbar source in `headroom.sources`, and
+you want Headroom State to stay current on its own.
+
+```
+litellm-maintainer headroom install --policy $LITELLM_MAINTAINER_HOME/policy.yaml --target-dir ~/Library/LaunchAgents
+```
+
+This writes a SECOND launchd job, separate from the scheduled tick. It
+runs `headroom refresh` on Policy's `headroom.interval_minutes`, 15
+minutes by default. It never runs `run`, and it never blocks the tick
+or the Observation Journal watcher: `headroom refresh` takes Headroom
+State's own lock, never the maintainer lock.
+
+The command prints the file it wrote and a `launchctl` command. Run
+that command yourself to register the job:
+
+```
+launchctl load -w ~/Library/LaunchAgents/no.tallmaker.litellm-maintainer.headroom-refresh.plist
+```
+
+Pass `--env` with the absolute path to your credential file. Without
+it, codexbar may resolve no credential, since launchd runs a job from
+`/`.
+
+When `headroom.sources` is empty, `install` writes no job. If a job
+from an earlier Policy is still on disk, it says so and names the file,
+rather than leaving an orphaned job unmentioned.
+
+Verify the job runs by reading Headroom State's own timestamp after a
+few intervals:
+
+```
+cat $LITELLM_MAINTAINER_HOME/state/headroom.json
+```
+
+`read_at` on each record should advance between reads, with no command
+run by hand.
+
+To remove the job:
+
+```
+litellm-maintainer headroom uninstall --target-dir ~/Library/LaunchAgents
+```
+
+This prints the `launchctl unload` command first, then removes the
+plist file. Run the printed command yourself; `uninstall` never calls
+`launchctl`.
+
+## Fix a rotted Headroom mapping
+
+`doctor` failed a `headroom.*` check, or `guidance`/`entitlements` printed
+a warning that a mapped Allowance's Headroom stopped refreshing.
+
+```
+litellm-maintainer doctor --policy $LITELLM_MAINTAINER_HOME/policy.yaml --env .env.local
+```
+
+Always pass `--env`. Without it every credential reports missing, and
+the real findings hide among the false ones.
+
+Read the failing check's `remedy` line. It names the exact fix:
+
+- `headroom.mapped.<allowance_id>` FAILED, "matches no Reading": codexbar
+  renamed the provider or the account logged out. Run
+  `codexbar --format json` by hand, read the identity it states now, and
+  correct `headroom.sources.<allowance_id>` in Policy.
+- `headroom.mapped.<allowance_id>` FAILED, "matches N Readings": a second
+  account appeared and the key no longer discriminates it from the
+  first. Name the account explicitly:
+  `headroom.sources.<allowance_id>: "codexbar:<providerID>/<accountEmail>"`.
+- `headroom.binary` FAILED: install the binary named in
+  `headroom.command`, or correct that field.
+- `headroom.window.<allowance_id>.<slot>` FAILED: codexbar stopped
+  publishing a slot named in `headroom.sources.<allowance_id>.windows`.
+  Run `codexbar --provider <id> --format json`, confirm the slot still
+  exists, and correct the mapping.
+- `headroom.member.unclaimed.<allowance_id>` FAILED: an admitted Health
+  Key on this Allowance answers, but no `members` entry claims it. Run
+  `codexbar --provider <id>`, read the labels, and add the Health Key to
+  `headroom.sources.<allowance_id>.members` under the slot it measures.
+- `headroom.member.empty.<allowance_id>.<slot>` FAILED: a declared slot
+  names no Health Key at all. Add one under
+  `headroom.sources.<allowance_id>.members.<slot>`.
+- `headroom.member.unknown.<allowance_id>.<slot>.<health_key>` FAILED: the
+  named Health Key matches no Offering the Feed publishes and no Declared
+  Offering's Alias — a typo, or a model the Feed dropped. Correct or
+  remove it.
+- `headroom.all_accounts.unreachable.<provider_id>` FAILED:
+  `headroom.all_accounts_providers` names a provider no `headroom.sources`
+  entry reaches. Map a source to it, or remove it from
+  `all_accounts_providers`.
+- `headroom.all_accounts.unmarked.<provider_id>` FAILED: two
+  `headroom.sources` entries share a `providerID`, and that provider is
+  not named in `all_accounts_providers`. Add it — see "Map a provider
+  with two accounts" below.
+- `headroom.refresh_interval` FAILED: you edited
+  `headroom.interval_minutes` and did not re-install the job. Run:
+
+```
+litellm-maintainer headroom install --policy $LITELLM_MAINTAINER_HOME/policy.yaml --target-dir ~/Library/LaunchAgents
+```
+
+Then reload the job with the `launchctl` command `install` prints.
+
+A `guidance` or `entitlements` warning naming a stale Headroom, with no
+matching `doctor` failure, points at the refresh job itself rather than
+the mapping: check that `no.tallmaker.litellm-maintainer.headroom-refresh`
+is loaded (`launchctl list | grep headroom-refresh`), and read
+`state/headroom-refresh.err.log` for what it last reported.
+
+A warning naming an allowance that has "never been refreshed" is
+ordinary right after you first declare it: give the job one interval to
+run, then check again.
+
+## Map a provider with two accounts
+
+You hold two subscriptions with one codexbar provider — two ChatGPT
+seats are the operator's own case. `codexbar --provider codex` alone
+returns one Reading, so `headroom.sources` cannot join the second
+account to its Allowance.
+
+Find each account's id:
+
+```
+codexbar --provider codex --all-accounts --format json
+```
+
+Read `identity.accountEmail` in each entry. That is the value that goes
+after the slash in `headroom.sources`.
+
+State the provider once, in `all_accounts_providers`, and map each
+account under its own Allowance:
+
+```yaml
+headroom:
+  all_accounts_providers: ["codex"]
+  sources:
+    "credential:LITELLM_CHATGPT_SEAT1_WORKER_KEY": "codexbar:codex/one@example.com"
+    "credential:LITELLM_CHATGPT_SEAT2_WORKER_KEY": "codexbar:codex/two@example.com"
+```
+
+Name the provider id once. Two `sources` entries billed to it would
+otherwise carry the same flag twice, with nothing to say which copy is
+authoritative.
+
+Never add a provider to `all_accounts_providers` to find out whether it
+has two accounts. State it only once you have read two accounts back
+from the command above. A plain call for a provider with one account
+mapped there costs one extra `--all-accounts` call every refresh for no
+reason.
+
 ## Read status
 
 You want to see what the Generated Config currently offers, and why

@@ -667,3 +667,273 @@ Fail-open is what kept this from being serious. All 36 entries were
 `inconclusive`, so none of them changed Health State (ADR 0008). Under
 `classify`'s fail-closed default the first tick would have Excluded 36
 Aliases.
+
+## A rotted Headroom mapping looks exactly like an unmapped Allowance
+
+Every part of the Headroom capability degrades to one symptom: no
+Headroom. `guidance` and `entitlements` publish `headroom: null` for an
+Allowance nobody mapped, and for one whose mapping just broke. The two
+states read the same, and most Allowances here are the first kind. A
+break is invisible unless something names it.
+
+`doctor` names it, in five separate checks:
+
+1. A declared `headroom.sources` entry that matches no Reading codexbar
+   publishes right now. codexbar renamed a provider, or the account
+   logged out.
+2. A declared source that matches SEVERAL Readings. The key stopped
+   discriminating one account from another — the exact failure ADR 0009
+   and the headroom spec's decision 4 refuse to paper over.
+3. Policy's `headroom.command` binary is not on the PATH.
+4. A declared slot (`headroom.sources.<id>.windows`) the Reading no
+   longer publishes. Measured 2026-07-28: codexbar's own shape moved
+   inside one capture session. At 18:48Z the Claude Reading carried an
+   extra window, `claude-weekly-scoped-all-model`, at 82%, beside
+   `claude-weekly-scoped-fable` at 59%. At 20:52Z it carried only the
+   fable window; the all-model figure had moved into `secondary`. A
+   declared slot can stop being published with no other symptom at all.
+   Three more checks (ticket 10) name a `members` mapping gone stale: an
+   admitted Health Key no member claims, a declared slot with no members,
+   and a member naming no known Health Key. All three read from Policy
+   and the Feed alone, so they fire with no live codexbar Reading at all.
+5. An installed refresh job whose `StartInterval` no longer matches
+   Policy's `headroom.interval_minutes`. The job bakes its interval into
+   the plist at install time, because it has no gate of its own to
+   re-read Policy against on every tick (unlike the scheduled tick, whose
+   `due` reads Policy fresh every run). An operator who edits the
+   interval and does not run `headroom install` again keeps the old
+   cadence, silently, forever.
+
+Checks 1, 2 and 4 need a LIVE reading from codexbar, not Headroom State
+on disk. `headroom refresh` keeps a stale Reading under its Allowance
+FOREVER once one match ever succeeded — a provider that starts erroring,
+or that codexbar renamed, never removes its old record, so the file on
+disk cannot tell "still matching" from "matched once, months ago". Only
+asking codexbar again can say a mapping stopped working right now. This
+is the one case `doctor` makes a second network call for, beside the
+proxy check it has always made; it makes this one only when Policy
+declares a `headroom` source at all.
+
+Two failures must never be confused with each other, and both `doctor`
+and the `warnings` array on `guidance`/`entitlements` keep them apart.
+A window past its own `resets_at` is VOID: the quota refilled, the
+figure describes a period that ended, and this is normal, self-correcting
+behaviour that needs no warning at all. A Reading whose OWN copy time
+(`read_at`, ours, never codexbar's `updatedAt`) has not moved in several
+refresh intervals is STALE: the refresh job stopped, or codexbar has
+been erroring for this provider on every run since. Reporting the first
+as the second trains an operator to ignore a real warning; reporting the
+second as the first hides a dead job behind "the quota must have
+refilled".
+
+A machine that declares no `headroom.sources` at all raises none of this:
+no finding, no warning, no extra network call. Silence is the correct
+state for a capability that is switched off.
+
+## codexbar's three window slots do not mean one thing
+
+`primary`, `secondary` and `tertiary` carry a different KIND per provider.
+`codexbar` documents no meaning for them, and the JSON never labels them.
+The text output does. Run `codexbar --provider <id>` and read the labels.
+
+Measured 2026-07-29:
+
+```
+claude      Session / Weekly              nested time windows
+clinepass   5-hour / Weekly / Monthly     nested time windows
+opencodego  5-hour / Weekly / Monthly     nested time windows
+gemini      Pro / Flash / Flash Lite      one quota per MODEL
+```
+
+A Binding Window is the worst live window, because nested time windows all
+constrain the same Allowance at once: a spent weekly window binds however
+fresh the 5-hour one reads. That rule is correct for the first three.
+
+It is wrong for the fourth. Gemini's slots are three models, and one says
+nothing about the next. On the free plan Pro reads `usedPercent: 100`,
+because that plan includes no Pro at all, while Flash and Flash Lite read
+0. Bind on the worst and the whole Allowance reports fully drawn while two
+of its three models are free. With `headroom.demote_at_full` set, every
+Gemini Route then stops being recommended.
+
+That is the ClinePass trap inverted. ClinePass reads 0% on two windows and
+100% on a third, so a reader that picks one slot reports free capacity that
+will refuse. Gemini reads 100% on one slot of three, so a reader that takes
+the worst reports a drained Allowance that answers. Both publish a number
+the operator cannot act on.
+
+`usedPercent` is not the problem. It counts what was spent, and it counts
+it correctly: Pro at "0% left" is `usedPercent: 100`. What differs is what
+the slot is a quota OF.
+
+**Read the text labels before mapping a provider.** Two tells mark the
+per-model shape: the labels name models rather than periods, and every
+slot states the same `windowMinutes` — Gemini stated 1440 three times,
+where ClinePass states 300, 10080 and 43200.
+
+A per-model quota is a Sub-allowance in this project's language. Since
+2026-07-29, Policy can name one of these three slots directly:
+
+```yaml
+"provider:gemini":
+  source: "codexbar:gemini/operator@example.com"
+  windows:
+    primary: "gemini-pro"
+    secondary: "gemini-flash"
+    tertiary: "gemini-flash-lite"
+  members:
+    "gemini-flash": ["gemini:gemini-3-flash-preview", "gemini:gemini-3.5-flash"]
+```
+
+A slot named this way leaves the worst-of computation above. `members`
+says which Health Key draws on it — a Feed Offering's own id, or a
+Declared Offering's Alias, matched EXACTLY, never as a glob, a prefix or
+a regular expression: `gemini-3*-flash*`, written for Flash, also
+matches `gemini-3.1-flash-lite` (measured 2026-07-29). Only a Route whose
+Health Key `members` lists binds on the slot; a slot left unnamed in
+`windows` stays a parent window and keeps binding every Route, exactly as
+before. Where every slot is named, the Allowance publishes no Headroom of
+its own — correct, since nothing then caps it as a whole.
+
+Two shapes need a word each, and both come from the same measurement: the
+operator's own free Gemini plan, mapped 2026-07-29.
+
+**A slot nobody draws on keeps its entry, with an empty list.** The free
+plan includes no Pro, so no Pro model is admitted, and `primary` reads
+100% used. An absent slot key and an empty list mean opposite things:
+absent says "nobody has assigned this yet" and fails
+`headroom.member.empty`; an empty list says "nothing admitted draws on it"
+and passes. Do not drop the slot from `windows` to make the check pass. An
+undeclared slot rejoins the parent's worst-of computation, so the whole
+Allowance would report exhausted while Flash and Flash Lite sit untouched.
+
+**A Health Key that draws on no published window goes in `unmeasured`.**
+The same account serves Gemma, and codexbar publishes no window for it.
+Leaving the key out fails `headroom.member.unclaimed`, which is right to
+fire — an unassigned key is normally a gap. Listing it under a slot states
+something false. So state it:
+
+```yaml
+  unmeasured:
+    - "gemini:gemma-4-26b-a4b-it"
+    - "gemini:gemma-4-31b-it"
+```
+
+Every Route on such a key reads `headroom: null` either way. The list is
+how the operator says the silence is deliberate, and `doctor` reports an
+entry naming no known Health Key.
+
+Since 2026-07-29 (ticket 10) `members` reaches a Feed provider's own
+Offerings, not only a Declared Offering: `gemini` running `mode: all`
+from the Feed can now claim a slot the same way a hand-declared Offering
+always could, keyed by its own Offering id. `policy.example.yaml` still
+maps Gemini through three Declared Offerings, because a public example
+needs no live Feed credential; the mechanism is the same either way.
+
+## Verify a source against the provider's own dashboard before you map it
+
+`doctor` reports a mapping that broke. Nothing reports a source that was
+wrong all along. Check each provider by hand, once, before you map it, and
+compare a drawn Allowance against an untouched one.
+
+Measured 2026-07-29 against the operator's own dashboards:
+
+```
+claude       89% weekly, 19% 5-hour, 61% fable    exact
+clinepass    100% monthly, 0% on two others       exact
+codex        0% used                              exact
+codex        reset time                           SYNTHESISED
+opencodego   0% weekly                            WRONG: the dashboard read 43%
+gemini       Pro / Flash / Flash Lite             a shape the dashboard does not show
+```
+
+**A source reading `(local)` is worth confirming, never assuming wrong.**
+`codexbar --provider opencodego` states `(local)` as its source, so it
+reports what the CLI on this machine recorded rather than what the server
+counts. Its weekly figure read 0% against a dashboard read minutes earlier
+at 43%, and the provider was unmapped on that evidence. The operator then
+checked, and codexbar was right. It is mapped again.
+
+Two lessons, and the second matters more. A local source is worth
+confirming before you trust it. And one disagreement is not proof: read
+both again, at the same moment, before you act on the difference.
+
+**Codex states a reset it computes.** `resetsAt` reads exactly
+`updatedAt` plus the window, recomputed on every call, so it moves 15
+minutes further out on each refresh and never arrives. The dashboard
+stated 12:12 where codexbar stated 10:16Z. The USED figure is correct;
+the reset is not. Read `resets_at` from a provider that states a real one
+— Claude states `Jul 30 18:59Z` and the dashboard agrees to the minute.
+
+**Gemini's slots are not the dashboard's windows.** The dashboard states a
+5-hour window and a weekly window, both 0%. codexbar states three
+per-model figures instead, and its Pro figure of 100% corresponds to
+nothing the dashboard shows: the free plan grants no Pro at all. The Flash
+figures do agree with the dashboard's 0%, so a Flash Route reads
+correctly. Nothing captures the aggregate windows the dashboard shows,
+because codexbar does not publish them for this provider.
+
+**A Headroom states what is spent. It never states how fast.** The
+operator's `claude-fable-5` may draw at most half the Claude weekly
+allowance, and it draws faster per token than its siblings. Measured
+2026-07-29: the weekly window read 89% and fable's own window read 61%, so
+every Claude Route bound at 89% and fable looked no worse than the rest.
+Reading that as "fable is as safe as the others" is wrong, and no figure
+here can say so. Price the output, not the Headroom.
+
+## A stale Tier reads exactly like a current one
+
+`policy.allowances.<id>.tier` states the Tier an Allowance bills under
+(CONTEXT.md, "Tier"). It is the operator's own word, typed once, and
+nothing in this project reads it back against anything live.
+
+The hazard is the same standing one the `members` mapping carries: a
+fact the operator states once and the world can change underneath.
+Move a Claude Allowance from Tier `claude-max-5x` to Tier `claude-max-1x`,
+forget to edit `allowances`, and every Headroom for that Allowance keeps
+reporting a share of the Tier it no longer holds. A Reading of 50% used
+against `claude-max-5x` is five times the work of 50% against
+`claude-max-1x`, and the figure alone cannot tell you which Tier you are
+looking at.
+
+`doctor` reports only what it can see: an `allowances` entry naming an
+`allowance_id` no Offering reaches (a typo, or a provider removed from
+Policy). It cannot check whether the STRING still names the right Tier,
+because nothing this project calls states a Tier a caller could compare
+it against — the same reason `codexbar`'s own `loginMethod` field cannot
+stand in for one (see the ticket that added this field: `"6"` for
+Claude, `"team"` for Codex, `"Free"` for Gemini, `"API key"` for
+ClinePass — none of those names a Tier).
+
+Re-check `allowances` by hand after every Tier change on every mapped
+credential. Nothing here will ever remind you.
+
+## codexbar drops an extra window between calls, and restores it
+
+An `extraRateWindows` entry is not stable across consecutive calls.
+
+Measured 2026-07-29 on the operator's Claude Allowance:
+`claude-weekly-scoped-fable` was present, absent, then present again
+across three `codexbar --format json` calls about one minute apart. No
+Policy changed. No vendor release landed. Repeating the call with
+`--provider claude` alone reproduced both answers.
+
+Two things follow, and both are already handled:
+
+- **`headroom refresh` writes what it read.** A Reading taken during a
+  drop holds no extra window, so every Offering that draws on it reports
+  no Headroom until the next Reading catches the window again. It reports
+  no Headroom; it never reports free capacity.
+- **`doctor` does not fail a `members` key on the flap.**
+  `headroom.member.unreachable.<id>.<key>` passes when the live Reading
+  omits a key and Headroom State holds a Reading that publishes it, and
+  its detail says so. It still fails when neither publishes the key,
+  which is the real rot this check exists to catch.
+
+Do not correct a `members` line because one call disagreed with it. Run
+the command again first.
+
+A related earlier measurement, on 2026-07-28: codexbar published
+`claude-weekly-scoped-all-model` at 18:48Z and had dropped it by 20:52Z.
+That looked like a vendor removing a window. Read against the 2026-07-29
+measurement, it is more likely the same flap.

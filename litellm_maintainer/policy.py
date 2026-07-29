@@ -49,12 +49,17 @@ TOP_LEVEL_KEYS = {
     "proxy_settings",
     "feed",
     "client_facing_variants",
+    "headroom",
+    "allowances",
 }
 CLIENT_FACING_VARIANT_KEYS = {
     "suffix",
     "minimum_context_tokens",
     "operator_stated",
 }
+# The one key an `allowances.<allowance_id>` entry may carry. See
+# `AllowanceInfo`.
+ALLOWANCE_ENTRY_KEYS = {"tier"}
 
 # `translation_overrides` and `proxy_settings` are optional. Neither is
 # the norm: leave `translation_overrides` out of a Policy that needs no
@@ -69,6 +74,8 @@ REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {
     "proxy_settings",
     "feed",
     "client_facing_variants",
+    "headroom",
+    "allowances",
 }
 
 PROVIDER_RULE_KEYS = {
@@ -132,6 +139,39 @@ DECLARED_PRICING_KEYS = {"input_usd_per_1m_tokens", "output_usd_per_1m_tokens"}
 PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
 SCHEDULE_KEYS = {"enabled", "interval_minutes", "require_proxy", "maximum_staleness_hours"}
 SAFETY_KEYS = {"maximum_removal_share", "snapshot_count"}
+HEADROOM_KEYS = {
+    "command",
+    "interval_minutes",
+    "sources",
+    "demote_at_full",
+    "timeout_seconds",
+    "all_accounts_providers",
+}
+# The three keys a `headroom.sources` entry may carry when it is written as a
+# mapping instead of a plain string. `source` is required. `windows` is
+# optional and, when present, names what each of codexbar's three slots
+# measures. `members` is optional and, when present, names which Health Keys
+# draw on each declared slot. See `Headroom`, `_parse_headroom_windows` and
+# `_parse_headroom_members`.
+HEADROOM_SOURCE_ENTRY_KEYS = {"source", "windows", "members", "unmeasured"}
+# The only three slot names a `windows` mapping may use. They are codexbar's
+# own `primary`/`secondary`/`tertiary` fields, never an operator's own name
+# for one.
+HEADROOM_WINDOW_SLOTS = ("primary", "secondary", "tertiary")
+DEFAULT_HEADROOM_COMMAND = "codexbar"
+DEFAULT_HEADROOM_INTERVAL_MINUTES = 15
+# Measured 2026-07-28: codexbar took 21-31 seconds for every provider it
+# knows, 24 seconds for four mapped providers. 40 leaves room for a fifth or
+# sixth mapped provider before a refresh times out on its own margin.
+DEFAULT_HEADROOM_TIMEOUT_SECONDS = 40.0
+
+# The Allowance id namespaces a `headroom.sources` key must start with.
+# `litellm_maintainer.entitlements` defines the same four prefixes as
+# `ALLOWANCE_PROVIDER`, `ALLOWANCE_POOL`, `ALLOWANCE_CREDENTIAL` and
+# `ALLOWANCE_ALIAS`. That module imports this one, so this one cannot
+# import it back; the strings are duplicated here rather than shared,
+# and a change to either set needs to change both.
+_ALLOWANCE_ID_PREFIXES = ("provider:", "pool:", "credential:", "alias:")
 QUALITY_KEYS = {"minimum_coding_score"}
 
 
@@ -180,6 +220,24 @@ def _reject_unknown_keys(raw: dict, allowed: set[str], prefix: str) -> None:
     if unknown:
         bad = sorted(unknown)[0]
         raise PolicyError(f"'{prefix}.{bad}' is not a recognised key")
+
+
+def _require_allowance_id(allowance_id: Any, key: str) -> str:
+    """Validate one Allowance id key, shared by `headroom.sources` and
+    `allowances`.
+
+    An Allowance id names one of the four namespaces CONTEXT.md's
+    "Allowance" entry states: `provider:`, `pool:`, `credential:` or
+    `alias:`. Both blocks key on the same string, so both refuse the same
+    malformed key rather than each inventing its own rule.
+    """
+    allowance_id = _require_str(allowance_id, key)
+    if not allowance_id.startswith(_ALLOWANCE_ID_PREFIXES):
+        raise PolicyError(
+            f"'{key}' is not a well-formed Allowance id; it must start with one of "
+            f"{list(_ALLOWANCE_ID_PREFIXES)}"
+        )
+    return allowance_id
 
 
 @dataclass(frozen=True)
@@ -537,6 +595,202 @@ class ClientFacingVariants:
 
 
 @dataclass(frozen=True)
+class Headroom:
+    """Which Allowance each codexbar Reading belongs to, and how to ask.
+
+    `headroom refresh` reads codexbar and writes one Reading per key in
+    `sources`. Nothing infers the join: an Allowance does not always
+    carry a Policy block of its own (`pool:claude-subscription` names a
+    pool across several Declared Offerings; `credential:GDM_API_KEY`
+    names none at all), so `sources` is its own top-level map, keyed on
+    the WHOLE Allowance id string, exactly as `entitlements` reports it.
+
+    Measured 2026-07-28: matching by name instead would send the
+    ClinePass Reading to `provider:cline-pass`, which holds 0 Offerings
+    in scope, while the real Allowance that serves ClinePass models,
+    `provider:cline`, holds 8 answering. The inferred join reports a
+    fully drawn Allowance as unmeasured and an empty one as drained.
+    ADR 0012 already forbids inferring an Allowance; this is that rule
+    applied to a second key. See CONTEXT.md, "Headroom", and the
+    headroom spec, decision 3.
+
+    Each value reads `codexbar:<providerID>/<accountEmail>`, matched
+    against the WHOLE identity string codexbar publishes for one entry
+    (`CodexbarReading.source_key`). Never parse inside it. A provider
+    that publishes no account email states an empty one — the trailing
+    slash stays, so `"codexbar:opencodego/"` never collides with an
+    account that starts publishing an email later.
+
+    A `sources` entry may instead be a mapping, `{"source": ..., "windows":
+    {...}}`, for a provider whose three slots hold one quota per MODEL
+    rather than nested time windows. `source` reads exactly as the plain
+    string form does. `windows` names what `primary`, `secondary` and
+    `tertiary` measure, mapping each named slot to an operator-chosen
+    Sub-allowance id — never codexbar's own id, since codexbar labels these
+    three slots only in its text output, never in the JSON.
+
+    A slot NOT named in `windows` stays a parent window and keeps binding
+    every Route on the Allowance, exactly as it always has. A slot that IS
+    named leaves the parent computation, and binds only the Route whose
+    Health Key `members` lists under it. Where every slot is named, the
+    Allowance publishes no Headroom of its own — `headroom.binding_window`
+    then returns `None`, correctly: nothing caps the Allowance as a whole.
+    See `docs/gotchas.md`, "codexbar's three window slots do not mean one
+    thing", and ADR 0012.
+
+    The same mapping may also carry `members`: which Health Keys draw on
+    each declared slot, keyed by the slot id `windows` names (ticket 10).
+    A member is a Health Key — a Feed Offering's own id, or a Declared
+    Offering's Alias — matched EXACTLY, never as a glob, a prefix or a
+    regular expression. Measured 2026-07-29: the pattern
+    `gemini-3*-flash*`, written for Flash, also matches
+    `gemini-3.1-flash-lite`, so a Route for Flash Lite would silently
+    borrow Flash's own figure.
+
+    Ticket 09 could only attach a slot id to a Declared Offering, through
+    the field it named `sub_allowance_window`. That field is retired: it
+    resolved no Discovered Offering at all, so a per-model provider the
+    Feed itself publishes — Gemini running `mode: all`, the measured case
+    — got the safe half of ticket 09 (its Allowance stopped reporting
+    drained) and not the useful half (no Route reported a figure). Naming
+    a member here reaches BOTH kinds of Offering, because the Health Key is
+    already the one name this system records either kind under
+    (CONTEXT.md, "Health Key").
+
+    A slot `members` never mentions, or a `members` map absent entirely,
+    still leaves that slot named in `windows` and out of the parent
+    computation — a Sub-allowance with nobody assigned yet, not a parent
+    window again. `doctor` reports the gap either way (ticket 10).
+
+    Gemini is the measured case: its free plan reports its `Pro` slot
+    100% spent while `Flash` and `Flash Lite` report 0, because the plan
+    excludes Pro rather than because the account is out of headroom. See
+    `policy.example.yaml`.
+
+    Codex names two ChatGPT seats through `all_accounts_providers`
+    instead of staying unmapped (ticket 11). `codexbar --provider codex`
+    alone returns one Reading, and Policy holds two seats with their own
+    credentials, so a single call could never name which seat it
+    measured (ADR 0009). Measured 2026-07-29: `codexbar --provider codex
+    --all-accounts --format json` returns BOTH accounts, and they carry
+    the same `providerID` and differ only by `accountEmail` — so the
+    ordinary join key here, `codexbar:<providerID>/<accountEmail>`,
+    already discriminates them once both reach the same document.
+
+    `command` names the binary `headroom refresh` runs, defaulting to
+    `codexbar`. It exists so a test can point it at a fixture script;
+    codexbar itself is a Homebrew binary, and this project adds no
+    packaging extra for it. `interval_minutes` is read by the scheduled
+    refresh job, not by this command, and defaults to 15: an hourly
+    interval is too coarse for Claude's 300-minute window, and under 5
+    minutes re-copies a figure that has not moved.
+
+    An empty `sources` map turns the whole capability off: `headroom
+    refresh` then does nothing and says so.
+
+    `demote_at_full` turns a Reading of 100% into a demotion:
+    `guidance` stops calling that Route `recommendable`. It defaults to
+    `False`, and stays `False` on this operator's Policy until the
+    Readings prove themselves over real weeks (headroom spec, decision
+    15; ticket 08).
+
+    Four things stand behind this flag, and none had run in anger when
+    it was written: codexbar's own semantics at the 100% boundary, the
+    hand-written `sources` mapping above, the expiry rule in
+    `headroom.window_is_void`, and the Sub-allowance join in
+    `route_binding_window`. Any one of them wrong turns the flag against
+    the operator's own main agent: `pool:claude-subscription` is the
+    first Route it can demote, because it is the first Allowance mapped
+    at all. Flip it only after watching real Readings reach 100%, void
+    themselves at reset with no help, and a Sub-allowance behave as
+    decision 12 predicts.
+
+    `timeout_seconds` bounds one `headroom.command` invocation, defaulting
+    to `DEFAULT_HEADROOM_TIMEOUT_SECONDS` (40). Measured 2026-07-28: 24
+    seconds for four mapped providers, 21-31 seconds for every provider
+    codexbar knows. A fifth or sixth mapped provider can plausibly cross
+    40 seconds, after which every refresh times out and the capability
+    goes stale for good, so the operator states this in Policy instead
+    of a code constant nobody reading Policy would find.
+    """
+
+    command: str = DEFAULT_HEADROOM_COMMAND
+    interval_minutes: int = DEFAULT_HEADROOM_INTERVAL_MINUTES
+    sources: dict[str, str] = field(default_factory=dict)
+    demote_at_full: bool = False
+    timeout_seconds: float = DEFAULT_HEADROOM_TIMEOUT_SECONDS
+    # The codexbar provider ids that hold more than one account. `headroom
+    # refresh` gives each one its own `--all-accounts` call, instead of
+    # riding the batched call every other mapped provider shares (ticket
+    # 11). codexbar's own `--help` states "Account selection requires a
+    # single provider", so a multi-account provider cannot join that
+    # batched call at all.
+    #
+    # Name the provider id ONCE here, never on each `sources` entry: two
+    # entries billed to the same provider would otherwise carry the flag
+    # twice, with nothing to say which copy is authoritative.
+    #
+    # STATED, NEVER DETECTED. Two `sources` entries sharing a `providerID`
+    # looks like it implies this flag, but the failing case is one account
+    # of two mapped: a plain call then returns whichever account codexbar
+    # treats as default, which may not be the mapped one, and the key
+    # matches no Reading for a reason invisible from outside. `doctor`
+    # reports that shape (`headroom.all_accounts.unmarked.<provider_id>`)
+    # instead of this module inferring it.
+    #
+    # Empty by default, so a Policy written before this field existed
+    # behaves exactly as before: every provider rides the one batched call.
+    all_accounts_providers: tuple[str, ...] = ()
+    # Which of an Allowance's three named slots are Sub-allowances rather
+    # than parent windows, keyed by Allowance id, each value a mapping of
+    # slot name (`primary`, `secondary` or `tertiary`) to the operator's
+    # own Sub-allowance id for it. Empty for every Allowance whose
+    # `sources` entry stayed a plain string, and empty for a mapping-form
+    # entry that named no `windows` at all — both mean "every slot is a
+    # parent window", the byte-identical behaviour this project has always
+    # had.
+    source_windows: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Which Health Keys draw on each declared Sub-allowance slot, keyed by
+    # Allowance id, each value a mapping of slot id (one of the operator's
+    # own values in `source_windows`, never a slot NAME) to the Health Keys
+    # that draw on it — a Feed Offering's own id, or a Declared Offering's
+    # Alias (ticket 10). Empty for every Allowance whose `sources` entry
+    # named no `members` at all, which reads as "nobody is assigned yet",
+    # never as "no Sub-allowance exists": `source_windows` still names the
+    # slot, and `doctor` reports the gap.
+    source_members: dict[str, dict[str, tuple[str, ...]]] = field(default_factory=dict)
+    # The Health Keys the operator states draw on NO window this source
+    # publishes, keyed by Allowance id. Read only by `doctor`, to keep
+    # `headroom.member.unclaimed` from firing on a key that is correctly
+    # unassigned — Gemini serves Gemma beside Pro, Flash and Flash Lite,
+    # and none of the three slots measures it. Every Route on such a key
+    # publishes `headroom: null` with or without this list; the list is
+    # how the operator says the silence is deliberate.
+    source_unmeasured: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class AllowanceInfo:
+    """One fact the operator states about an Allowance itself, not about
+    any Reading of it.
+
+    `tier` is the subscription level this Allowance bills under, as the
+    operator states it — CONTEXT.md, "Tier". A Headroom states a SHARE of
+    that Tier's own ceiling, so two Allowances both reading 50% are not
+    the same amount of work unless their Tiers match too. Nothing here
+    verifies the string: it is a label, published verbatim, never parsed,
+    ranked or derived from. `None` when the operator states none.
+
+    Kept its own dataclass, separate from `Headroom`, because a Tier
+    belongs to the Allowance itself: it holds whether or not `codexbar`
+    can read that Allowance at all, and more Allowance-level facts may
+    join it later.
+    """
+
+    tier: str | None = None
+
+
+@dataclass(frozen=True)
 class Policy:
     """The operator's full, validated Policy."""
 
@@ -571,6 +825,18 @@ class Policy:
     # a Policy written before this feature produces exactly the Generated
     # Config it always produced.
     client_facing_variants: ClientFacingVariants | None = None
+    # Which Allowance each codexbar Reading belongs to. Empty when the
+    # Policy names no `headroom` block, and `headroom refresh` then does
+    # nothing, so a Policy written before this feature behaves exactly
+    # as before.
+    headroom: Headroom = field(default_factory=Headroom)
+    # What the operator states about each Allowance itself — currently
+    # only `tier` (CONTEXT.md, "Tier"). Keyed on the WHOLE Allowance id,
+    # the same key `headroom.sources` and `entitlements` use. Empty when
+    # the Policy names no `allowances` block, and every Allowance then
+    # publishes `tier: null`, so a Policy written before this field
+    # behaves exactly as before.
+    allowances: dict[str, AllowanceInfo] = field(default_factory=dict)
 
 
 def _parse_provider_rule(provider_id: str, raw: Any) -> ProviderRule:
@@ -981,6 +1247,8 @@ def parse_policy(raw: Any) -> Policy:
         client_facing_variants=_parse_client_facing_variants(
             raw.get("client_facing_variants")
         ),
+        headroom=_parse_headroom(raw.get("headroom")),
+        allowances=_parse_allowances(raw.get("allowances")),
     )
 
 
@@ -1012,6 +1280,225 @@ def _parse_client_facing_variants(raw: Any) -> ClientFacingVariants | None:
     return ClientFacingVariants(
         suffix=suffix, minimum_context_tokens=minimum, operator_stated=stated
     )
+
+
+def _parse_headroom(raw: Any) -> Headroom:
+    """Parse the `headroom` block, or return the all-empty default.
+
+    An absent block means Policy declares no source at all, which turns
+    the whole capability off: `headroom refresh` then does nothing and
+    reports so.
+    """
+    if raw is None:
+        return Headroom()
+    raw = _require_dict(raw, "headroom")
+    _reject_unknown_keys(raw, HEADROOM_KEYS, "headroom")
+    command = raw.get("command", DEFAULT_HEADROOM_COMMAND)
+    command = _require_str(command, "headroom.command")
+    interval_minutes = raw.get("interval_minutes", DEFAULT_HEADROOM_INTERVAL_MINUTES)
+    interval_minutes = _require_positive_int(interval_minutes, "headroom.interval_minutes")
+
+    sources_raw = _require_dict(raw.get("sources", {}), "headroom.sources")
+    sources: dict[str, str] = {}
+    source_windows: dict[str, dict[str, str]] = {}
+    source_members: dict[str, dict[str, tuple[str, ...]]] = {}
+    source_unmeasured: dict[str, tuple[str, ...]] = {}
+    for allowance_id, entry in sources_raw.items():
+        key = f"headroom.sources.{allowance_id}"
+        allowance_id = _require_allowance_id(allowance_id, key)
+        source, windows, members, unmeasured = _parse_headroom_source_entry(entry, key)
+        rest = source.removeprefix("codexbar:")
+        if rest == source or "/" not in rest:
+            raise PolicyError(
+                f"'{key}' must read 'codexbar:<providerID>/<accountEmail>', got {source!r}"
+            )
+        sources[allowance_id] = source
+        if windows:
+            source_windows[allowance_id] = windows
+        if members:
+            source_members[allowance_id] = members
+        if unmeasured:
+            source_unmeasured[allowance_id] = unmeasured
+
+    demote_at_full = _require_bool(
+        raw.get("demote_at_full", False), "headroom.demote_at_full"
+    )
+
+    timeout_seconds = _require_number(
+        raw.get("timeout_seconds", DEFAULT_HEADROOM_TIMEOUT_SECONDS), "headroom.timeout_seconds"
+    )
+    if timeout_seconds <= 0:
+        raise PolicyError("'headroom.timeout_seconds' must be a positive number")
+
+    all_accounts_raw = _require_list(
+        raw.get("all_accounts_providers", []), "headroom.all_accounts_providers"
+    )
+    all_accounts_providers = tuple(
+        _require_str(item, f"headroom.all_accounts_providers[{i}]")
+        for i, item in enumerate(all_accounts_raw)
+    )
+
+    return Headroom(
+        command=command,
+        interval_minutes=interval_minutes,
+        sources=sources,
+        demote_at_full=demote_at_full,
+        timeout_seconds=timeout_seconds,
+        source_windows=source_windows,
+        source_members=source_members,
+        source_unmeasured=source_unmeasured,
+        all_accounts_providers=all_accounts_providers,
+    )
+
+
+def _parse_headroom_source_entry(
+    raw: Any, key: str
+) -> tuple[str, dict[str, str], dict[str, tuple[str, ...]], tuple[str, ...]]:
+    """Parse one `headroom.sources` value: a plain string, or a mapping.
+
+    A plain string means "every slot is a parent window", unchanged from
+    before this function existed. A mapping names `source` (required, read
+    exactly like the plain-string form), `windows` (optional): what each of
+    codexbar's three slots measures, for a provider whose slots hold one
+    quota per model rather than nested time windows, and `members`
+    (optional): which Health Keys draw on each declared slot (ticket 10).
+
+    `unmeasured` (optional) names the Health Keys that draw on NO window
+    this source publishes. Every slot a per-model provider fills is one
+    quota, and a provider can serve a model outside all of them: Gemini's
+    three slots hold Pro, Flash and Flash Lite, and the same account also
+    serves Gemma, which none of the three measures.
+
+    Without this key the operator has two choices, and both are worse than
+    silence. Leaving such a Health Key out fails
+    `doctor`'s `headroom.member.unclaimed`, which is right to fire — an
+    unassigned key is normally a gap. Listing it under a slot states
+    something FALSE about the Reading, the same defect the `windows`
+    comments already warn about. So state it here instead. A key named
+    here publishes `headroom: null` — unknown, exactly as it should.
+
+    Returns `(source, windows, members, unmeasured)`. The last three are
+    empty for a plain string, and for a mapping that names none of them.
+    """
+    if isinstance(raw, str):
+        return raw, {}, {}, ()
+    if not isinstance(raw, dict):
+        raise PolicyError(f"'{key}' must be a string or a mapping")
+    _reject_unknown_keys(raw, HEADROOM_SOURCE_ENTRY_KEYS, key)
+    if "source" not in raw:
+        raise PolicyError(f"'{key}.source' is required")
+    source = _require_str(raw["source"], f"{key}.source")
+    windows = _parse_headroom_windows(raw.get("windows"), f"{key}.windows")
+    members = _parse_headroom_members(
+        raw.get("members"),
+        f"{key}.members",
+        declared_slot_ids=set(windows.values()),
+        windows_key=f"{key}.windows",
+    )
+    unmeasured_raw = _require_list(raw.get("unmeasured", []), f"{key}.unmeasured")
+    unmeasured = tuple(
+        _require_str(item, f"{key}.unmeasured[{i}]") for i, item in enumerate(unmeasured_raw)
+    )
+    claimed = {health_key for keys in members.values() for health_key in keys}
+    for health_key in unmeasured:
+        if health_key in claimed:
+            raise PolicyError(
+                f"'{key}.unmeasured' names {health_key!r}, which '{key}.members' "
+                "also claims. A Health Key draws on one window or on none."
+            )
+    return source, windows, members, unmeasured
+
+
+def _parse_headroom_windows(raw: Any, key: str) -> dict[str, str]:
+    """Parse a `windows` mapping: which of the three slots are Sub-allowances.
+
+    `None` (the key is absent) reads as "names no slot", the same as an
+    empty mapping. Only `primary`, `secondary` and `tertiary` are valid
+    keys — codexbar's own three slot names, never an operator's label for
+    one. A slot may be named without naming the others.
+    """
+    if raw is None:
+        return {}
+    raw = _require_dict(raw, key)
+    _reject_unknown_keys(raw, set(HEADROOM_WINDOW_SLOTS), key)
+    return {slot: _require_str(sub_id, f"{key}.{slot}") for slot, sub_id in raw.items()}
+
+
+def _parse_headroom_members(
+    raw: Any, key: str, *, declared_slot_ids: set[str], windows_key: str
+) -> dict[str, tuple[str, ...]]:
+    """Parse a `members` mapping: which Health Keys draw on each slot.
+
+    `None` (the key is absent) reads as "names no member", the same as an
+    empty mapping — a Sub-allowance nobody has assigned yet, reported by
+    `doctor`, never a parse failure (ticket 10).
+
+    Each key names the window its members draw on. It is EITHER a slot id
+    `windows_key` declares, or a codexbar `extraRateWindows` id.
+    `route_binding_window` resolves an extra window first and a declared
+    slot second, so both forms already reach a figure.
+
+    Both stay legal here, and `doctor` reports a key that reaches neither.
+    An earlier rule rejected a key `windows_key` did not declare, on the
+    reasoning that only a typo could produce one. That reasoning was wrong
+    twice.
+
+    It broke the case the Sub-allowance exists for. Claude's
+    `claude-weekly-scoped-fable` is an extra window, not one of the three
+    named slots, so the honest declaration was refused and the operator had
+    to name it under an unused slot instead — stating that Claude's
+    `tertiary` IS the fable window. That is false, and a named slot leaves
+    the parent's own figure, so a real monthly window arriving later would
+    stop binding with no symptom.
+
+    And a Feed change CAN produce an unreachable key. Measured 2026-07-28:
+    codexbar published `claude-weekly-scoped-all-model` at 18:48Z and had
+    dropped it by 20:52Z, moving the figure into `secondary`. A Policy that
+    named it would then fail to parse, so one vendor release would stop the
+    Generator for every provider.
+
+    Each value is a list of Health Keys, read verbatim as exact strings.
+    Never a glob, a prefix or a regular expression: `gemini-3*-flash*`,
+    written for Flash, also matches `gemini-3.1-flash-lite` (measured
+    2026-07-29), so a pattern would silently attach one model's figure to
+    another's Route.
+    """
+    if raw is None:
+        return {}
+    raw = _require_dict(raw, key)
+    members: dict[str, tuple[str, ...]] = {}
+    for slot_id, health_keys_raw in raw.items():
+        slot_id = _require_str(slot_id, key)
+        health_keys_list = _require_list(health_keys_raw, f"{key}.{slot_id}")
+        members[slot_id] = tuple(
+            _require_str(item, f"{key}.{slot_id}[{i}]")
+            for i, item in enumerate(health_keys_list)
+        )
+    return members
+
+
+def _parse_allowances(raw: Any) -> dict[str, AllowanceInfo]:
+    """Parse the `allowances` block, or return an empty mapping.
+
+    An absent block means the operator states no Tier at all: every
+    Allowance then publishes `tier: null`. Each key is validated the same
+    way `headroom.sources` validates one, through `_require_allowance_id`,
+    because both blocks key on the same Allowance id.
+    """
+    if raw is None:
+        return {}
+    raw = _require_dict(raw, "allowances")
+    allowances: dict[str, AllowanceInfo] = {}
+    for allowance_id, entry in raw.items():
+        key = f"allowances.{allowance_id}"
+        allowance_id = _require_allowance_id(allowance_id, key)
+        entry = _require_dict(entry, key)
+        _reject_unknown_keys(entry, ALLOWANCE_ENTRY_KEYS, key)
+        tier = entry.get("tier")
+        if tier is not None:
+            tier = _require_str(tier, f"{key}.tier")
+        allowances[allowance_id] = AllowanceInfo(tier=tier)
+    return allowances
 
 
 def load_policy(path: Path) -> Policy:
@@ -1122,5 +1609,10 @@ def describe_policy(policy: Policy) -> str:
         f"{len(proxy_settings.general_settings)} key(s), litellm_settings="
         f"{len(proxy_settings.litellm_settings)} key(s)"
     )
+
+    lines.append(f"Allowances: {len(policy.allowances)}")
+    for allowance_id in sorted(policy.allowances):
+        tier = policy.allowances[allowance_id].tier
+        lines.append(f"  {allowance_id}: tier={tier if tier is not None else 'unstated'}")
 
     return "\n".join(lines)

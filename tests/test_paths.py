@@ -36,6 +36,17 @@ def test_helper_paths_are_under_the_instance_home(tmp_path):
     assert paths.snapshots_dir(home) == home / "snapshots"
     assert paths.generated_config_path(home) == home / "config.yaml"
     assert paths.run_log_path(home) == home / "state" / "runs.log"
+    assert paths.headroom_path(home) == home / "state" / "headroom.json"
+    assert paths.headroom_lock_path(home) == home / "state" / "headroom.lock"
+
+
+def test_headroom_lock_is_never_the_maintainer_lock(tmp_path):
+    """ADR 0002's lock protects Health State. `headroom refresh` must
+    never take it: codexbar takes 21-31 seconds to answer, and holding
+    the maintainer lock that long would queue the Observation Journal
+    watcher behind a codexbar sweep."""
+    home = tmp_path / "home"
+    assert paths.headroom_lock_path(home) != paths.lock_path(home)
 
 
 def test_a_helper_creates_nothing(tmp_path):
@@ -46,6 +57,8 @@ def test_a_helper_creates_nothing(tmp_path):
     paths.snapshots_dir(home)
     paths.generated_config_path(home)
     paths.run_log_path(home)
+    paths.headroom_path(home)
+    paths.headroom_lock_path(home)
     assert not home.exists()
 
 

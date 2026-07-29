@@ -63,7 +63,9 @@ The redirect is the caller's; these commands never write a file themselves.
 
 Pin `schema_version` if you parse this. It rises when a field changes meaning or
 leaves; a new field does not raise it. So pin the major and tolerate fields you do
-not know — `allowance_id` and `fair_use` arrived on 2026-07-28 and this stayed `3`.
+not know — `allowance_id`, `fair_use` and `headroom` all arrived on 2026-07-28 and
+this stayed `3`. `tier` arrived on 2026-07-29, purely additive, and this stayed `3`
+too.
 
 `guidance` and `entitlements` carry SEPARATE versions. `entitlements` rose to `2`
 on 2026-07-28, when declared offerings gained one entry per allowance; `guidance`
@@ -96,10 +98,13 @@ last but is always present — never dropped.
 | `cost_basis` | `free`, `flat_rate`, `metered`, `passthrough`, `unknown`. A provider may state its own in Policy, overriding what the feed's pricing kind implies — the feed cannot see an account plan |
 | `allowance_id` | **what gets billed.** Two routes sharing this share one ceiling. `provider:<id>` for a feed provider; `pool:<name>`, `credential:<VARIABLE>` or `alias:<alias>` for a declared one. **Filter on this, not `provider_id`**, which reads `declared` for every declared route. Never build one from an alias |
 | `fair_use` | the allowance is unmetered under a fair-use clause. `cost_basis` still says who bills; this says it tolerates load badly. Require it be named rather than failing over into it. Changes no ranking |
+| `tier` | the subscription level this route's allowance bills under, as the operator stated it in Policy's `allowances` block, or `null` when they named none. A label: published verbatim, never parsed, ranked or derived from. A headroom `used_percent` is a SHARE of this tier's own ceiling, so read the two together |
+| `headroom` | this route's binding figure, or `null`. An object with `used_percent`, `window_minutes`, `resets_at` and `age_seconds` (how long ago the SOURCE measured it, never how long ago you asked). `null` means one of: no source is mapped, no reading yet, every window expired, or the source dropped this route's sub-allowance window on the call that produced the reading (it restores it -- one route `null` beside siblings with figures is unknown, never uncapped). `null` NEVER means free — do not print it as `0%`. It is measured and it lags: another caller can spend from the same credential before you dispatch. On most Policy it changes no ranking and no `recommendable` — read it and decide for yourself, unless `headroom.demote_at_full` is on (see `recommendable` below). `entitlements` publishes the full window set for the same allowance; this is the one figure that binds. For a route on a declared sub-allowance (see `headroom.sources.<id>.members` in Policy), this is the WORSE of the allowance's own figure and the sub-allowance's own window, never the allowance's figure alone — a sibling route on the same allowance that names no sub-allowance is unaffected |
 | `entitlement` | `shared_pool`, `per_model`, or `declared` |
 | `available` | the proxy still serves this alias. `false` means "model not found" if you call it |
 | `exhausted` | a recorded quota exhaustion has not cleared. The alias IS served and IS callable, but will almost certainly refuse until `refills_at` |
-| `recommendable` | `available and not exhausted`. **Filter on this, not on `available`** |
+| `recommendable` | `available and not exhausted`, and — only where Policy's `headroom.demote_at_full` is `true` — not demoted on a `headroom.used_percent` of 100. That flag defaults off. **Filter on this, not on `available`** |
+| `not_recommended_because` | `null` when `recommendable` is `true`. Otherwise `"health"` (the offering is excluded), `"exhausted"` (a recorded quota exhaustion; a measured fact), or `"headroom"` (demoted on a 100% reading; a report through a Policy mapping that can rot). Read this before treating a demoted route as one the maintainer actually called and saw refuse |
 | `rate_is_list_price` | true for `free` and `flat_rate`: the rate is a list price, not a bill |
 | `input_usd_per_1m_tokens` | may be `null` |
 | `output_usd_per_1m_tokens` | may be `null` |
@@ -177,6 +182,9 @@ From the classifier, on both routes and entitlement entries:
 | `cost_basis` | the single basis, or `null` when the provider mixes several |
 | `allowance_id` | the same key a route carries, so the two answers join |
 | `fair_use` | true when any offering in this allowance declares it |
+| `tier` | the same string a route carries for the same allowance, or `null`. Read it beside `headroom` below: a used share means nothing without the tier it is a share of |
+| `headroom` | how drawn this allowance is, or `null`. `null` means UNMEASURED: no source mapped, no reading yet, or every window void. Never free — do not print it as `0%`. When present it carries `source`, `updated_at`, `read_at`, `age_seconds`, `binding`, the three slots `primary` / `secondary` / `tertiary`, and `extra_windows`. Each slot has `used_percent`, `window_minutes`, `resets_at` and `void`; a void slot reports `used_percent: null`, since its own reset has passed and the stored figure describes a period that ended. `resets_at` is `null` where the source states no reset |
+| `headroom.binding` | the one window that caps the whole allowance, or `null`. **A `null` here is not the same as a `null` `headroom`.** It means the allowance WAS measured and nothing caps it as a whole: policy names every slot a sub-allowance, because the source fills the three slots with one quota per MODEL rather than nested time windows (Gemini: Pro, Flash, Flash Lite). Read the per-route `headroom` in `guidance` for those figures — each route carries its own model's window. The text and Markdown renderings print "per-Route" rather than a dash |
 | `cost_bases` | every basis present |
 | `answering` / `unavailable` / `in_scope` | counts of admitted offerings |
 | `withheld` | offerings the operator deliberately holds back; never probed |

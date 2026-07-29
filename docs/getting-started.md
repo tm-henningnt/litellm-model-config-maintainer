@@ -288,7 +288,10 @@ launchctl list | grep tallmaker
 ## What now
 
 Read [operations.md](./operations.md) for the jobs you repeat: approving
-a Candidate, withholding an Offering, rolling back a bad config. Read
+a Candidate, withholding an Offering, rolling back a bad config. It also
+holds the optional Headroom setup, which reports how drawn each Allowance
+is. That step is off by default, and it needs a source that measures your
+own credentials. Read
 [agent-guidance.md](./agent-guidance.md) if an agent dispatches work
 through this proxy. Read [gotchas.md](./gotchas.md) before you add a
 provider; it lists the provider and litellm traps this project already

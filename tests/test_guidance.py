@@ -19,10 +19,14 @@ from typing import Any
 
 import pytest
 
+from litellm_maintainer.codexbar import CodexbarIdentity, CodexbarReading, CodexbarWindow
 from litellm_maintainer.entitlements import FLAT_RATE, FREE, METERED
 from litellm_maintainer.feed import Feed, parse_feed
 from litellm_maintainer.guidance import (
     AXES,
+    NOT_RECOMMENDED_EXHAUSTED,
+    NOT_RECOMMENDED_HEADROOM,
+    NOT_RECOMMENDED_HEALTH,
     ClientAdvisory,
     Guidance,
     GuidanceError,
@@ -32,6 +36,7 @@ from litellm_maintainer.guidance import (
     render_markdown,
     render_text,
 )
+from litellm_maintainer.headroom import HeadroomRecord, HeadroomState
 from litellm_maintainer.notify import PreviousRunState
 from litellm_maintainer.plan import PlanReport
 from litellm_maintainer.policy import parse_policy
@@ -426,6 +431,55 @@ def test_route_rate_is_list_price_is_true_for_free_and_flat_rate_false_for_meter
     assert metered_route.rate_is_list_price is False
 
 
+# --- Route.tier (ticket 12) ---------------------------------------------------
+
+
+def test_a_route_with_no_policy_allowances_entry_publishes_no_tier():
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov", canonical_model_id="m"))
+    policy = _policy(providers={"prov": {"mode": "all"}})
+    report = PlanReport(admitted=("prov:a",))
+
+    guidance = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+
+    route = guidance.rows[0].routes[0]
+    assert route.tier is None
+    assert route.as_dict()["tier"] is None
+
+
+def test_a_route_publishes_its_allowances_tier_verbatim():
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov", canonical_model_id="m"))
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        allowances={"provider:prov": {"tier": "claude-max-5x"}},
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    guidance = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+
+    route = guidance.rows[0].routes[0]
+    assert route.tier == "claude-max-5x"
+    assert route.as_dict()["tier"] == "claude-max-5x"
+
+
+def test_a_declared_routes_tier_comes_from_its_own_allowance():
+    policy = _policy(
+        declared=[
+            {
+                "alias": "claude-direct-1",
+                "litellm_params": {"model": "anthropic/claude-x"},
+                "entitlement_pool": "claude-subscription",
+            }
+        ],
+        allowances={"pool:claude-subscription": {"tier": "claude-max-5x"}},
+    )
+    report = PlanReport(admitted=("claude-direct-1",))
+
+    guidance = derive(feed=_feed_with(), policy=policy, health={}, report=report, now=NOW)
+
+    route = guidance.rows[0].routes[0]
+    assert route.tier == "claude-max-5x"
+
+
 # --- Client Advisory ---------------------------------------------------------
 
 
@@ -629,3 +683,787 @@ def test_an_exhausted_route_sorts_behind_a_recommendable_one():
     order = [r.offering_id for r in guidance.rows[0].routes]
     assert order == ["dear:m", "cheap:m"]
     assert guidance.rows[0].routes[0].recommendable is True
+
+
+# --- Headroom on a Route (ticket 05) ----------------------------------------
+#
+# `derive`'s `headroom_state` is optional and defaults to `None`, so every
+# test above this line still describes routes with `headroom` reading
+# `None` throughout, exactly as before this ticket. These tests cover what
+# changes once a `HeadroomState` is supplied. Figures are taken from the
+# headroom spec's measured facts (codexbar-sample.json, 2026-07-28):
+# `claude` binds at 82% on its 10080-minute window, resetting
+# 2026-07-30T19:00:00Z; `clinepass` binds at 100% on its 43200-minute
+# window with two 0%-reading siblings; `openrouter` and `deepseek` answer
+# with no windows at all.
+
+
+def _headroom_record(
+    allowance_id: str,
+    *,
+    primary: CodexbarWindow | None = None,
+    secondary: CodexbarWindow | None = None,
+    tertiary: CodexbarWindow | None = None,
+    updated_at: str | None = "2026-07-26T11:55:00Z",
+    read_at: str = "2026-07-26T11:59:00Z",
+    source: str | None = None,
+) -> HeadroomRecord:
+    return HeadroomRecord(
+        allowance_id=allowance_id,
+        source=source or f"codexbar:{allowance_id}/",
+        reading=CodexbarReading(
+            provider="prov",
+            identity=CodexbarIdentity(provider_id="prov", account_email="operator@example.com"),
+            primary=primary,
+            secondary=secondary,
+            tertiary=tertiary,
+            extra_windows=(),
+            updated_at=updated_at,
+            error=None,
+        ),
+        read_at=read_at,
+    )
+
+
+# `derive` now publishes a stored record only when Policy still declares its
+# Allowance AND the record's own `source` still matches (defect 2). Every
+# test below that expects a populated `headroom` passes this alongside
+# `_headroom_record`'s own default `source`, `f"codexbar:{allowance_id}/"`.
+MAPPED_HEADROOM_SOURCES = {"provider:prov": "codexbar:provider:prov/"}
+
+
+def _single_route_guidance(
+    *, headroom_state: HeadroomState | None, headroom_sources: dict[str, str] | None = None
+) -> Guidance:
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy_kwargs: dict[str, Any] = {"providers": {"prov": {"mode": "all"}}}
+    if headroom_sources is not None:
+        policy_kwargs["headroom"] = {"sources": headroom_sources}
+    policy = _policy(**policy_kwargs)
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+    return derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=headroom_state
+    )
+
+
+def test_a_route_with_no_headroom_source_publishes_an_explicit_null():
+    guidance = _single_route_guidance(headroom_state=HeadroomState())
+
+    route = guidance.rows[0].routes[0]
+    assert route.headroom is None
+    assert route.as_dict()["headroom"] is None
+
+
+def test_a_route_with_no_headroom_state_read_at_all_publishes_null_too():
+    guidance = _single_route_guidance(headroom_state=None)
+
+    assert guidance.rows[0].routes[0].headroom is None
+
+
+def test_a_live_binding_window_is_published_on_its_route():
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(
+                    used_percent=82, window_minutes=10080, resets_at="2026-07-30T19:00:00Z"
+                ),
+            )
+        }
+    )
+
+    guidance = _single_route_guidance(
+        headroom_state=state, headroom_sources=MAPPED_HEADROOM_SOURCES
+    )
+
+    headroom = guidance.rows[0].routes[0].headroom
+    assert headroom is not None
+    assert headroom.used_percent == 82
+    assert headroom.window_minutes == 10080
+    assert headroom.resets_at == "2026-07-30T19:00:00Z"
+    assert headroom.age_seconds == 300.0
+
+
+def test_a_route_publishes_the_binding_figure_only_never_the_window_set():
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=0, window_minutes=300, resets_at=None),
+                secondary=CodexbarWindow(used_percent=0, window_minutes=10080, resets_at=None),
+                tertiary=CodexbarWindow(
+                    used_percent=100, window_minutes=43200, resets_at="2026-08-03T10:19:00Z"
+                ),
+            )
+        }
+    )
+
+    guidance = _single_route_guidance(
+        headroom_state=state, headroom_sources=MAPPED_HEADROOM_SOURCES
+    )
+
+    route = guidance.rows[0].routes[0]
+    # ClinePass's own shape: two idle windows beside a fully-drawn one. The
+    # Route must bind on the WORST live window, 100%, never on a named
+    # window that happens to read free.
+    assert route.headroom.used_percent == 100
+    as_dict = route.as_dict()
+    headroom_dict = as_dict["headroom"]
+    assert set(headroom_dict) == {"used_percent", "window_minutes", "resets_at", "age_seconds"}
+    assert "primary" not in headroom_dict
+    assert "secondary" not in headroom_dict
+    assert "tertiary" not in headroom_dict
+    assert "windows" not in as_dict
+
+
+def test_a_reading_with_no_windows_at_all_publishes_no_headroom():
+    # Measured 2026-07-28: openrouter and deepseek both answer this way.
+    state = HeadroomState(records={"provider:prov": _headroom_record("provider:prov")})
+
+    guidance = _single_route_guidance(
+        headroom_state=state, headroom_sources=MAPPED_HEADROOM_SOURCES
+    )
+
+    assert guidance.rows[0].routes[0].headroom is None
+
+
+def test_a_void_window_publishes_no_headroom_rather_than_a_healthy_zero():
+    # A window whose own resets_at has already passed describes a period
+    # that ended: NOW is 2026-07-26T12:00:00Z, the reset was 11:30:00Z.
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(
+                    used_percent=100, window_minutes=300, resets_at="2026-07-26T11:30:00Z"
+                ),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+
+    guidance = _single_route_guidance(
+        headroom_state=state, headroom_sources=MAPPED_HEADROOM_SOURCES
+    )
+
+    assert guidance.rows[0].routes[0].headroom is None
+
+
+def test_two_routes_sharing_one_allowance_both_carry_its_headroom():
+    # Six ChatGPT aliases share one ceiling in the real system; two routes
+    # on one provider stand in for that here.
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-a"),
+        _offering_raw(id="prov:b", provider_id="prov", canonical_model_id="model-b"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}}, headroom={"sources": MAPPED_HEADROOM_SOURCES}
+    )
+    report = PlanReport(
+        admitted=("prov:a", "prov:b"),
+        aliases={"prov:a": "claude-a", "prov:b": "claude-b"},
+    )
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=82, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    guidance = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    headrooms = {row.routes[0].headroom.used_percent for row in guidance.rows}
+    assert headrooms == {82}
+
+
+def test_a_headroom_reading_changes_no_ordering_or_recommendability():
+    """Stage 1 publishes; it does not demote (headroom spec, decision 15).
+
+    The same Feed, Policy and Health, run once with a fully-drawn
+    Headroom and once with none at all, must produce identical
+    `recommendable`, `callable_now` and row/Route ordering.
+    """
+    feed = _feed_with(
+        _offering_raw(
+            id="cheap:m", provider_id="cheap", canonical_model_id="model-x",
+            pricing_kind="free", coding_score=10.0,
+        ),
+        _offering_raw(
+            id="dear:m", provider_id="dear", canonical_model_id="model-y",
+            pricing_kind="paid", coding_score=90.0,
+        ),
+    )
+    policy = _policy(
+        providers={"cheap": {"mode": "all"}, "dear": {"mode": "all"}},
+        headroom={
+            "sources": {
+                "provider:cheap": "codexbar:provider:cheap/",
+                "provider:dear": "codexbar:provider:dear/",
+            }
+        },
+    )
+    report = PlanReport(
+        admitted=("cheap:m", "dear:m"),
+        aliases={"cheap:m": "claude-cheap", "dear:m": "claude-dear"},
+    )
+
+    without_headroom = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+    drained_state = HeadroomState(
+        records={
+            "provider:cheap": _headroom_record(
+                "provider:cheap",
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            ),
+            "provider:dear": _headroom_record(
+                "provider:dear",
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            ),
+        }
+    )
+    with_headroom = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=drained_state
+    )
+
+    assert [r.canonical_model_id for r in without_headroom.rows] == [
+        r.canonical_model_id for r in with_headroom.rows
+    ]
+    for before, after in zip(without_headroom.rows, with_headroom.rows):
+        assert before.callable_now == after.callable_now
+        assert [r.alias for r in before.routes] == [r.alias for r in after.routes]
+        assert [r.recommendable for r in before.routes] == [r.recommendable for r in after.routes]
+        # The Headroom did land, so this pins that a 100%-drawn Route was
+        # published without being demoted -- not that nothing changed.
+        assert all(r.headroom is None for r in before.routes)
+        assert any(r.headroom is not None for r in after.routes)
+    assert all(r.recommendable for row in with_headroom.rows for r in row.routes)
+
+
+def test_render_text_shows_the_binding_figure_and_omits_it_when_absent():
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=82, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    with_headroom = render_text(
+        _single_route_guidance(headroom_state=state, headroom_sources=MAPPED_HEADROOM_SOURCES)
+    )
+    without_headroom = render_text(_single_route_guidance(headroom_state=HeadroomState()))
+
+    assert "headroom 82%" in with_headroom
+    assert "headroom" not in without_headroom
+
+
+def test_render_markdown_shows_the_binding_figure_and_a_dash_when_absent():
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=82, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    with_headroom = render_markdown(
+        _single_route_guidance(headroom_state=state, headroom_sources=MAPPED_HEADROOM_SOURCES)
+    )
+    without_headroom = render_markdown(_single_route_guidance(headroom_state=HeadroomState()))
+
+    assert "82%" in with_headroom
+    assert "| Headroom |" in with_headroom
+    assert "—" in without_headroom
+
+
+# --- Demotion at 100%, behind `headroom.demote_at_full` (ticket 08) --------
+#
+# The flag defaults to `False`. Every test in this section that leaves it
+# unset, or sets it explicitly `False`, must produce EXACTLY the answer
+# `derive` gave before this ticket -- that is the pin. The tests that set
+# it `True` describe the capability the flag exists to gate.
+
+
+def _fully_drawn_state(allowance_id: str = "provider:prov") -> HeadroomState:
+    return HeadroomState(
+        records={
+            allowance_id: _headroom_record(
+                allowance_id,
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+
+def test_the_flag_absent_is_byte_identical_to_no_headroom_at_all():
+    """The pin. Policy states no `headroom.demote_at_full` at all, so a
+    100%-drawn Reading changes nothing: not the Route's `as_dict()`, not
+    the row's `callable_now`, not any ordering.
+    """
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}}, headroom={"sources": MAPPED_HEADROOM_SOURCES}
+    )
+    assert policy.headroom.demote_at_full is False
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+
+    without_headroom = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+    with_full_reading = derive(
+        feed=feed,
+        policy=policy,
+        health={},
+        report=report,
+        now=NOW,
+        headroom_state=_fully_drawn_state(),
+    )
+
+    before = without_headroom.rows[0].routes[0]
+    after = with_full_reading.rows[0].routes[0]
+    assert before.recommendable is True
+    assert after.recommendable is True
+    assert after.headroom is not None and after.headroom.used_percent == 100
+    assert after.not_recommended_because is None
+    before_dict = dict(before.as_dict(), headroom=None)
+    after_dict = dict(after.as_dict(), headroom=None)
+    assert before_dict == after_dict
+    assert without_headroom.rows[0].callable_now == with_full_reading.rows[0].callable_now
+
+
+def test_the_flag_explicitly_false_also_changes_nothing():
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": False},
+    )
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+
+    guidance = derive(
+        feed=feed,
+        policy=policy,
+        health={},
+        report=report,
+        now=NOW,
+        headroom_state=_fully_drawn_state(),
+    )
+
+    route = guidance.rows[0].routes[0]
+    assert route.recommendable is True
+    assert route.not_recommended_because is None
+    assert route.demoted_by_headroom is False
+
+
+def test_the_flag_on_and_a_full_reading_demotes_the_route():
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+
+    guidance = derive(
+        feed=feed,
+        policy=policy,
+        health={},
+        report=report,
+        now=NOW,
+        headroom_state=_fully_drawn_state(),
+    )
+
+    route = guidance.rows[0].routes[0]
+    assert route.recommendable is False
+    assert route.not_recommended_because == NOT_RECOMMENDED_HEADROOM
+    assert route.as_dict()["not_recommended_because"] == "headroom"
+
+
+def test_the_flag_on_and_ninety_nine_percent_demotes_nothing():
+    """No warn band. The line sits only where the provider draws it."""
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=99, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    guidance = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    route = guidance.rows[0].routes[0]
+    assert route.recommendable is True
+    assert route.not_recommended_because is None
+
+
+def test_the_flag_on_and_a_void_reading_demotes_nothing():
+    """A void window (past its own reset) publishes no Headroom at all
+    (`_route_headroom` already returns `None`), so it must not demote
+    even with the flag on."""
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(
+                    used_percent=100, window_minutes=300, resets_at="2026-07-26T11:30:00Z"
+                ),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+
+    guidance = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    route = guidance.rows[0].routes[0]
+    assert route.headroom is None
+    assert route.recommendable is True
+    assert route.not_recommended_because is None
+
+
+def test_the_flag_on_and_an_absent_reading_demotes_nothing():
+    """No Headroom source declared for this Allowance at all: `headroom`
+    reads `None`, and `None` must never demote (headroom spec, decision
+    7 in ticket 08's issue), whatever the flag says."""
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}}, headroom={"demote_at_full": True}
+    )
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+
+    guidance = derive(
+        feed=feed,
+        policy=policy,
+        health={},
+        report=report,
+        now=NOW,
+        headroom_state=HeadroomState(),
+    )
+
+    route = guidance.rows[0].routes[0]
+    assert route.headroom is None
+    assert route.recommendable is True
+    assert route.not_recommended_because is None
+
+
+def test_a_row_of_all_demoted_routes_reports_not_callable_now():
+    feed = _feed_with(
+        _offering_raw(id="provA:m", provider_id="provA", canonical_model_id="model-x"),
+        _offering_raw(id="provB:m", provider_id="provB", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"provA": {"mode": "all"}, "provB": {"mode": "all"}},
+        headroom={
+            "sources": {
+                "provider:provA": "codexbar:provider:provA/",
+                "provider:provB": "codexbar:provider:provB/",
+            },
+            "demote_at_full": True,
+        },
+    )
+    report = PlanReport(
+        admitted=("provA:m", "provB:m"),
+        aliases={"provA:m": "claude-a", "provB:m": "claude-b"},
+    )
+    state = HeadroomState(
+        records={
+            "provider:provA": _headroom_record(
+                "provider:provA",
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            ),
+            "provider:provB": _headroom_record(
+                "provider:provB",
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            ),
+        }
+    )
+
+    guidance = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    row = guidance.rows[0]
+    assert all(not r.recommendable for r in row.routes)
+    assert row.callable_now is False
+
+
+def test_an_observed_exhaustion_is_never_cleared_by_a_healthy_reading():
+    """Decision 6 / 8: a Headroom may demote a Route, it may never
+    un-demote one. An exhausted Route stays not recommendable no matter
+    what a later Reading says -- even a Reading reporting 0% used, and
+    even with the flag on."""
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+    health = {"prov:a": _exhausted_record(reset_at=NOW + timedelta(hours=6))}
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=0, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    guidance = derive(
+        feed=feed, policy=policy, health=health, report=report, now=NOW, headroom_state=state
+    )
+
+    route = guidance.rows[0].routes[0]
+    assert route.exhausted is True
+    assert route.recommendable is False
+    assert route.not_recommended_because == NOT_RECOMMENDED_EXHAUSTED
+
+
+def test_cause_names_health_when_the_route_is_simply_excluded():
+    feed = _feed_with(
+        _offering_raw(id="provA:m", provider_id="provA", canonical_model_id="model-w"),
+    )
+    policy = _policy(providers={"provA": {"mode": "all"}})
+    report = PlanReport(excluded=("provA:m",), aliases={"provA:m": "claude-a"})
+    health = {
+        "provA:m": OfferingHealth(
+            excluded=True, reason="rate_limited", reset_at=NOW + timedelta(hours=1)
+        )
+    }
+
+    guidance = derive(feed=feed, policy=policy, health=health, report=report, now=NOW)
+
+    route = guidance.rows[0].routes[0]
+    assert route.available is False
+    assert route.recommendable is False
+    assert route.not_recommended_because == NOT_RECOMMENDED_HEALTH
+
+
+def test_a_health_exclusion_outranks_a_demoting_headroom_in_the_cause_field():
+    """A fact always outranks a report: an Excluded Route names its own
+    cause even when a Headroom also reads 100% for it."""
+    feed = _feed_with(
+        _offering_raw(id="provA:m", provider_id="provA", canonical_model_id="model-w"),
+    )
+    policy = _policy(
+        providers={"provA": {"mode": "all"}},
+        headroom={
+            "sources": {"provider:provA": "codexbar:provider:provA/"},
+            "demote_at_full": True,
+        },
+    )
+    report = PlanReport(excluded=("provA:m",), aliases={"provA:m": "claude-a"})
+    health = {
+        "provA:m": OfferingHealth(
+            excluded=True, reason="rate_limited", reset_at=NOW + timedelta(hours=1)
+        )
+    }
+    state = _fully_drawn_state("provider:provA")
+
+    guidance = derive(
+        feed=feed, policy=policy, health=health, report=report, now=NOW, headroom_state=state
+    )
+
+    route = guidance.rows[0].routes[0]
+    assert route.available is False
+    assert route.recommendable is False
+    assert route.not_recommended_because == NOT_RECOMMENDED_HEALTH
+
+
+def test_demotion_writes_nothing_to_health_state_or_generated_config():
+    """`derive` is a pure transform (module docstring): it reads Feed,
+    Policy, Health and Headroom State and returns a value. Ticket 08
+    adds a demotion RULE, never a write path. Pin that no writer of
+    either file is even reachable from this module."""
+    import litellm_maintainer.guidance as guidance_module
+
+    for name in ("write_health", "write_config", "write_headroom"):
+        assert not hasattr(guidance_module, name), (
+            f"guidance.py must not import {name!r}; a Reading may only be "
+            "read here, never written, and the Generated Config is never "
+            "rewritten on one (headroom spec, decision 7)"
+        )
+
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+
+    # Calling derive() with a fully-drawn Reading must not raise even
+    # though no health/config file exists on disk anywhere near this
+    # test -- there is no path here that could touch either file.
+    guidance = derive(
+        feed=feed,
+        policy=policy,
+        health={},
+        report=report,
+        now=NOW,
+        headroom_state=_fully_drawn_state(),
+    )
+    assert guidance.rows[0].routes[0].recommendable is False
+
+
+# --- Defect 2: a stored Reading must not survive its source leaving Policy -
+
+
+def test_removing_an_allowances_headroom_source_publishes_null_though_a_record_remains():
+    """The operator's real case: Gemini was mapped 2026-07-28 and unmapped
+    2026-07-29 because its figure's meaning was unknown. Pruning the file
+    is `refresh_headroom`'s own job, run out of band; `derive` must not
+    trust a stale record for an Allowance Policy no longer names."""
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=1440, resets_at=None),
+            )
+        }
+    )
+
+    guidance = _single_route_guidance(headroom_state=state)  # headroom_sources=None -> {}
+
+    assert guidance.rows[0].routes[0].headroom is None
+
+
+def test_a_remapped_source_publishes_null_until_a_fresh_reading_matches():
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=1440, resets_at=None),
+            )
+        }
+    )
+    # Policy now points this Allowance at a DIFFERENT codexbar identity
+    # than the one the stored record's own `source` names.
+    guidance = _single_route_guidance(
+        headroom_state=state,
+        headroom_sources={"provider:prov": "codexbar:provider:prov/new-account@example.com"},
+    )
+
+    assert guidance.rows[0].routes[0].headroom is None
+
+
+def test_an_unmapped_allowances_stale_record_never_demotes_even_with_the_flag_on():
+    """The worst case the defect names: Policy declares NO headroom
+    source, `demote_at_full` is on, and a stale, fully-drawn record for
+    this Allowance still sits in Headroom State. The Route must publish
+    `headroom: null` and must stay recommendable."""
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(providers={"prov": {"mode": "all"}}, headroom={"demote_at_full": True})
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+
+    guidance = derive(
+        feed=feed,
+        policy=policy,
+        health={},
+        report=report,
+        now=NOW,
+        headroom_state=_fully_drawn_state(),
+    )
+
+    route = guidance.rows[0].routes[0]
+    assert route.headroom is None
+    assert route.recommendable is True
+    assert route.not_recommended_because is None
+
+
+# --- Defect 7(b): a headroom-demoted Route must read demoted, not "available"
+
+
+def test_render_text_states_demoted_not_plain_available():
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+
+    guidance = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW,
+        headroom_state=_fully_drawn_state(),
+    )
+    route = guidance.rows[0].routes[0]
+    assert route.available is True
+    assert route.recommendable is False
+
+    text = render_text(guidance)
+
+    # Before this fix, the line read plain "available": `render_text` read
+    # `route.available` alone, which stays True for a headroom demotion.
+    # The demotion was then visible only in JSON's `recommendable` field.
+    line = next(line for line in text.splitlines() if "claude-a" in line)
+    assert "not recommended" in line
+    assert "headroom" in line
+
+
+def test_render_markdown_states_demoted_not_plain_available():
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(admitted=("prov:a",), aliases={"prov:a": "claude-a"})
+
+    guidance = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW,
+        headroom_state=_fully_drawn_state(),
+    )
+
+    markdown = render_markdown(guidance)
+
+    line = next(line for line in markdown.splitlines() if "claude-a" in line)
+    assert "not recommended" in line
+
+
+def test_render_text_still_says_plain_available_when_not_demoted():
+    # The pin: an ordinary recommendable Route's line is unchanged.
+    guidance = _single_route_guidance(headroom_state=None)
+
+    text = render_text(guidance)
+
+    line = next(line for line in text.splitlines() if "claude-a" in line)
+    assert line.endswith("available")
+    assert "not recommended" not in line

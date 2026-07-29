@@ -21,6 +21,20 @@ human (or the orchestrator) would run — see `launchctl_load_command`
 and `launchctl_unload_command`. Turning the schedule on or off, and
 changing the interval, are edits to Policy, read fresh on every tick;
 the plist encodes neither, so no service reload follows either edit.
+
+`build_headroom_plist_spec` builds a SECOND, separate launchd job:
+`headroom refresh` on its own interval (Policy's
+`headroom.interval_minutes`, default 15 minutes). It runs under
+`HEADROOM_LABEL`, a distinct label from the tick's `DEFAULT_LABEL`, so
+the two jobs install, run and uninstall independently.
+
+This module MUST NOT import or call `refresh_headroom`
+(`litellm_maintainer.headroom`). The tick's pipeline writes the
+Generated Config; a refresh that cannot reach that pipeline cannot
+rewrite the config, whatever a Reading says. Keeping this module blind
+to `refresh_headroom` is what makes that guarantee hold — see the
+headroom spec, decision 9, and `tests/test_schedule.py`'s import-guard
+tests.
 """
 
 from __future__ import annotations
@@ -47,6 +61,12 @@ DEFAULT_LABEL = "no.tallmaker.litellm-maintainer.tick"
 # constant, independent of Policy; it never changes when the operator
 # edits `schedule.interval_minutes`.
 DEFAULT_TICK_SECONDS = 60
+
+# A distinct label for the headroom-refresh job. It is a SEPARATE
+# launchd job from the tick (`DEFAULT_LABEL`), with its own plist file
+# and its own interval, so installing, removing or changing one never
+# touches the other.
+HEADROOM_LABEL = "no.tallmaker.litellm-maintainer.headroom-refresh"
 
 #: The shortest gap between two runs a Journal entry may trigger.
 #:
@@ -343,6 +363,85 @@ def default_log_paths(home: str) -> tuple[str, str]:
     see them.
     """
     return (f"{home}/state/tick.out.log", f"{home}/state/tick.err.log")
+
+
+def default_headroom_log_paths(home: str) -> tuple[str, str]:
+    """Return the headroom-refresh job's stdout and stderr paths under `home`.
+
+    Named separately from `default_log_paths` so a codexbar failure
+    never lands in the tick's own log, where an operator reading it for
+    the tick would misread it as a tick defect.
+    """
+    return (
+        f"{home}/state/headroom-refresh.out.log",
+        f"{home}/state/headroom-refresh.err.log",
+    )
+
+
+def build_headroom_plist_spec(
+    *,
+    python_executable: str,
+    policy_path: str,
+    home: str | None = None,
+    env_path: str | None = None,
+    interval_minutes: int,
+    label: str = HEADROOM_LABEL,
+    standard_out_path: str | None = None,
+    standard_error_path: str | None = None,
+) -> PlistSpec:
+    """Build the launchd job spec that invokes `litellm_maintainer headroom refresh`.
+
+    A SEPARATE job from the tick's `build_plist_spec`, on its own label
+    and its own `StartInterval`. `interval_minutes` comes from Policy's
+    `headroom.interval_minutes` (default 15) — read it at install time,
+    the way `build_plist_spec` reads `schedule.interval_minutes` for the
+    tick. It is baked into `StartInterval` here, not read fresh per
+    tick, because `headroom refresh` runs unconditionally on its own
+    schedule: unlike the tick it has no Policy-read gate to apply the
+    interval against, so there is nothing left for a fresher read to
+    change.
+
+    WHY 15 MINUTES BY DEFAULT: hourly is too coarse. The Claude
+    300-minute window moves about 8% an hour, and the operator would
+    watch it blind between reads. Under 5 minutes buys nothing: codexbar
+    polls the providers on its own schedule underneath, so a shorter
+    interval only re-copies a figure that did not move.
+
+    This job runs `headroom refresh`, never `run`. `headroom refresh`
+    takes Headroom State's own lock
+    (`litellm_maintainer.paths.headroom_lock_path`) and never the
+    maintainer lock, so this job never queues behind, or ahead of, the
+    tick or the Observation Journal watcher (ADR 0002; headroom spec,
+    decision 14).
+
+    `policy_path` is passed through as a literal `--policy` argument
+    string, never read here, the same rule `build_plist_spec` follows
+    for the tick.
+
+    Warning: pass `env_path` as an ABSOLUTE path. launchd runs a job
+    from `/`, and `cli._default_env_path` resolves `.env.local` relative
+    to the working directory, so a relative path here resolves nothing.
+    """
+    arguments: list[str] = [
+        python_executable,
+        "-m",
+        "litellm_maintainer.cli",
+        "headroom",
+        "refresh",
+        "--policy",
+        policy_path,
+    ]
+    if home is not None:
+        arguments += ["--home", home]
+    if env_path is not None:
+        arguments += ["--env", env_path]
+    return PlistSpec(
+        label=label,
+        program_arguments=tuple(arguments),
+        tick_seconds=interval_minutes * 60,
+        standard_out_path=standard_out_path,
+        standard_error_path=standard_error_path,
+    )
 
 
 def render_plist(spec: PlistSpec) -> bytes:

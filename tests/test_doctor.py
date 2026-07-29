@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from litellm_maintainer.codexbar import CodexbarExtraWindow, CodexbarIdentity, CodexbarReading, CodexbarWindow
 from litellm_maintainer.doctor import Diagnosis, diagnose, render_text
 from litellm_maintainer.feed import parse_feed
 from litellm_maintainer.litellm_patches import REQUIRED_PATCHES, inspect_patches
@@ -472,3 +473,729 @@ def test_a_launchagents_directory_that_cannot_be_read_does_not_fail_the_tick_che
 
     assert check.ok is True
     assert "not checked" in check.detail
+
+
+# --- Ticket 07: a rotted Headroom mapping is a named finding ----------------
+#
+# Every part of the Headroom capability degrades to the same symptom: no
+# Headroom. These tests cover the five conditions the ticket names, plus
+# the two states doctor must never confuse: a healthy machine that declares
+# no source at all (silence, no finding, no warning), and a healthy machine
+# that declares one (every check passes, `diagnose` still exits 0).
+
+
+def _reading(
+    *,
+    provider_id: str = "claude",
+    account_email: str | None = None,
+    extra_windows: tuple[CodexbarExtraWindow, ...] = (),
+) -> CodexbarReading:
+    return CodexbarReading(
+        provider=provider_id,
+        identity=CodexbarIdentity(provider_id=provider_id, account_email=account_email),
+        primary=CodexbarWindow(used_percent=10, window_minutes=300, resets_at=None),
+        secondary=None,
+        tertiary=None,
+        extra_windows=extra_windows,
+        updated_at="2026-07-28T20:52:00Z",
+        error=None,
+    )
+
+
+def _policy_with_headroom(**headroom_overrides):
+    headroom = {"sources": {"provider:claude": "codexbar:claude/"}}
+    headroom.update(headroom_overrides)
+    return parse_policy(_policy_raw(headroom=headroom))
+
+
+def test_a_declared_source_matching_no_reading_fails():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(provider_id="claude2"),)
+
+    check = _check(diagnose(**kwargs), "headroom.mapped.provider:claude")[0]
+
+    assert check.ok is False
+    assert "matches no Reading" in check.detail
+    assert check.remedy is not None
+
+
+def test_a_declared_source_matching_several_readings_fails():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (
+        _reading(provider_id="claude", account_email=None),
+        _reading(provider_id="claude", account_email=None),
+    )
+
+    check = _check(diagnose(**kwargs), "headroom.mapped.provider:claude")[0]
+
+    assert check.ok is False
+    assert "matches 2 Readings" in check.detail
+
+
+def test_a_declared_source_matching_exactly_one_reading_passes():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(),)
+
+    check = _check(diagnose(**kwargs), "headroom.mapped.provider:claude")[0]
+
+    assert check.ok is True
+
+
+def test_no_headroom_readings_produces_no_mapping_checks():
+    """`headroom_readings=None` means the caller could not measure: no
+    binary, no source, or a failed run. A check that cannot measure must
+    not fail."""
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = None
+
+    assert _check(diagnose(**kwargs), "headroom.mapped.") == []
+
+
+# --- Defect 4: a failed codexbar run is its own failed Check ----------------
+#
+# Before this fix, `_headroom_readings` returned `None` for a binary that
+# ran and failed (non-zero exit, a timeout, output its parser could not
+# read) exactly the same as for "Policy declares no source" or "the binary
+# is missing". `_headroom_mapping_checks` then emitted nothing, and
+# `doctor` exited 0 while codexbar failed on every real invocation --
+# though this module's own header comment claimed every such case "already
+# produces its own Check".
+
+
+def test_a_failed_codexbar_run_produces_its_own_failed_check():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = None
+    kwargs["headroom_run_error"] = "codexbar exited 1: rate limited"
+
+    check = _check(diagnose(**kwargs), "headroom.readings")[0]
+
+    assert check.ok is False
+    assert "rate limited" in check.detail
+    assert check.remedy is not None
+    assert diagnose(**kwargs).ok is False
+
+
+def test_a_successful_run_raises_no_readings_check():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(),)
+    kwargs["headroom_run_error"] = None
+
+    assert _check(diagnose(**kwargs), "headroom.readings") == []
+
+
+def test_a_machine_declaring_no_source_raises_no_readings_check_even_given_an_error():
+    """The capability-off rule wins regardless: a machine declaring no
+    `headroom.sources` produces NO check at all, even if a caller passed
+    an error string through by mistake."""
+    policy = parse_policy(_policy_raw())
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = None
+    kwargs["headroom_run_error"] = "codexbar exited 1"
+
+    assert _check(diagnose(**kwargs), "headroom.readings") == []
+
+
+def test_the_binary_missing_from_the_path_fails():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_binary_present"] = False
+
+    check = _check(diagnose(**kwargs), "headroom.binary")[0]
+
+    assert check.ok is False
+    assert "codexbar" in check.detail
+    assert check.remedy is not None
+
+
+def test_the_binary_on_the_path_passes():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_binary_present"] = True
+
+    check = _check(diagnose(**kwargs), "headroom.binary")[0]
+
+    assert check.ok is True
+
+
+# --- Ticket 09: a declared slot the Reading no longer publishes ------------
+#
+# `headroom.sources.<id>.windows` names what codexbar's three slots
+# measure, for a provider like Gemini whose slots hold one quota per
+# model. Losing a slot -- a rename, or codexbar dropping the field --
+# must read as a named finding, the same as losing an `extraRateWindows`
+# id already does.
+
+
+def _gemini_reading(*, primary: bool = True, secondary: bool = True, tertiary: bool = True):
+    return CodexbarReading(
+        provider="gemini",
+        identity=CodexbarIdentity(provider_id="gemini", account_email="operator@example.com"),
+        primary=CodexbarWindow(used_percent=100, window_minutes=1440, resets_at=None)
+        if primary
+        else None,
+        secondary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None)
+        if secondary
+        else None,
+        tertiary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None)
+        if tertiary
+        else None,
+        extra_windows=(),
+        updated_at="2026-07-28T20:52:30Z",
+        error=None,
+    )
+
+
+def _policy_with_gemini_windows(
+    *,
+    members: dict[str, list[str]] | None = None,
+    unmeasured: list[str] | None = None,
+):
+    source: dict = {
+        "source": "codexbar:gemini/operator@example.com",
+        "windows": {
+            "primary": "gemini-pro",
+            "secondary": "gemini-flash",
+            "tertiary": "gemini-flash-lite",
+        },
+    }
+    if members is not None:
+        source["members"] = members
+    if unmeasured is not None:
+        source["unmeasured"] = unmeasured
+    return parse_policy(
+        _policy_raw(
+            headroom={"sources": {"pool:gemini": source}},
+            declared=[
+                {
+                    "alias": "claude-gemini-pro",
+                    "litellm_params": {"model": "gemini/gemini-pro"},
+                    "entitlement_pool": "gemini",
+                    "sub_allowance": True,
+                }
+            ],
+        )
+    )
+
+
+def test_a_declared_slot_still_published_passes():
+    policy = _policy_with_gemini_windows()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_gemini_reading(),)
+
+    checks = _check(diagnose(**kwargs), "headroom.window.pool:gemini.")
+    assert len(checks) == 3
+    assert all(check.ok for check in checks)
+
+
+def test_a_declared_slot_the_reading_no_longer_publishes_fails():
+    policy = _policy_with_gemini_windows()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    # Codexbar dropped 'secondary' from this Reading entirely.
+    kwargs["headroom_readings"] = (_gemini_reading(secondary=False),)
+
+    check = _check(diagnose(**kwargs), "headroom.window.pool:gemini.secondary")[0]
+
+    assert check.ok is False
+    assert "no longer" in check.detail
+    assert check.remedy is not None
+
+    # The other two slots still publish, so they still pass.
+    for slot in ("primary", "tertiary"):
+        assert _check(diagnose(**kwargs), f"headroom.window.pool:gemini.{slot}")[0].ok is True
+
+
+def test_no_windows_declared_produces_no_slot_checks():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(),)
+
+    assert _check(diagnose(**kwargs), "headroom.window.") == []
+
+
+# --- Ticket 10: `members` says which Health Key draws on each slot --------
+#
+# Every one of these three checks is static: Policy and the Feed alone,
+# no live codexbar Reading. `_all_ok_kwargs` sets no `headroom_readings`
+# at all here, on purpose -- these checks must still fire without one.
+
+
+def test_an_admitted_health_key_no_member_claims_fails():
+    # `members` is absent entirely: silence must not read as "every Health
+    # Key is already assigned".
+    policy = _policy_with_gemini_windows(members=None)
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.member.unclaimed.pool:gemini")[0]
+
+    assert check.ok is False
+    assert "claude-gemini-pro" in check.detail
+    assert check.remedy is not None
+
+
+def test_every_admitted_health_key_claimed_passes():
+    policy = _policy_with_gemini_windows(members={"gemini-pro": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.member.unclaimed.pool:gemini")[0]
+
+    assert check.ok is True
+
+
+def test_a_declared_sub_allowance_with_no_members_fails():
+    policy = _policy_with_gemini_windows(members={"gemini-pro": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.member.empty.pool:gemini.gemini-flash")[0]
+
+    assert check.ok is False
+    assert check.remedy is not None
+    # The slot that does name a member still passes.
+    assert _check(diagnose(**kwargs), "headroom.member.empty.pool:gemini.gemini-pro")[0].ok is True
+
+
+def test_a_member_naming_no_known_health_key_fails():
+    policy = _policy_with_gemini_windows(
+        members={"gemini-pro": ["claude-gemini-pro", "claude-a-typo"]}
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(
+        diagnose(**kwargs), "headroom.member.unknown.pool:gemini.gemini-pro.claude-a-typo"
+    )[0]
+
+    assert check.ok is False
+    assert check.remedy is not None
+
+
+def test_a_member_naming_a_known_health_key_passes():
+    policy = _policy_with_gemini_windows(members={"gemini-pro": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(
+        diagnose(**kwargs), "headroom.member.unknown.pool:gemini.gemini-pro.claude-gemini-pro"
+    )[0]
+
+    assert check.ok is True
+
+
+def test_no_windows_declared_produces_no_membership_checks():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    assert _check(diagnose(**kwargs), "headroom.member.") == []
+
+
+# --- Ticket 10 fix: a `members` key names a slot OR an extra window --------
+#
+# `_parse_headroom_members` used to require every `members` key to be a slot
+# id `windows` declares. That broke Claude's real Sub-allowance case:
+# `claude-weekly-scoped-fable` is a codexbar `extraRateWindows` id, not one
+# of the three named slots. The parser now accepts both forms, and this
+# Check (`headroom.member.unreachable.<allowance_id>.<member_key>`) is what
+# tells the operator when a key reaches neither -- a live Reading is
+# required to judge that, unlike the three static Checks above.
+
+
+def test_a_member_key_naming_a_declared_slot_raises_no_unreachable_check():
+    policy = _policy_with_gemini_windows(members={"gemini-pro": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_gemini_reading(),)
+
+    assert _check(diagnose(**kwargs), "headroom.member.unreachable.") == []
+
+
+def test_a_member_key_naming_an_extra_window_raises_no_unreachable_check():
+    # 'gemini-extra-window' names no declared slot at all -- it reaches a
+    # figure only because the Reading publishes it under `extraRateWindows`.
+    policy = _policy_with_gemini_windows(members={"gemini-extra-window": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (
+        CodexbarReading(
+            provider="gemini",
+            identity=CodexbarIdentity(provider_id="gemini", account_email="operator@example.com"),
+            primary=CodexbarWindow(used_percent=100, window_minutes=1440, resets_at=None),
+            secondary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None),
+            tertiary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None),
+            extra_windows=(
+                CodexbarExtraWindow(
+                    id="gemini-extra-window",
+                    title="Extra",
+                    window=CodexbarWindow(used_percent=10, window_minutes=10080, resets_at=None),
+                ),
+            ),
+            updated_at="2026-07-28T20:52:30Z",
+            error=None,
+        ),
+    )
+
+    assert _check(diagnose(**kwargs), "headroom.member.unreachable.") == []
+
+
+def test_a_member_key_naming_neither_a_slot_nor_an_extra_window_fails():
+    policy = _policy_with_gemini_windows(members={"gemini-typo": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_gemini_reading(),)
+
+    check = _check(
+        diagnose(**kwargs), "headroom.member.unreachable.pool:gemini.gemini-typo"
+    )[0]
+
+    assert check.ok is False
+    assert "gemini-typo" in check.detail
+    assert check.remedy is not None
+
+
+def test_a_member_key_a_stored_reading_publishes_passes_when_the_live_one_omits_it():
+    # codexbar drops an extra window and restores it between consecutive
+    # calls -- measured 2026-07-29 on `claude-weekly-scoped-fable`, present,
+    # absent and present again across three calls one minute apart. Failing
+    # on that flap sends the operator to correct a correct line.
+    policy = _policy_with_gemini_windows(members={"gemini-extra-window": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_gemini_reading(),)  # publishes no extra window
+    kwargs["headroom_stored_extra_window_ids"] = {"pool:gemini": frozenset({"gemini-extra-window"})}
+
+    check = _check(
+        diagnose(**kwargs), "headroom.member.unreachable.pool:gemini.gemini-extra-window"
+    )[0]
+
+    assert check.ok is True
+    assert "intermittently" in check.detail
+
+
+def test_a_member_key_no_stored_reading_publishes_still_fails():
+    policy = _policy_with_gemini_windows(members={"gemini-typo": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_gemini_reading(),)
+    kwargs["headroom_stored_extra_window_ids"] = {"pool:gemini": frozenset({"some-other-window"})}
+
+    check = _check(diagnose(**kwargs), "headroom.member.unreachable.pool:gemini.gemini-typo")[0]
+
+    assert check.ok is False
+
+
+def test_a_member_key_with_no_live_reading_raises_no_unreachable_check():
+    # No Reading at all means the key cannot be judged -- a Check that
+    # cannot measure must not fail (same rule as `_headroom_mapping_checks`
+    # above).
+    policy = _policy_with_gemini_windows(members={"gemini-typo": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = None
+
+    assert _check(diagnose(**kwargs), "headroom.member.unreachable.") == []
+
+
+# --- Ticket 11: `all_accounts_providers` against `sources`, Policy only ---
+#
+# `codexbar --provider codex` alone returns one Reading; two accounts on
+# one provider need `all_accounts_providers` to name it. Both findings
+# below read Policy alone -- no live Reading needed, unlike the mapping
+# checks above.
+
+
+def test_an_all_accounts_provider_no_source_reaches_fails():
+    policy = _policy_with_headroom(all_accounts_providers=["codex"])
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.all_accounts.unreachable.codex")[0]
+
+    assert check.ok is False
+    assert "no 'headroom.sources' entry reaches" in check.detail
+    assert check.remedy is not None
+
+
+def test_an_all_accounts_provider_a_source_reaches_passes():
+    policy = _policy_with_headroom(
+        sources={
+            "credential:SEAT1_KEY": "codexbar:codex/one@example.com",
+            "credential:SEAT2_KEY": "codexbar:codex/two@example.com",
+        },
+        all_accounts_providers=["codex"],
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.all_accounts.unreachable.codex")[0]
+
+    assert check.ok is True
+
+
+def test_two_sources_sharing_a_provider_id_with_no_marker_fails():
+    policy = _policy_with_headroom(
+        sources={
+            "credential:SEAT1_KEY": "codexbar:codex/one@example.com",
+            "credential:SEAT2_KEY": "codexbar:codex/two@example.com",
+        }
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.all_accounts.unmarked.codex")[0]
+
+    assert check.ok is False
+    assert "credential:SEAT1_KEY" in check.detail
+    assert "credential:SEAT2_KEY" in check.detail
+    assert check.remedy is not None
+    assert "all_accounts_providers" in check.remedy
+
+
+def test_two_sources_sharing_a_provider_id_with_the_marker_passes():
+    policy = _policy_with_headroom(
+        sources={
+            "credential:SEAT1_KEY": "codexbar:codex/one@example.com",
+            "credential:SEAT2_KEY": "codexbar:codex/two@example.com",
+        },
+        all_accounts_providers=["codex"],
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.all_accounts.unmarked.codex")[0]
+
+    assert check.ok is True
+
+
+def test_one_source_per_provider_raises_no_unmarked_finding():
+    # A single account needs no marker at all: nothing to discriminate.
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    assert _check(diagnose(**kwargs), "headroom.all_accounts.unmarked.") == []
+
+
+def test_no_headroom_and_no_all_accounts_providers_raises_no_finding():
+    policy = parse_policy(_policy_raw())
+    feed = parse_feed(_feed_raw())
+    diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
+
+    assert not [c for c in diagnosis.checks if c.name.startswith("headroom.all_accounts.")]
+
+
+def test_an_installed_refresh_job_with_a_mismatched_interval_fails():
+    policy = _policy_with_headroom(interval_minutes=15)
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_installed_interval_seconds"] = 3600  # baked at 60 minutes
+    kwargs["headroom_plist_path"] = "/tmp/headroom.plist"
+
+    check = _check(diagnose(**kwargs), "headroom.refresh_interval")[0]
+
+    assert check.ok is False
+    assert "15" in check.detail
+    assert check.remedy is not None
+    assert "install" in check.remedy
+
+
+def test_an_installed_refresh_job_with_a_matching_interval_passes():
+    policy = _policy_with_headroom(interval_minutes=15)
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_installed_interval_seconds"] = 900
+    kwargs["headroom_plist_path"] = "/tmp/headroom.plist"
+
+    check = _check(diagnose(**kwargs), "headroom.refresh_interval")[0]
+
+    assert check.ok is True
+
+
+def test_no_installed_interval_reads_as_not_checked_not_failed():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_installed_interval_seconds"] = None
+
+    check = _check(diagnose(**kwargs), "headroom.refresh_interval")[0]
+
+    assert check.ok is True
+    assert "not checked" in check.detail
+
+
+def test_a_healthy_machine_with_no_headroom_sources_raises_no_finding_and_no_warning():
+    """Silence is the correct output for a capability that is switched off."""
+    policy = parse_policy(_policy_raw())
+    feed = parse_feed(_feed_raw())
+    diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
+
+    assert not [c for c in diagnosis.checks if c.name.startswith("headroom.")]
+    assert diagnosis.ok is True
+
+
+def test_a_healthy_machine_with_headroom_mapped_still_exits_ok():
+    policy = _policy_with_headroom(interval_minutes=15)
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_readings"] = (_reading(),)
+    kwargs["headroom_binary_present"] = True
+    kwargs["headroom_installed_interval_seconds"] = 900
+    kwargs["headroom_plist_path"] = "/tmp/headroom.plist"
+
+    diagnosis = diagnose(**kwargs)
+
+    assert diagnosis.ok is True
+    headroom_checks = [c for c in diagnosis.checks if c.name.startswith("headroom.")]
+    assert headroom_checks
+    assert all(c.ok for c in headroom_checks)
+
+
+# --- Ticket 12: an `allowances` entry naming an unreachable Allowance ------
+
+
+def test_an_allowances_entry_a_discovered_offering_reaches_passes():
+    policy = parse_policy(
+        _policy_raw(allowances={"provider:openrouter": {"tier": "openrouter-free"}})
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "allowances.provider:openrouter")[0]
+
+    assert check.ok is True
+
+
+def test_an_allowances_entry_no_offering_reaches_fails():
+    policy = parse_policy(
+        _policy_raw(allowances={"provider:not-a-real-provider": {"tier": "some-tier"}})
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "allowances.provider:not-a-real-provider")[0]
+
+    assert check.ok is False
+    assert "no Offering" in check.detail
+    assert check.remedy is not None
+
+
+def test_an_allowances_entry_a_declared_offering_reaches_passes():
+    policy = parse_policy(
+        _policy_raw(
+            declared=[
+                {
+                    "alias": "claude-direct-1",
+                    "litellm_params": {"model": "anthropic/claude-x"},
+                    "entitlement_pool": "claude-subscription",
+                }
+            ],
+            allowances={"pool:claude-subscription": {"tier": "claude-max-5x"}},
+        )
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "allowances.pool:claude-subscription")[0]
+
+    assert check.ok is True
+
+
+def test_no_allowances_block_raises_no_finding():
+    policy = parse_policy(_policy_raw())
+    feed = parse_feed(_feed_raw())
+    diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
+
+    assert not [c for c in diagnosis.checks if c.name.startswith("allowances.")]
+
+
+# --- `unmeasured`: a Health Key that draws on no published window --------
+
+
+def test_an_unmeasured_health_key_counts_as_claimed():
+    # Gemini's three slots hold Pro, Flash and Flash Lite; the same account
+    # serves Gemma, which none of them measures. Stating that is the honest
+    # alternative to filing Gemma under a slot that does not measure it.
+    policy = _policy_with_gemini_windows(
+        members={"gemini-pro": []}, unmeasured=["claude-gemini-pro"]
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.member.unclaimed.pool:gemini")[0]
+
+    assert check.ok is True
+
+
+def test_an_unmeasured_entry_naming_no_known_health_key_fails():
+    policy = _policy_with_gemini_windows(
+        members={"gemini-pro": ["claude-gemini-pro"]}, unmeasured=["gemini:typo"]
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(
+        diagnose(**kwargs), "headroom.unmeasured.unknown.pool:gemini.gemini:typo"
+    )[0]
+
+    assert check.ok is False
+    assert check.remedy is not None
+
+
+def test_an_unmeasured_entry_naming_a_known_health_key_passes():
+    policy = _policy_with_gemini_windows(
+        members={"gemini-pro": []}, unmeasured=["claude-gemini-pro"]
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(
+        diagnose(**kwargs), "headroom.unmeasured.unknown.pool:gemini.claude-gemini-pro"
+    )[0]
+
+    assert check.ok is True
+
+
+def test_a_declared_slot_with_an_explicitly_empty_member_list_passes():
+    # Absent means "nobody assigned it yet"; an empty list means "nothing
+    # admitted draws on it". Gemini's Pro slot is the measured case: the
+    # free plan includes no Pro, and dropping the slot would put Pro's 100%
+    # back into the parent's worst-of computation.
+    policy = _policy_with_gemini_windows(
+        members={"gemini-pro": []}, unmeasured=["claude-gemini-pro"]
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.member.empty.pool:gemini.gemini-pro")[0]
+
+    assert check.ok is True
+
+
+def test_a_declared_slot_absent_from_members_still_fails():
+    policy = _policy_with_gemini_windows(members={"gemini-flash": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.member.empty.pool:gemini.gemini-pro")[0]
+
+    assert check.ok is False
+    assert check.remedy is not None
