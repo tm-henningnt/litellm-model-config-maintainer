@@ -854,6 +854,10 @@ def _headroom_membership_checks(policy: Policy, feed: Feed) -> list[Check]:
         claimed: set[str] = set()
         for health_keys in members_by_allowance.get(allowance_id, {}).values():
             claimed.update(health_keys)
+        # A key the operator states draws on no published window counts as
+        # accounted for. Stating it is the honest alternative to listing it
+        # under a slot that does not measure it.
+        claimed.update(policy.headroom.source_unmeasured.get(allowance_id, ()))
         unclaimed = sorted(admitted_by_allowance.get(allowance_id, set()) - claimed)
         name = f"headroom.member.unclaimed.{allowance_id}"
         if unclaimed:
@@ -885,12 +889,36 @@ def _headroom_membership_checks(policy: Policy, feed: Feed) -> list[Check]:
 
     # Check: a declared Sub-allowance (a slot named in `windows`) with no
     # members at all.
+    #
+    # An ABSENT slot key fails: nobody has assigned this window yet. A slot
+    # key present with an EMPTY list passes: the operator states that
+    # nothing draws on it. The two look alike and mean opposite things.
+    #
+    # Measured 2026-07-29 on the operator's Gemini free plan: its `primary`
+    # slot measures Pro, the free plan includes no Pro, and no Pro model is
+    # admitted. Dropping the slot from `windows` was the only other way to
+    # pass, and it is the wrong one -- an undeclared slot rejoins the
+    # parent's worst-of computation, and Pro reads 100% used, so the whole
+    # Allowance would report exhausted while Flash and Flash Lite sit
+    # untouched. Declaring the slot empty keeps Pro out of that computation
+    # and keeps a truthful home for a Pro model admitted later.
     for allowance_id in sorted(windows_by_allowance):
         declared_slot_ids = set(windows_by_allowance[allowance_id].values())
         members = members_by_allowance.get(allowance_id, {})
         for slot_id in sorted(declared_slot_ids):
             name = f"headroom.member.empty.{allowance_id}.{slot_id}"
-            if members.get(slot_id):
+            if slot_id in members and not members[slot_id]:
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=True,
+                        detail=(
+                            f"{allowance_id!r} declares the Sub-allowance {slot_id!r} "
+                            "with an empty member list: nothing admitted draws on it."
+                        ),
+                    )
+                )
+            elif members.get(slot_id):
                 checks.append(
                     Check(
                         name=name,
@@ -950,6 +978,40 @@ def _headroom_membership_checks(policy: Policy, feed: Feed) -> list[Check]:
                             ),
                         )
                     )
+
+    # Check: an `unmeasured` entry naming no known Health Key. It rots the
+    # same way a `members` entry does, and it rots more quietly: the key it
+    # names publishes nothing either way, so a typo here reads exactly like
+    # a correct line until the real key fires `member.unclaimed`.
+    for allowance_id in sorted(policy.headroom.source_unmeasured):
+        for health_key in policy.headroom.source_unmeasured[allowance_id]:
+            name = f"headroom.unmeasured.unknown.{allowance_id}.{health_key}"
+            if health_key in known_health_keys:
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=True,
+                        detail=f"{health_key!r} is a known Health Key.",
+                    )
+                )
+            else:
+                checks.append(
+                    Check(
+                        name=name,
+                        ok=False,
+                        detail=(
+                            f"'headroom.sources.{allowance_id}.unmeasured' names "
+                            f"{health_key!r}, which matches no Offering the Feed "
+                            "publishes and no Declared Offering's Alias. It may be a "
+                            "typo, or a model the Feed dropped."
+                        ),
+                        remedy=(
+                            f"check {health_key!r} against the Feed and against "
+                            "'declared', then correct or remove it from "
+                            f"'headroom.sources.{allowance_id}.unmeasured'"
+                        ),
+                    )
+                )
     return checks
 
 

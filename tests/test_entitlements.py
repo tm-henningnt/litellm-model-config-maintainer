@@ -23,6 +23,7 @@ from litellm_maintainer.entitlements import (
     FREE,
     METERED,
     UNKNOWN_BASIS,
+    AllowanceHeadroom,
     EntitlementView,
     cost_basis_for_pricing_kind,
     derive,
@@ -532,6 +533,50 @@ def test_an_allowance_whose_every_slot_is_named_publishes_no_headroom_of_its_own
         feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
     )
 
+    # The object is published; only `binding` is absent. Returning `None`
+    # here reported a measured Allowance as unmeasured, and the per-model
+    # figures then reached `guidance` routes and nowhere else (measured
+    # 2026-07-29 on the operator's Gemini free plan).
+    headroom = view.entitlements[0].headroom
+    assert headroom is not None
+    assert headroom.binding is None
+    assert headroom.primary.used_percent == 100
+    assert headroom.secondary.used_percent == 0
+    assert headroom.tertiary.used_percent == 0
+
+
+def test_an_allowance_whose_every_window_is_void_publishes_no_headroom_at_all():
+    # The other reason `binding` cannot be computed, and it means the
+    # opposite: nothing was measured, so the whole object stays absent.
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(
+                    used_percent=100, window_minutes=1440, resets_at="2026-07-26T11:30:00Z"
+                ),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        headroom={
+            "sources": {
+                "provider:prov": {
+                    "source": "codexbar:provider:prov/",
+                    "windows": {"primary": "prov-a"},
+                }
+            }
+        },
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
     assert view.entitlements[0].headroom is None
 
 
@@ -789,3 +834,63 @@ def test_a_remapped_source_publishes_no_headroom_until_a_fresh_reading_matches()
     )
 
     assert view.entitlements[0].headroom is None
+
+
+def test_a_headroom_with_no_binding_renders_without_crashing():
+    # Both renderers read `binding` directly. A `None` there is a measured
+    # Allowance with no whole-Allowance window, so neither may print "—"
+    # (which this output already uses for unmeasured) and neither may raise.
+    from litellm_maintainer.entitlements import _headroom_cell, _headroom_line
+
+    headroom = AllowanceHeadroom(
+        allowance_id="provider:prov",
+        source="codexbar:prov/",
+        provider="prov",
+        account_email=None,
+        updated_at="2026-07-26T11:00:00Z",
+        read_at="2026-07-26T11:00:00Z",
+        age_seconds=60.0,
+        binding=None,
+        primary=None,
+        secondary=None,
+        tertiary=None,
+    )
+
+    line = _headroom_line(headroom)
+    cell = _headroom_cell(headroom)
+
+    assert line is not None
+    assert "no single window caps this Allowance" in line
+    assert cell != "—"
+    assert "0%" not in cell
+
+
+def test_a_window_stating_no_reset_publishes_null_not_the_placeholder():
+    # Measured 2026-07-29: Gemini's Pro slot carries
+    # `resetsAt: "1970-01-01T00:00:00Z"` beside "Resets soon". A reset at
+    # or before the Reading's own timestamp states no reset, so publishing
+    # it raw leaks a placeholder date to every caller.
+    state = HeadroomState(
+        records={
+            "provider:prov": _record(
+                "provider:prov",
+                primary=CodexbarWindow(
+                    used_percent=100, window_minutes=1440, resets_at="1970-01-01T00:00:00Z"
+                ),
+                secondary=CodexbarWindow(used_percent=0, window_minutes=1440, resets_at=None),
+                updated_at="2026-07-26T11:00:00Z",
+            )
+        }
+    )
+    feed = _feed_with(_offering_raw(id="prov:a", provider_id="prov"))
+    policy = _policy(
+        providers={"prov": _provider_rule()},
+        headroom={"sources": {"provider:prov": "codexbar:provider:prov/"}},
+    )
+    report = PlanReport(admitted=("prov:a",))
+
+    view = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    )
+
+    assert view.entitlements[0].headroom.primary.resets_at is None

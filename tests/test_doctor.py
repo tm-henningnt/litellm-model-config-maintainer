@@ -660,7 +660,11 @@ def _gemini_reading(*, primary: bool = True, secondary: bool = True, tertiary: b
     )
 
 
-def _policy_with_gemini_windows(*, members: dict[str, list[str]] | None = None):
+def _policy_with_gemini_windows(
+    *,
+    members: dict[str, list[str]] | None = None,
+    unmeasured: list[str] | None = None,
+):
     source: dict = {
         "source": "codexbar:gemini/operator@example.com",
         "windows": {
@@ -671,6 +675,8 @@ def _policy_with_gemini_windows(*, members: dict[str, list[str]] | None = None):
     }
     if members is not None:
         source["members"] = members
+    if unmeasured is not None:
+        source["unmeasured"] = unmeasured
     return parse_policy(
         _policy_raw(
             headroom={"sources": {"pool:gemini": source}},
@@ -1119,3 +1125,77 @@ def test_no_allowances_block_raises_no_finding():
     diagnosis = diagnose(**_all_ok_kwargs(policy, feed))
 
     assert not [c for c in diagnosis.checks if c.name.startswith("allowances.")]
+
+
+# --- `unmeasured`: a Health Key that draws on no published window --------
+
+
+def test_an_unmeasured_health_key_counts_as_claimed():
+    # Gemini's three slots hold Pro, Flash and Flash Lite; the same account
+    # serves Gemma, which none of them measures. Stating that is the honest
+    # alternative to filing Gemma under a slot that does not measure it.
+    policy = _policy_with_gemini_windows(
+        members={"gemini-pro": []}, unmeasured=["claude-gemini-pro"]
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.member.unclaimed.pool:gemini")[0]
+
+    assert check.ok is True
+
+
+def test_an_unmeasured_entry_naming_no_known_health_key_fails():
+    policy = _policy_with_gemini_windows(
+        members={"gemini-pro": ["claude-gemini-pro"]}, unmeasured=["gemini:typo"]
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(
+        diagnose(**kwargs), "headroom.unmeasured.unknown.pool:gemini.gemini:typo"
+    )[0]
+
+    assert check.ok is False
+    assert check.remedy is not None
+
+
+def test_an_unmeasured_entry_naming_a_known_health_key_passes():
+    policy = _policy_with_gemini_windows(
+        members={"gemini-pro": []}, unmeasured=["claude-gemini-pro"]
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(
+        diagnose(**kwargs), "headroom.unmeasured.unknown.pool:gemini.claude-gemini-pro"
+    )[0]
+
+    assert check.ok is True
+
+
+def test_a_declared_slot_with_an_explicitly_empty_member_list_passes():
+    # Absent means "nobody assigned it yet"; an empty list means "nothing
+    # admitted draws on it". Gemini's Pro slot is the measured case: the
+    # free plan includes no Pro, and dropping the slot would put Pro's 100%
+    # back into the parent's worst-of computation.
+    policy = _policy_with_gemini_windows(
+        members={"gemini-pro": []}, unmeasured=["claude-gemini-pro"]
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.member.empty.pool:gemini.gemini-pro")[0]
+
+    assert check.ok is True
+
+
+def test_a_declared_slot_absent_from_members_still_fails():
+    policy = _policy_with_gemini_windows(members={"gemini-flash": ["claude-gemini-pro"]})
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "headroom.member.empty.pool:gemini.gemini-pro")[0]
+
+    assert check.ok is False
+    assert check.remedy is not None

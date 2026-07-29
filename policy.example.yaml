@@ -443,6 +443,19 @@ declared:
       model: "gemini/example-gemini-flash-lite"
       api_key: "os.environ/EXAMPLE_GEMINI_API_KEY"
 
+  # A model on the same account that NO slot measures. The source
+  # publishes Pro, Flash and Flash Lite; this one draws on its own quota,
+  # and nothing reads it. `headroom.sources` names it under `unmeasured`
+  # below, and it publishes `headroom: null`. No `sub_allowance` here:
+  # there is no window to be capped inside.
+  - alias: "claude-example-gemini-gemma"
+    reference_model: "example-gemini/example-gemini-gemma"
+    cost_basis: "flat_rate"
+    entitlement_pool: "example-gemini"
+    litellm_params:
+      model: "gemini/example-gemini-gemma"
+      api_key: "os.environ/EXAMPLE_GEMINI_API_KEY"
+
   # A Sub-allowance capped inside a TIME window rather than by model --
   # `headroom.sources."pool:example-claude-subscription"` below names
   # `claude-weekly-scoped-fable` directly, with no `windows` entry
@@ -832,6 +845,42 @@ headroom:
         "gemini-pro": ["claude-example-gemini-pro"]
         "gemini-flash": ["claude-example-gemini-flash"]
         "gemini-flash-lite": ["claude-example-gemini-flash-lite"]
+      #
+      # A SLOT NOBODY DRAWS ON KEEPS ITS ENTRY, WITH AN EMPTY LIST.
+      #
+      # An absent slot key and an empty list mean opposite things.
+      # Absent says "nobody has assigned this yet", and `doctor` fails
+      # `headroom.member.empty`. An empty list says "nothing admitted
+      # draws on it", and it passes.
+      #
+      # Measured 2026-07-29 on a free Gemini plan: the plan includes no
+      # Pro, so no Pro model is admitted, and its `primary` slot reads
+      # 100% used. Removing the slot from `windows` was the only other way
+      # to pass, and it is wrong -- an undeclared slot rejoins the
+      # parent's worst-of computation, so the whole Allowance would report
+      # exhausted while Flash and Flash Lite sit untouched. Declare the
+      # slot empty: it keeps Pro out of that computation, and it keeps a
+      # truthful home for a Pro model admitted later.
+      #
+      # A HEALTH KEY THAT DRAWS ON NO PUBLISHED WINDOW GOES IN `unmeasured`.
+      #
+      # A per-model provider can serve a model outside all three slots.
+      # The same Gemini account serves Gemma, and codexbar publishes no
+      # window for it.
+      #
+      # Without this key the operator has two choices, and both are worse
+      # than silence. Leaving the Health Key out fails
+      # `headroom.member.unclaimed`, which is right to fire -- an
+      # unassigned key is normally a gap. Listing it under a slot states
+      # something FALSE about the Reading, the same defect the `windows`
+      # comments above warn about.
+      #
+      # Every Route on a key named here reads `headroom: null`, with or
+      # without the list. The list is how the operator says the silence is
+      # deliberate. `doctor` reports an entry naming no known Health Key,
+      # exactly as it does for `members`.
+      unmeasured:
+        - "claude-example-gemini-gemma"
 
     # Form 2: `claude-weekly-scoped-fable` is a codexbar extra window, not
     # one of Claude's three named slots (its own three ARE nested time

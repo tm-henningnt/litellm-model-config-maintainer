@@ -183,6 +183,8 @@ From the classifier, on both routes and entitlement entries:
 | `allowance_id` | the same key a route carries, so the two answers join |
 | `fair_use` | true when any offering in this allowance declares it |
 | `tier` | the same string a route carries for the same allowance, or `null`. Read it beside `headroom` below: a used share means nothing without the tier it is a share of |
+| `headroom` | how drawn this allowance is, or `null`. `null` means UNMEASURED: no source mapped, no reading yet, or every window void. Never free — do not print it as `0%`. When present it carries `source`, `updated_at`, `read_at`, `age_seconds`, `binding`, the three slots `primary` / `secondary` / `tertiary`, and `extra_windows`. Each slot has `used_percent`, `window_minutes`, `resets_at` and `void`; a void slot reports `used_percent: null`, since its own reset has passed and the stored figure describes a period that ended. `resets_at` is `null` where the source states no reset |
+| `headroom.binding` | the one window that caps the whole allowance, or `null`. **A `null` here is not the same as a `null` `headroom`.** It means the allowance WAS measured and nothing caps it as a whole: policy names every slot a sub-allowance, because the source fills the three slots with one quota per MODEL rather than nested time windows (Gemini: Pro, Flash, Flash Lite). Read the per-route `headroom` in `guidance` for those figures — each route carries its own model's window. The text and Markdown renderings print "per-Route" rather than a dash |
 | `cost_bases` | every basis present |
 | `answering` / `unavailable` / `in_scope` | counts of admitted offerings |
 | `withheld` | offerings the operator deliberately holds back; never probed |

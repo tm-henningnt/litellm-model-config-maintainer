@@ -183,6 +183,13 @@ field existed. Route around it yourself when the figure is high.
 including the windows that are not binding; `guidance` publishes only the one
 that binds, so a route stays one line to read.
 
+On `entitlements`, `headroom.binding` can be `null` while `headroom` itself is
+present. That is not absence. It means nothing caps the allowance as a whole,
+because the source measures one quota per MODEL rather than a nested time
+window — a free Gemini plan reports Pro, Flash and Flash Lite that way. Read
+the per-route figures in `guidance` for those; each route carries its own
+model's window.
+
 ### `not_recommended_because` names why a route is not recommendable
 
 An operator may turn on `headroom.demote_at_full` in Policy. Where that

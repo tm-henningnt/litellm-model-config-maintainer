@@ -795,6 +795,34 @@ Health Key `members` lists binds on the slot; a slot left unnamed in
 before. Where every slot is named, the Allowance publishes no Headroom of
 its own — correct, since nothing then caps it as a whole.
 
+Two shapes need a word each, and both come from the same measurement: the
+operator's own free Gemini plan, mapped 2026-07-29.
+
+**A slot nobody draws on keeps its entry, with an empty list.** The free
+plan includes no Pro, so no Pro model is admitted, and `primary` reads
+100% used. An absent slot key and an empty list mean opposite things:
+absent says "nobody has assigned this yet" and fails
+`headroom.member.empty`; an empty list says "nothing admitted draws on it"
+and passes. Do not drop the slot from `windows` to make the check pass. An
+undeclared slot rejoins the parent's worst-of computation, so the whole
+Allowance would report exhausted while Flash and Flash Lite sit untouched.
+
+**A Health Key that draws on no published window goes in `unmeasured`.**
+The same account serves Gemma, and codexbar publishes no window for it.
+Leaving the key out fails `headroom.member.unclaimed`, which is right to
+fire — an unassigned key is normally a gap. Listing it under a slot states
+something false. So state it:
+
+```yaml
+  unmeasured:
+    - "gemini:gemma-4-26b-a4b-it"
+    - "gemini:gemma-4-31b-it"
+```
+
+Every Route on such a key reads `headroom: null` either way. The list is
+how the operator says the silence is deliberate, and `doctor` reports an
+entry naming no known Health Key.
+
 Since 2026-07-29 (ticket 10) `members` reaches a Feed provider's own
 Offerings, not only a Declared Offering: `gemini` running `mode: all`
 from the Feed can now claim a slot the same way a hand-declared Offering

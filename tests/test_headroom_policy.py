@@ -604,3 +604,76 @@ def test_the_example_policy_ships_with_demote_at_full_off():
     policy = load_policy(example)
 
     assert policy.headroom.demote_at_full is False
+
+
+# --- `unmeasured`: a Health Key that draws on no published window --------
+#
+# Gemini's three slots hold Pro, Flash and Flash Lite. The same account also
+# serves Gemma, which none of the three measures. Before this key the
+# operator could only leave Gemma out (and fail `member.unclaimed`) or file
+# it under a slot that does not measure it (and state something false).
+
+
+def test_a_mapping_source_may_name_unmeasured_health_keys():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "windows": {"primary": "gemini-pro"},
+                "members": {"gemini-pro": ["gemini:gemini-3-pro"]},
+                "unmeasured": ["gemini:gemma-4-31b-it"],
+            }
+        }
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.source_unmeasured == {
+        "provider:gemini": ("gemini:gemma-4-31b-it",)
+    }
+
+
+def test_no_unmeasured_key_declares_none():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {"pool:claude-subscription": "codexbar:claude/operator@example.com"}
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.source_unmeasured == {}
+
+
+def test_a_health_key_both_measured_and_unmeasured_is_rejected():
+    # A Health Key draws on one window or on none. Stating both leaves the
+    # reader no way to know which the operator meant.
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "windows": {"primary": "gemini-pro"},
+                "members": {"gemini-pro": ["gemini:gemini-3-pro"]},
+                "unmeasured": ["gemini:gemini-3-pro"],
+            }
+        }
+    }
+
+    with pytest.raises(PolicyError, match="draws on one window or on none"):
+        parse_policy(raw)
+
+
+def test_an_unmeasured_value_that_is_not_a_list_is_rejected():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "unmeasured": "gemini:gemma-4-31b-it",
+            }
+        }
+    }
+
+    with pytest.raises(PolicyError):
+        parse_policy(raw)

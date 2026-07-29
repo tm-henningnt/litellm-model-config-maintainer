@@ -153,7 +153,7 @@ HEADROOM_KEYS = {
 # measures. `members` is optional and, when present, names which Health Keys
 # draw on each declared slot. See `Headroom`, `_parse_headroom_windows` and
 # `_parse_headroom_members`.
-HEADROOM_SOURCE_ENTRY_KEYS = {"source", "windows", "members"}
+HEADROOM_SOURCE_ENTRY_KEYS = {"source", "windows", "members", "unmeasured"}
 # The only three slot names a `windows` mapping may use. They are codexbar's
 # own `primary`/`secondary`/`tertiary` fields, never an operator's own name
 # for one.
@@ -759,6 +759,14 @@ class Headroom:
     # never as "no Sub-allowance exists": `source_windows` still names the
     # slot, and `doctor` reports the gap.
     source_members: dict[str, dict[str, tuple[str, ...]]] = field(default_factory=dict)
+    # The Health Keys the operator states draw on NO window this source
+    # publishes, keyed by Allowance id. Read only by `doctor`, to keep
+    # `headroom.member.unclaimed` from firing on a key that is correctly
+    # unassigned — Gemini serves Gemma beside Pro, Flash and Flash Lite,
+    # and none of the three slots measures it. Every Route on such a key
+    # publishes `headroom: null` with or without this list; the list is
+    # how the operator says the silence is deliberate.
+    source_unmeasured: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1294,10 +1302,11 @@ def _parse_headroom(raw: Any) -> Headroom:
     sources: dict[str, str] = {}
     source_windows: dict[str, dict[str, str]] = {}
     source_members: dict[str, dict[str, tuple[str, ...]]] = {}
+    source_unmeasured: dict[str, tuple[str, ...]] = {}
     for allowance_id, entry in sources_raw.items():
         key = f"headroom.sources.{allowance_id}"
         allowance_id = _require_allowance_id(allowance_id, key)
-        source, windows, members = _parse_headroom_source_entry(entry, key)
+        source, windows, members, unmeasured = _parse_headroom_source_entry(entry, key)
         rest = source.removeprefix("codexbar:")
         if rest == source or "/" not in rest:
             raise PolicyError(
@@ -1308,6 +1317,8 @@ def _parse_headroom(raw: Any) -> Headroom:
             source_windows[allowance_id] = windows
         if members:
             source_members[allowance_id] = members
+        if unmeasured:
+            source_unmeasured[allowance_id] = unmeasured
 
     demote_at_full = _require_bool(
         raw.get("demote_at_full", False), "headroom.demote_at_full"
@@ -1335,13 +1346,14 @@ def _parse_headroom(raw: Any) -> Headroom:
         timeout_seconds=timeout_seconds,
         source_windows=source_windows,
         source_members=source_members,
+        source_unmeasured=source_unmeasured,
         all_accounts_providers=all_accounts_providers,
     )
 
 
 def _parse_headroom_source_entry(
     raw: Any, key: str
-) -> tuple[str, dict[str, str], dict[str, tuple[str, ...]]]:
+) -> tuple[str, dict[str, str], dict[str, tuple[str, ...]], tuple[str, ...]]:
     """Parse one `headroom.sources` value: a plain string, or a mapping.
 
     A plain string means "every slot is a parent window", unchanged from
@@ -1351,11 +1363,25 @@ def _parse_headroom_source_entry(
     quota per model rather than nested time windows, and `members`
     (optional): which Health Keys draw on each declared slot (ticket 10).
 
-    Returns `(source, windows, members)`. `windows` and `members` are `{}`
-    for a plain string, and for a mapping that names neither key at all.
+    `unmeasured` (optional) names the Health Keys that draw on NO window
+    this source publishes. Every slot a per-model provider fills is one
+    quota, and a provider can serve a model outside all of them: Gemini's
+    three slots hold Pro, Flash and Flash Lite, and the same account also
+    serves Gemma, which none of the three measures.
+
+    Without this key the operator has two choices, and both are worse than
+    silence. Leaving such a Health Key out fails
+    `doctor`'s `headroom.member.unclaimed`, which is right to fire — an
+    unassigned key is normally a gap. Listing it under a slot states
+    something FALSE about the Reading, the same defect the `windows`
+    comments already warn about. So state it here instead. A key named
+    here publishes `headroom: null` — unknown, exactly as it should.
+
+    Returns `(source, windows, members, unmeasured)`. The last three are
+    empty for a plain string, and for a mapping that names none of them.
     """
     if isinstance(raw, str):
-        return raw, {}, {}
+        return raw, {}, {}, ()
     if not isinstance(raw, dict):
         raise PolicyError(f"'{key}' must be a string or a mapping")
     _reject_unknown_keys(raw, HEADROOM_SOURCE_ENTRY_KEYS, key)
@@ -1369,7 +1395,18 @@ def _parse_headroom_source_entry(
         declared_slot_ids=set(windows.values()),
         windows_key=f"{key}.windows",
     )
-    return source, windows, members
+    unmeasured_raw = _require_list(raw.get("unmeasured", []), f"{key}.unmeasured")
+    unmeasured = tuple(
+        _require_str(item, f"{key}.unmeasured[{i}]") for i, item in enumerate(unmeasured_raw)
+    )
+    claimed = {health_key for keys in members.values() for health_key in keys}
+    for health_key in unmeasured:
+        if health_key in claimed:
+            raise PolicyError(
+                f"'{key}.unmeasured' names {health_key!r}, which '{key}.members' "
+                "also claims. A Health Key draws on one window or on none."
+            )
+    return source, windows, members, unmeasured
 
 
 def _parse_headroom_windows(raw: Any, key: str) -> dict[str, str]:

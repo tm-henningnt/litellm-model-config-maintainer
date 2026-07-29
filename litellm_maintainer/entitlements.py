@@ -39,6 +39,7 @@ from litellm_maintainer.headroom import (
     HeadroomState,
     binding_window,
     reading_age_seconds,
+    stated_reset,
     window_is_void,
 )
 from litellm_maintainer.plan import PlanReport
@@ -151,10 +152,14 @@ class AllowanceHeadroom:
     """One Allowance's Headroom, as `entitlements` reports it (ticket 04).
 
     Built by `describe_headroom` from a `HeadroomRecord`, the clock and
-    Policy's `schedule.maximum_staleness_hours`. `binding` is never
-    `None` here: `describe_headroom` returns `None` outright, rather than
-    an `AllowanceHeadroom` with nothing to bind on, when every window is
-    void or the Reading carries none at all.
+    Policy's `schedule.maximum_staleness_hours`. `describe_headroom`
+    returns `None` outright — no object at all — when nothing was
+    measured: every window is void, or the Reading carries none.
+
+    `binding` is `None` for the one other reason, and it is not absence:
+    Policy names every slot as a Sub-allowance, so nothing caps the
+    Allowance as a whole and each Route reads its own window. The object
+    is still published, carrying those windows.
 
     `updated_at` is codexbar's own timestamp; `read_at` is ours.
     `age_seconds` is computed from `updated_at`, never from `read_at`
@@ -168,7 +173,11 @@ class AllowanceHeadroom:
     updated_at: str | None
     read_at: str
     age_seconds: float | None
-    binding: BindingWindow
+    # `None` means the Allowance was measured and nothing caps it as a
+    # whole: every slot is a declared Sub-allowance, so each Route reads
+    # its own window instead. It never means unmeasured -- a whole
+    # `headroom` of `null` means that.
+    binding: BindingWindow | None
     primary: HeadroomWindowView | None
     secondary: HeadroomWindowView | None
     tertiary: HeadroomWindowView | None
@@ -184,11 +193,15 @@ class AllowanceHeadroom:
             "updated_at": self.updated_at,
             "read_at": self.read_at,
             "age_seconds": self.age_seconds,
-            "binding": {
-                "used_percent": self.binding.used_percent,
-                "window_minutes": self.binding.window_minutes,
-                "resets_at": self.binding.resets_at,
-            },
+            "binding": (
+                {
+                    "used_percent": self.binding.used_percent,
+                    "window_minutes": self.binding.window_minutes,
+                    "resets_at": self.binding.resets_at,
+                }
+                if self.binding is not None
+                else None
+            ),
             "primary": self.primary.as_dict() if self.primary else None,
             "secondary": self.secondary.as_dict() if self.secondary else None,
             "tertiary": self.tertiary.as_dict() if self.tertiary else None,
@@ -204,7 +217,15 @@ def _window_view(
     now: datetime,
     maximum_staleness_hours: float,
 ) -> HeadroomWindowView | None:
-    """One window as `entitlements` reports it, or `None` when absent."""
+    """One window as `entitlements` reports it, or `None` when absent.
+
+    `resets_at` comes from `stated_reset`, never from the raw window. A
+    reset at or before the Reading's own timestamp states no reset, and
+    publishing it raw leaks a placeholder to callers. Measured 2026-07-29:
+    Gemini's Pro slot carries `resetsAt: "1970-01-01T00:00:00Z"` beside
+    `resetDescription: "Resets soon"`, and `entitlements` published the
+    epoch verbatim.
+    """
     if window is None:
         return None
     void = window_is_void(
@@ -216,7 +237,7 @@ def _window_view(
     return HeadroomWindowView(
         used_percent=None if void else window.used_percent,
         window_minutes=window.window_minutes,
-        resets_at=window.resets_at,
+        resets_at=stated_reset(window, reading_updated_at=reading_updated_at),
         void=void,
     )
 
@@ -247,16 +268,27 @@ def describe_headroom(
 ) -> AllowanceHeadroom | None:
     """Build the Headroom `entitlements` publishes for one Allowance.
 
-    `None` when the Reading carries no window at all (measured
-    2026-07-28: `openrouter` and `deepseek` both answer this way), every
-    `primary`/`secondary`/`tertiary` window is void, or `named_slots`
-    (Policy's `headroom.sources.<id>.windows` keys) covers every slot the
-    Reading states. The last case is ticket 09's: where every slot is a
-    declared Sub-allowance, nothing caps the Allowance as a whole, and
-    that is the correct Headroom to publish for it — not a figure
-    borrowed from whichever slot happens to read worst. Every state here
-    is absence, and absence must never read as a healthy 0% (headroom
-    spec, decisions 2 and 8).
+    `None` when nothing was measured: the Reading carries no window at all
+    (measured 2026-07-28: `openrouter` and `deepseek` both answer this
+    way), or every `primary`/`secondary`/`tertiary` window is void.
+    Absence must never read as a healthy 0% (headroom spec, decisions 2
+    and 8).
+
+    A `binding` of `None` inside a PRESENT object means something else:
+    the Allowance was measured, and `named_slots` (Policy's
+    `headroom.sources.<id>.windows` keys) covers every slot the Reading
+    states, so nothing caps the Allowance as a whole. That is ticket 09's
+    case, and publishing no whole-Allowance figure for it is correct — a
+    figure borrowed from whichever slot reads worst would be a lie.
+
+    Returning `None` for that case as well was wrong. Measured 2026-07-29
+    on the operator's Gemini free plan, whose three slots hold Pro, Flash
+    and Flash Lite: `entitlements` published nothing at all for the
+    Allowance, so the one command documented for reading Allowance state
+    reported a measured Allowance as unmeasured. The per-model figures
+    reached `guidance` routes and nowhere else. The object now carries
+    them, with `binding: null` stating that no single figure caps the
+    whole.
     """
     reading = record.reading
     binding = binding_window(
@@ -266,7 +298,18 @@ def describe_headroom(
         named_slots=named_slots,
     )
     if binding is None:
-        return None
+        # Tell "nothing was measured" apart from "every slot is a declared
+        # Sub-allowance". Recompute with no slot named: a figure here means
+        # the Reading does hold live windows, and only Policy's own slot
+        # mapping removed them from the whole-Allowance computation.
+        if named_slots and binding_window(
+            reading,
+            now=now,
+            maximum_staleness_hours=maximum_staleness_hours,
+        ) is None:
+            return None
+        if not named_slots:
+            return None
 
     def view(window: CodexbarWindow | None) -> HeadroomWindowView | None:
         return _window_view(
@@ -940,10 +983,20 @@ def _headroom_line(headroom: AllowanceHeadroom | None) -> str | None:
     Absence — Policy names no source, no Reading exists yet, or every
     window in it is void — prints nothing here. It must never print a
     reassuring 0%.
+
+    A present Headroom with no `binding` prints a different line: the
+    Allowance WAS measured, and Policy names every slot a Sub-allowance,
+    so no single window caps it. Read the per-Route figures in `guidance`.
     """
     if headroom is None:
         return None
     binding = headroom.binding
+    if binding is None:
+        return (
+            "  headroom: no single window caps this Allowance; every slot is a "
+            f"Sub-allowance — read each Route in guidance — {format_age(headroom.age_seconds)} "
+            f"({headroom.source})"
+        )
     window = f" ({binding.window_minutes:.0f} min)" if binding.window_minutes else ""
     resets = f", resets {binding.resets_at}" if binding.resets_at else ""
     percent = format_used_percent(binding.used_percent)
@@ -958,6 +1011,10 @@ def _headroom_cell(headroom: AllowanceHeadroom | None) -> str:
     if headroom is None:
         return "—"
     binding = headroom.binding
+    if binding is None:
+        # Measured, and nothing caps the whole Allowance. Never "—", which
+        # this table already uses for unmeasured.
+        return f"per-Route ({format_age(headroom.age_seconds)})"
     percent = format_used_percent(binding.used_percent)
     return f"{percent} ({format_age(headroom.age_seconds)})"
 

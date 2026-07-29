@@ -136,6 +136,15 @@ Health Key is its Offering id, and a Declared Offering's is its Alias,
 because the Health Key is already the one name this system records
 either kind of Offering under. Matched exactly — never a glob, a prefix
 or a regular expression.
+
+A slot can be declared with an empty `members` list, and a Health Key can
+be named in `unmeasured` beside `members`. Both state a deliberate
+silence, and both are needed because the alternative is a false claim.
+An empty list says nothing admitted draws on this slot; the slot still
+leaves the parent's worst-of computation, which is why the operator
+declares it rather than dropping it. `unmeasured` names a Health Key that
+draws on no window the source publishes at all. A Route on either reads
+no Headroom.
 _Avoid_: sub-pool, nested quota, tier
 
 **Exhausted**:
