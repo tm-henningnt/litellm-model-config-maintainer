@@ -1585,6 +1585,31 @@ def _headroom_stored_extra_window_ids(home: Path) -> dict[str, frozenset[str]]:
     }
 
 
+def _headroom_staleness_warnings(policy, home: Path | None) -> tuple[str, ...]:
+    """Which mapped Allowances stopped refreshing, for `doctor`.
+
+    Delegates to `headroom.headroom_source_warnings`, so `doctor` cannot
+    disagree with the warning `guidance` prints beside the same figure.
+
+    Returns `()` when Policy declares no source, and on an unreadable
+    state file: a check that cannot measure must not fail.
+    """
+    from litellm_maintainer.headroom import headroom_source_warnings, read_headroom
+    from litellm_maintainer.paths import headroom_path
+
+    if not policy.headroom.sources:
+        return ()
+    try:
+        state = read_headroom(headroom_path(home))
+    except Exception:  # noqa: BLE001 - an unreadable state file fails no check
+        return ()
+    return headroom_source_warnings(
+        headroom_policy=policy.headroom,
+        headroom_state=state,
+        now=datetime.now(timezone.utc),
+    )
+
+
 def _headroom_readings(policy) -> tuple[tuple | None, str | None]:
     """Ask codexbar for every mapped provider's CURRENT identity.
 
@@ -1736,6 +1761,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         # only to keep a `members` check from failing on a window codexbar
         # drops between calls; see `_headroom_mapping_checks`.
         headroom_stored_extra_window_ids=_headroom_stored_extra_window_ids(home),
+        # The same answer `guidance` and `entitlements` publish as warnings,
+        # rendered here as a Check. One derivation, two surfaces.
+        headroom_staleness_warnings=_headroom_staleness_warnings(policy, home),
     )
 
     if getattr(args, "json", False):

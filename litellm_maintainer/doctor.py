@@ -22,6 +22,7 @@ from datetime import datetime
 from typing import Any
 
 from litellm_maintainer.codexbar import CodexbarReading
+from litellm_maintainer.headroom import HEADROOM_STALE_MULTIPLIER
 from litellm_maintainer.entitlements import allowance_id_for_declared, allowance_id_for_provider
 from litellm_maintainer.feed import Feed
 from litellm_maintainer.fetch import staleness_warning
@@ -1060,6 +1061,55 @@ def _headroom_membership_checks(policy: Policy, feed: Feed) -> list[Check]:
     return checks
 
 
+def _headroom_staleness_checks(policy: Policy, warnings: tuple[str, ...]) -> list[Check]:
+    """One Check per mapped Allowance whose Headroom stopped refreshing.
+
+    `warnings` comes from `headroom.headroom_source_warnings`, the same
+    function `guidance` and `entitlements` already publish. This is a
+    second RENDERING of that answer, never a second derivation of it: a
+    `doctor` check that could disagree with the warning printed beside a
+    figure would be worse than no check at all.
+
+    It exists because the two surfaces answer different questions. A
+    warning travels beside an answer, so a caller reading `guidance` sees
+    it. `doctor` is what an operator runs to ask "is this instance
+    healthy", and a refresh job that stopped is exactly that question.
+    Measured 2026-07-29: the job was never registered, Headroom State sat
+    4.9 hours stale, every figure kept publishing, and `doctor` exited 0.
+
+    Reads no clock and no file of its own, so it stays pure.
+    """
+    if not policy.headroom.sources:
+        return []
+    if not warnings:
+        return [
+            Check(
+                name="headroom.refresh_current",
+                ok=True,
+                detail=(
+                    f"every one of the {len(policy.headroom.sources)} mapped "
+                    "Allowances has a Headroom refreshed within "
+                    f"{HEADROOM_STALE_MULTIPLIER} refresh intervals."
+                ),
+            )
+        ]
+    return [
+        Check(
+            name="headroom.refresh_current",
+            ok=False,
+            detail="; ".join(warnings),
+            remedy=(
+                "check the refresh job is loaded with "
+                "'launchctl list | grep headroom-refresh'. Install it with "
+                "'litellm-maintainer headroom install', then run the "
+                "'launchctl load' command it prints. Read "
+                "'state/headroom-refresh.err.log' when the job is loaded and "
+                "the Reading is still stale"
+            ),
+        )
+    ]
+
+
 def _headroom_run_check(policy: Policy, run_error: str | None) -> Check | None:
     """Check: whether the LIVE codexbar run made for the checks above
     actually answered.
@@ -1190,6 +1240,7 @@ def diagnose(
     headroom_installed_interval_seconds: int | None = None,
     headroom_plist_path: str = "",
     headroom_stored_extra_window_ids: dict[str, frozenset[str]] | None = None,
+    headroom_staleness_warnings: tuple[str, ...] = (),
 ) -> Diagnosis:
     """Run every check and return the `Diagnosis`.
 
@@ -1284,6 +1335,7 @@ def diagnose(
     checks.extend(
         _headroom_mapping_checks(policy, headroom_readings, headroom_stored_extra_window_ids)
     )
+    checks.extend(_headroom_staleness_checks(policy, headroom_staleness_warnings))
     run_check = _headroom_run_check(policy, headroom_run_error)
     if run_check is not None:
         checks.append(run_check)

@@ -223,6 +223,18 @@ litellm-maintainer headroom install --policy $LITELLM_MAINTAINER_HOME/policy.yam
 
 Then reload the job with the `launchctl` command `install` prints.
 
+`doctor` reports the same fault as `headroom.refresh_current`. It renders
+`headroom_source_warnings`, the function `guidance` and `entitlements`
+already publish, so the two cannot disagree. Measured 2026-07-29: the job
+was written to disk and never registered, Headroom State sat 4.9 hours
+stale, every figure kept publishing, and `doctor` exited 0. Writing the
+plist is not installing it — run the `launchctl load` command the install
+prints, then confirm:
+
+```
+launchctl list | grep headroom-refresh
+```
+
 A `guidance` or `entitlements` warning naming a stale Headroom, with no
 matching `doctor` failure, points at the refresh job itself rather than
 the mapping: check that `no.tallmaker.litellm-maintainer.headroom-refresh`

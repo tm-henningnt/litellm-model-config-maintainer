@@ -1267,3 +1267,46 @@ def test_a_mapped_allowance_no_offering_reaches_raises_no_tier_check():
     kwargs = _all_ok_kwargs(policy, feed)
 
     assert _check(diagnose(**kwargs), "allowances.tier_unstated.") == []
+
+
+# --- A refresh job that stopped, added 2026-07-29 ------------------------
+#
+# Measured that day: the job was never registered, Headroom State sat 4.9
+# hours stale, every figure kept publishing, and `doctor` exited 0.
+# `guidance` and `entitlements` had warned all along; `doctor` had not.
+
+
+def test_a_stale_headroom_fails_a_check_naming_the_job():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_staleness_warnings"] = (
+        "'provider:claude''s Headroom was last refreshed 4.9 h ago",
+    )
+
+    check = _check(diagnose(**kwargs), "headroom.refresh_current")[0]
+
+    assert check.ok is False
+    assert "4.9 h ago" in check.detail
+    assert check.remedy is not None
+    assert "headroom-refresh" in check.remedy
+
+
+def test_a_current_headroom_passes_the_check():
+    policy = _policy_with_headroom()
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+    kwargs["headroom_staleness_warnings"] = ()
+
+    check = _check(diagnose(**kwargs), "headroom.refresh_current")[0]
+
+    assert check.ok is True
+
+
+def test_a_machine_with_no_headroom_source_raises_no_staleness_check():
+    # The capability is off. Silence is the correct output.
+    policy = parse_policy(_policy_raw())
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    assert _check(diagnose(**kwargs), "headroom.refresh_current") == []

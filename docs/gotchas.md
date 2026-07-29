@@ -1044,3 +1044,38 @@ this Allowance is measured. The operator mapped it, the source reads it, and
 `doctor` checks that mapping. Hiding a true figure to spare a reader one join
 is the same trade this project refused for the Gemini Pro window, and the
 answer is the same: state the fact, never hide the measurement.
+
+## Writing the refresh plist is not installing it
+
+`headroom install` writes the launchd plist and prints a `launchctl load`
+command. It never calls `launchctl` itself. So the install looks complete,
+and nothing runs.
+
+Measured 2026-07-29. The plist sat on disk for five hours. Headroom State's
+`read_at` never moved past the last manual refresh. Every Reading kept
+publishing, `age_seconds` grew, and no figure was wrong — only old.
+
+Two things hid it:
+
+- **A stale Headroom fails nothing.** `guidance` and `entitlements` publish
+  the old figures with a warning in `warnings`, which a caller reading a
+  single field never sees.
+- **`doctor` exited 0.** Its one related check, `headroom.refresh_interval`,
+  reported "not checked: no headroom-refresh job is installed" and passed.
+  A check that cannot measure must not fail — correct on its own, and it
+  meant an absent job produced no failing check anywhere.
+
+`doctor` now fires `headroom.refresh_current` where any mapped Allowance
+has not refreshed in `HEADROOM_STALE_MULTIPLIER` intervals. Confirm an
+install with:
+
+```
+launchctl list | grep headroom-refresh
+```
+
+An empty result means the job is not registered, whatever is on disk.
+
+A downstream consumer reported its Readings as coming "from the installed
+`headroom refresh` job". They came from a manual run. The figures were real
+and current when read, so the findings held — but nobody had verified the
+pipeline ran on its own, and the claim went unchallenged for a day.
