@@ -801,3 +801,50 @@ from the Feed can now claim a slot the same way a hand-declared Offering
 always could, keyed by its own Offering id. `policy.example.yaml` still
 maps Gemini through three Declared Offerings, because a public example
 needs no live Feed credential; the mechanism is the same either way.
+
+## Verify a source against the provider's own dashboard before you map it
+
+`doctor` reports a mapping that broke. Nothing reports a source that was
+wrong all along. Check each provider by hand, once, before you map it, and
+compare a drawn Allowance against an untouched one.
+
+Measured 2026-07-29 against the operator's own dashboards:
+
+```
+claude       89% weekly, 19% 5-hour, 61% fable    exact
+clinepass    100% monthly, 0% on two others       exact
+codex        0% used                              exact
+codex        reset time                           SYNTHESISED
+opencodego   0% weekly                            WRONG: the dashboard read 43%
+gemini       Pro / Flash / Flash Lite             a shape the dashboard does not show
+```
+
+**OpenCode Go reads its figure from local state.** `codexbar --provider
+opencodego` states `(local)` as its source, so it reports what the CLI on
+this machine last recorded, never what the server counts. It stated 0%
+against a dashboard reading 43%. That error runs in the permissive
+direction, which is the one that costs: with `headroom.demote_at_full`
+set, a drained Allowance would never be demoted. Leave it unmapped.
+
+**Codex states a reset it computes.** `resetsAt` reads exactly
+`updatedAt` plus the window, recomputed on every call, so it moves 15
+minutes further out on each refresh and never arrives. The dashboard
+stated 12:12 where codexbar stated 10:16Z. The USED figure is correct;
+the reset is not. Read `resets_at` from a provider that states a real one
+— Claude states `Jul 30 18:59Z` and the dashboard agrees to the minute.
+
+**Gemini's slots are not the dashboard's windows.** The dashboard states a
+5-hour window and a weekly window, both 0%. codexbar states three
+per-model figures instead, and its Pro figure of 100% corresponds to
+nothing the dashboard shows: the free plan grants no Pro at all. The Flash
+figures do agree with the dashboard's 0%, so a Flash Route reads
+correctly. Nothing captures the aggregate windows the dashboard shows,
+because codexbar does not publish them for this provider.
+
+**A Headroom states what is spent. It never states how fast.** The
+operator's `claude-fable-5` may draw at most half the Claude weekly
+allowance, and it draws faster per token than its siblings. Measured
+2026-07-29: the weekly window read 89% and fable's own window read 61%, so
+every Claude Route bound at 89% and fable looked no worse than the rest.
+Reading that as "fable is as safe as the others" is wrong, and no figure
+here can say so. Price the output, not the Headroom.

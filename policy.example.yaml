@@ -734,7 +734,22 @@ headroom:
     # Reading leaves the Allowance with no Headroom, and says nothing.
     "pool:claude-subscription": "codexbar:claude/"
     "provider:cline": "codexbar:clinepass/"
-    "provider:opencode-go": "codexbar:opencodego/"
+    #
+    # VERIFY A SOURCE AGAINST THE PROVIDER'S DASHBOARD BEFORE MAPPING IT.
+    # `doctor` reports a mapping that broke. Nothing reports one that was
+    # wrong from the start.
+    #
+    # OpenCode Go is deliberately absent. Measured 2026-07-29: `codexbar
+    # --provider opencodego` stated 0% on its weekly window while the
+    # provider's own dashboard read 43%. Its source reads `(local)`, so it
+    # reports what this machine's CLI last recorded and never what the
+    # server counts. The error runs in the permissive direction, which is
+    # the one that costs: with `demote_at_full` set, a drained Allowance
+    # would never be demoted.
+    #
+    # Compare a drawn Allowance against an untouched one, once, by hand.
+    # See `docs/gotchas.md`, "Verify a source against the provider's own
+    # dashboard before you map it".
     #
     # TWO SEATS, ONE PROVIDER. Both share `providerID: "codex"` and
     # differ only by `accountEmail` — the addresses below are
