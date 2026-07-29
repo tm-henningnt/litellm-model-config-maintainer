@@ -118,10 +118,24 @@ Policy, never inferred, and it names no percentage — the provider sets
 that and can change it without telling us.
 
 A Reading may measure a Sub-allowance on its own, separately from its
-parent Allowance. Policy names the window that measures it, beside the
-`sub_allowance` declaration, because containment still runs one way: a
-Route binds on the worse of its own window and its parent's, never the
-reverse.
+parent Allowance. A Route binds on the worse of its own window and its
+parent's, never the reverse — containment still runs one way.
+
+Two questions, two fields, never one. `sub_allowance: true` answers
+whether an exhaustion reaches pool mates: HEALTH containment, read by
+`reduce.py` through `entitlements.sub_allowance_keys`. `members`, named
+in `headroom.sources.<id>` beside a declared slot, answers which window
+a Route binds on: HEADROOM membership. An Offering can carry one without
+the other — a pool mate whose own window nobody has read yet still needs
+`sub_allowance: true` so its failure stays contained, and a Route named
+in `members` needs `sub_allowance: true` too, since Headroom membership
+never substitutes for it.
+
+`members` is keyed by Health Key, never by Alias alone: a Feed Offering's
+Health Key is its Offering id, and a Declared Offering's is its Alias,
+because the Health Key is already the one name this system records
+either kind of Offering under. Matched exactly — never a glob, a prefix
+or a regular expression.
 _Avoid_: sub-pool, nested quota, tier
 
 **Exhausted**:

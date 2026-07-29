@@ -51,6 +51,7 @@ from litellm_maintainer.headroom import (
     HeadroomState,
     reading_age_seconds,
     route_binding_window,
+    slot_id_for_health_key,
 )
 from litellm_maintainer.notify import PreviousRunState
 from litellm_maintainer.plan import PlanReport
@@ -598,13 +599,15 @@ def _route_headroom(
     reads for the parent figure, never a second copy of it.
 
     `sub_allowance_window_id` names the id that measures THIS Route's own
-    Sub-allowance, or `None` for an ordinary Route: a codexbar
-    `extraRateWindows` id, or an operator-chosen slot id from
-    `slot_windows` (ticket 09). Passing it makes this Route bind on the
-    WORSE of its Allowance's own windows and that window (headroom spec,
-    decision 12; CONTEXT.md, "Sub-allowance"): a sibling Route on the same
-    Allowance that names no Sub-allowance is unaffected, because
-    `route_binding_window` reads it for this call alone.
+    Sub-allowance, or `None` for an ordinary Route. The caller resolves it
+    by Health Key against Policy's `members` map
+    (`headroom.slot_id_for_health_key`, ticket 10), so it always names a
+    slot id from `slot_windows` when it names anything at all. Passing it
+    makes this Route bind on the WORSE of its Allowance's own windows and
+    that window (headroom spec, decision 12; CONTEXT.md, "Sub-allowance"):
+    a sibling Route on the same Allowance that names no Sub-allowance is
+    unaffected, because `route_binding_window` reads it for this call
+    alone.
 
     `slot_windows` is Policy's `headroom.sources.<id>.windows` mapping
     for THIS Route's Allowance (`Headroom.source_windows`), passed
@@ -809,6 +812,13 @@ def derive(
             headroom_sources=policy.headroom.sources,
             now=now,
             maximum_staleness_hours=staleness_hours,
+            # `offering_id` is this Discovered Offering's own Health Key
+            # (CONTEXT.md, "Health Key"), so a Feed provider running
+            # `mode: all` can now claim a slot exactly the way a Declared
+            # Offering always could — the gap ticket 10 closes.
+            sub_allowance_window_id=slot_id_for_health_key(
+                policy.headroom.source_members.get(allowance_id), offering_id
+            ),
             slot_windows=policy.headroom.source_windows.get(allowance_id),
         )
 
@@ -902,7 +912,10 @@ def derive(
             headroom_sources=policy.headroom.sources,
             now=now,
             maximum_staleness_hours=staleness_hours,
-            sub_allowance_window_id=declared.sub_allowance_window,
+            sub_allowance_window_id=slot_id_for_health_key(
+                policy.headroom.source_members.get(declared_allowance_id),
+                declared.health_key,
+            ),
             slot_windows=policy.headroom.source_windows.get(declared_allowance_id),
         )
         rows_by_model.setdefault(model_key, []).append(

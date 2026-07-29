@@ -155,10 +155,21 @@ Read the failing check's `remedy` line. It names the exact fix:
   `headroom.sources.<allowance_id>: "codexbar:<providerID>/<accountEmail>"`.
 - `headroom.binary` FAILED: install the binary named in
   `headroom.command`, or correct that field.
-- `headroom.sub_allowance_window.<alias>` FAILED: codexbar stopped
-  publishing the named window. Run `codexbar --format json`, read this
-  Reading's `extraRateWindows`, and correct `sub_allowance_window` on the
-  Declared Offering.
+- `headroom.window.<allowance_id>.<slot>` FAILED: codexbar stopped
+  publishing a slot named in `headroom.sources.<allowance_id>.windows`.
+  Run `codexbar --provider <id> --format json`, confirm the slot still
+  exists, and correct the mapping.
+- `headroom.member.unclaimed.<allowance_id>` FAILED: an admitted Health
+  Key on this Allowance answers, but no `members` entry claims it. Run
+  `codexbar --provider <id>`, read the labels, and add the Health Key to
+  `headroom.sources.<allowance_id>.members` under the slot it measures.
+- `headroom.member.empty.<allowance_id>.<slot>` FAILED: a declared slot
+  names no Health Key at all. Add one under
+  `headroom.sources.<allowance_id>.members.<slot>`.
+- `headroom.member.unknown.<allowance_id>.<slot>.<health_key>` FAILED: the
+  named Health Key matches no Offering the Feed publishes and no Declared
+  Offering's Alias — a typo, or a model the Feed dropped. Correct or
+  remove it.
 - `headroom.refresh_interval` FAILED: you edited
   `headroom.interval_minutes` and did not re-install the job. Run:
 

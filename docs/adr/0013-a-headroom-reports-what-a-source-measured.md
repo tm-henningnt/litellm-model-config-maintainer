@@ -83,9 +83,19 @@ one Allowance at once. Measured 2026-07-29, Gemini fills the same three
 slots with one quota per model — Pro, Flash and Flash Lite. Its free plan
 includes no Pro, so Pro reads fully drawn while the other two read
 untouched, and the worst-of rule then reports a drained Allowance that
-answers normally. Gemini is therefore not mapped. Read the labels in
-`codexbar --provider <id>` before mapping one. See `docs/gotchas.md`,
-"codexbar's three window slots do not mean one thing".
+answers normally. Gemini is therefore not mapped, as this ADR first
+wrote it. Read the labels in `codexbar --provider <id>` before mapping
+one. See `docs/gotchas.md`, "codexbar's three window slots do not mean
+one thing".
+
+**Update, 2026-07-29 (tickets 09 and 10).** Gemini is now mappable.
+Policy names each of the three slots as its own Sub-allowance
+(`headroom.sources.<id>.windows`), and names which Health Key draws on
+each one (`members`). A Route reads its own slot instead of the parent's
+worst-of figure. `members` reaches a Feed provider's own Offerings, not
+only a Declared Offering, so `gemini` running `mode: all` gets a figure
+per model from the one Reading above — the useful half this ADR left out
+when it first shipped.
 
 ## Consequences
 

@@ -320,6 +320,188 @@ def test_the_example_policy_maps_gemini_with_the_windows_mapping():
     }
 
 
+# --- Ticket 10: `members` says which Health Key draws on each slot --------
+#
+# `members` is nested inside a mapping-form source entry, keyed by a slot
+# id `windows` already declares in the SAME entry. A member is a Health
+# Key: a Feed Offering's own id, or a Declared Offering's Alias -- see
+# CONTEXT.md, "Health Key".
+
+
+def test_a_mapping_source_may_name_members():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "windows": {
+                    "primary": "gemini-pro",
+                    "secondary": "gemini-flash",
+                    "tertiary": "gemini-flash-lite",
+                },
+                "members": {
+                    "gemini-flash": [
+                        "gemini:gemini-3-flash-preview",
+                        "gemini:gemini-3.5-flash",
+                    ],
+                },
+            }
+        }
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.source_members["provider:gemini"] == {
+        "gemini-flash": ("gemini:gemini-3-flash-preview", "gemini:gemini-3.5-flash"),
+    }
+
+
+def test_a_member_may_name_a_declared_offerings_alias():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "windows": {"primary": "gemini-pro"},
+                "members": {"gemini-pro": ["claude-fable-5"]},
+            }
+        }
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.source_members["provider:gemini"]["gemini-pro"] == ("claude-fable-5",)
+
+
+def test_no_members_key_declares_none():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "windows": {"primary": "gemini-pro"},
+            }
+        }
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.source_members == {}
+
+
+def test_a_plain_string_source_declares_no_members():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {"pool:claude-subscription": "codexbar:claude/operator@example.com"}
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.source_members == {}
+
+
+def test_a_member_key_naming_no_declared_slot_still_parses():
+    """A `members` key may name a codexbar extra window instead of a slot.
+
+    Claude's `claude-weekly-scoped-fable` is an `extraRateWindows` entry,
+    never one of the three named slots, so a rule that demanded a declared
+    slot refused the only honest way to state it. `doctor` reports a key
+    that reaches neither.
+    """
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "pool:claude-subscription": {
+                "source": "codexbar:claude/",
+                "members": {"claude-weekly-scoped-fable": ["claude-fable-5"]},
+            }
+        }
+    }
+
+    policy = parse_policy(raw)
+
+    members = policy.headroom.source_members["pool:claude-subscription"]
+    assert members["claude-weekly-scoped-fable"] == ("claude-fable-5",)
+
+
+def test_members_with_no_windows_at_all_still_parses():
+    """Policy never fails to parse over a member key.
+
+    Measured 2026-07-28: codexbar published
+    `claude-weekly-scoped-all-model` at 18:48Z and had dropped it by
+    20:52Z. A Policy naming a window the vendor retires must not stop the
+    Generator for every provider.
+    """
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "members": {"gemini-pro": ["gemini:gemini-3-pro-preview"]},
+            }
+        }
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.source_members["provider:gemini"]["gemini-pro"] == (
+        "gemini:gemini-3-pro-preview",
+    )
+
+
+def test_a_members_value_that_is_not_a_list_is_rejected():
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "windows": {"primary": "gemini-pro"},
+                "members": {"gemini-pro": "gemini:gemini-3-pro-preview"},
+            }
+        }
+    }
+
+    with pytest.raises(PolicyError, match="headroom.sources.provider:gemini.members.gemini-pro"):
+        parse_policy(raw)
+
+
+def test_a_member_naming_no_known_health_key_still_parses():
+    # A typo, or a model the Feed dropped: Policy parsing never fails on
+    # this. `doctor` reports the gap (ticket 10).
+    raw = _valid_policy_dict()
+    raw["headroom"] = {
+        "sources": {
+            "provider:gemini": {
+                "source": "codexbar:gemini/operator@example.com",
+                "windows": {"primary": "gemini-pro"},
+                "members": {"gemini-pro": ["gemini:no-such-offering"]},
+            }
+        }
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.headroom.source_members["provider:gemini"]["gemini-pro"] == (
+        "gemini:no-such-offering",
+    )
+
+
+def test_the_example_policy_declares_members_for_every_gemini_slot():
+    from pathlib import Path
+
+    from litellm_maintainer.policy import load_policy
+
+    example = Path(__file__).parent.parent / "policy.example.yaml"
+    policy = load_policy(example)
+
+    members = policy.headroom.source_members["pool:example-gemini"]
+    assert members == {
+        "gemini-pro": ("claude-example-gemini-pro",),
+        "gemini-flash": ("claude-example-gemini-flash",),
+        "gemini-flash-lite": ("claude-example-gemini-flash-lite",),
+    }
+
+
 def test_demote_at_full_defaults_false_when_the_headroom_block_names_no_flag():
     raw = _valid_policy_dict()
     raw["headroom"] = {"sources": {}}

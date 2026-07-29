@@ -125,7 +125,6 @@ DECLARED_KEYS = {
     "entitlement",
     "entitlement_pool",
     "sub_allowance",
-    "sub_allowance_window",
     "reference_model",
     "cost_basis",
     "pricing",
@@ -136,11 +135,13 @@ PACING_ENTRY_KEYS = {"concurrency", "minimum_interval_seconds"}
 SCHEDULE_KEYS = {"enabled", "interval_minutes", "require_proxy", "maximum_staleness_hours"}
 SAFETY_KEYS = {"maximum_removal_share", "snapshot_count"}
 HEADROOM_KEYS = {"command", "interval_minutes", "sources", "demote_at_full", "timeout_seconds"}
-# The two keys a `headroom.sources` entry may carry when it is written as a
-# mapping instead of a plain string. `source` is required; `windows` is
+# The three keys a `headroom.sources` entry may carry when it is written as a
+# mapping instead of a plain string. `source` is required. `windows` is
 # optional and, when present, names what each of codexbar's three slots
-# measures. See `Headroom` and `_parse_headroom_windows`.
-HEADROOM_SOURCE_ENTRY_KEYS = {"source", "windows"}
+# measures. `members` is optional and, when present, names which Health Keys
+# draw on each declared slot. See `Headroom`, `_parse_headroom_windows` and
+# `_parse_headroom_members`.
+HEADROOM_SOURCE_ENTRY_KEYS = {"source", "windows", "members"}
 # The only three slot names a `windows` mapping may use. They are codexbar's
 # own `primary`/`secondary`/`tertiary` fields, never an operator's own name
 # for one.
@@ -402,34 +403,6 @@ class DeclaredOffering:
     # without telling us.
     sub_allowance: bool = False
 
-    # The id that measures THIS sub-allowance, named beside
-    # `sub_allowance`. It resolves against either of two things a Reading
-    # can carry:
-    #
-    # - a codexbar `extraRateWindows` id, as it always has. Measured
-    #   2026-07-28: Claude's Reading carries `claude-weekly-scoped-fable`
-    #   beside its ordinary `primary`/`secondary`/`tertiary` windows.
-    # - a slot id the operator named in this Allowance's
-    #   `headroom.sources.<id>.windows` (`Headroom.source_windows`), for a
-    #   provider whose three named slots hold one quota per MODEL rather
-    #   than nested time windows. Gemini is the measured case: `gemini-pro`
-    #   names the `primary` slot, so a Route naming it binds on `primary`
-    #   alone, never on the worst of all three.
-    #
-    # `None` when `sub_allowance` is set but no id measures it: the Route
-    # then binds on the parent Allowance's windows alone, and publishes no
-    # sub-figure. Naming an id with `sub_allowance` unset is refused,
-    # because an id with no declared sub-allowance to attach it to would
-    # bind nothing.
-    #
-    # NEVER derived from the Alias or the provider name. An
-    # `extraRateWindows` id is codexbar's own private string, and it can
-    # rename it at any release with no announcement. A slot id is the
-    # operator's own choice, stated in `headroom.sources`, and guessing one
-    # from a name breaks the day the operator renames it — see ADR 0012 and
-    # CONTEXT.md, "Sub-allowance".
-    sub_allowance_window: str | None = None
-
     # The Canonical Model id in the Feed that serves the SAME model as
     # this Offering. `guidance` then folds this Offering's Route onto that
     # model's Guidance Row, so the row carries the Feed's score, display
@@ -628,12 +601,36 @@ class Headroom:
 
     A slot NOT named in `windows` stays a parent window and keeps binding
     every Route on the Allowance, exactly as it always has. A slot that IS
-    named leaves the parent computation and binds only the Route whose
-    Declared Offering names it in `sub_allowance_window`. Where every slot
-    is named, the Allowance publishes no Headroom of its own —
-    `headroom.binding_window` then returns `None`, correctly: nothing caps
-    the Allowance as a whole. See `docs/gotchas.md`, "codexbar's three
-    window slots do not mean one thing", and ADR 0012.
+    named leaves the parent computation, and binds only the Route whose
+    Health Key `members` lists under it. Where every slot is named, the
+    Allowance publishes no Headroom of its own — `headroom.binding_window`
+    then returns `None`, correctly: nothing caps the Allowance as a whole.
+    See `docs/gotchas.md`, "codexbar's three window slots do not mean one
+    thing", and ADR 0012.
+
+    The same mapping may also carry `members`: which Health Keys draw on
+    each declared slot, keyed by the slot id `windows` names (ticket 10).
+    A member is a Health Key — a Feed Offering's own id, or a Declared
+    Offering's Alias — matched EXACTLY, never as a glob, a prefix or a
+    regular expression. Measured 2026-07-29: the pattern
+    `gemini-3*-flash*`, written for Flash, also matches
+    `gemini-3.1-flash-lite`, so a Route for Flash Lite would silently
+    borrow Flash's own figure.
+
+    Ticket 09 could only attach a slot id to a Declared Offering, through
+    the field it named `sub_allowance_window`. That field is retired: it
+    resolved no Discovered Offering at all, so a per-model provider the
+    Feed itself publishes — Gemini running `mode: all`, the measured case
+    — got the safe half of ticket 09 (its Allowance stopped reporting
+    drained) and not the useful half (no Route reported a figure). Naming
+    a member here reaches BOTH kinds of Offering, because the Health Key is
+    already the one name this system records either kind under
+    (CONTEXT.md, "Health Key").
+
+    A slot `members` never mentions, or a `members` map absent entirely,
+    still leaves that slot named in `windows` and out of the parent
+    computation — a Sub-allowance with nobody assigned yet, not a parent
+    window again. `doctor` reports the gap either way (ticket 10).
 
     Gemini is the measured case: its free plan reports its `Pro` slot
     100% spent while `Flash` and `Flash Lite` report 0, because the plan
@@ -696,6 +693,15 @@ class Headroom:
     # parent window", the byte-identical behaviour this project has always
     # had.
     source_windows: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Which Health Keys draw on each declared Sub-allowance slot, keyed by
+    # Allowance id, each value a mapping of slot id (one of the operator's
+    # own values in `source_windows`, never a slot NAME) to the Health Keys
+    # that draw on it — a Feed Offering's own id, or a Declared Offering's
+    # Alias (ticket 10). Empty for every Allowance whose `sources` entry
+    # named no `members` at all, which reads as "nobody is assigned yet",
+    # never as "no Sub-allowance exists": `source_windows` still names the
+    # slot, and `doctor` reports the gap.
+    source_members: dict[str, dict[str, tuple[str, ...]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -938,17 +944,6 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
             "set 'entitlement_pool', or 'entitlement: shared_pool' if the "
             "credential already groups it."
         )
-    sub_allowance_window = raw.get("sub_allowance_window")
-    if sub_allowance_window is not None:
-        sub_allowance_window = _require_str(
-            sub_allowance_window, f"{prefix}.sub_allowance_window"
-        )
-        if not sub_allowance:
-            raise PolicyError(
-                f"'{prefix}.sub_allowance_window' is set, but "
-                f"'{prefix}.sub_allowance' is not. Name the window beside the "
-                "declaration it measures."
-            )
     reference_model = raw.get("reference_model")
     if reference_model is not None:
         reference_model = _require_str(reference_model, f"{prefix}.reference_model")
@@ -975,7 +970,6 @@ def _parse_declared_offering(index: int, raw: Any) -> DeclaredOffering:
         entitlement=entitlement,
         entitlement_pool=entitlement_pool,
         sub_allowance=sub_allowance,
-        sub_allowance_window=sub_allowance_window,
         reference_model=reference_model,
         cost_basis=cost_basis,
         pricing=pricing,
@@ -1213,6 +1207,7 @@ def _parse_headroom(raw: Any) -> Headroom:
     sources_raw = _require_dict(raw.get("sources", {}), "headroom.sources")
     sources: dict[str, str] = {}
     source_windows: dict[str, dict[str, str]] = {}
+    source_members: dict[str, dict[str, tuple[str, ...]]] = {}
     for allowance_id, entry in sources_raw.items():
         key = f"headroom.sources.{allowance_id}"
         allowance_id = _require_str(allowance_id, key)
@@ -1221,7 +1216,7 @@ def _parse_headroom(raw: Any) -> Headroom:
                 f"'{key}' is not a well-formed Allowance id; it must start with one of "
                 f"{list(_ALLOWANCE_ID_PREFIXES)}"
             )
-        source, windows = _parse_headroom_source_entry(entry, key)
+        source, windows, members = _parse_headroom_source_entry(entry, key)
         rest = source.removeprefix("codexbar:")
         if rest == source or "/" not in rest:
             raise PolicyError(
@@ -1230,6 +1225,8 @@ def _parse_headroom(raw: Any) -> Headroom:
         sources[allowance_id] = source
         if windows:
             source_windows[allowance_id] = windows
+        if members:
+            source_members[allowance_id] = members
 
     demote_at_full = _require_bool(
         raw.get("demote_at_full", False), "headroom.demote_at_full"
@@ -1248,23 +1245,27 @@ def _parse_headroom(raw: Any) -> Headroom:
         demote_at_full=demote_at_full,
         timeout_seconds=timeout_seconds,
         source_windows=source_windows,
+        source_members=source_members,
     )
 
 
-def _parse_headroom_source_entry(raw: Any, key: str) -> tuple[str, dict[str, str]]:
+def _parse_headroom_source_entry(
+    raw: Any, key: str
+) -> tuple[str, dict[str, str], dict[str, tuple[str, ...]]]:
     """Parse one `headroom.sources` value: a plain string, or a mapping.
 
     A plain string means "every slot is a parent window", unchanged from
     before this function existed. A mapping names `source` (required, read
-    exactly like the plain-string form) and, optionally, `windows`: what
-    each of codexbar's three slots measures, for a provider whose slots
-    hold one quota per model rather than nested time windows.
+    exactly like the plain-string form), `windows` (optional): what each of
+    codexbar's three slots measures, for a provider whose slots hold one
+    quota per model rather than nested time windows, and `members`
+    (optional): which Health Keys draw on each declared slot (ticket 10).
 
-    Returns `(source, windows)`. `windows` is `{}` for a plain string, and
-    for a mapping that names no `windows` key at all.
+    Returns `(source, windows, members)`. `windows` and `members` are `{}`
+    for a plain string, and for a mapping that names neither key at all.
     """
     if isinstance(raw, str):
-        return raw, {}
+        return raw, {}, {}
     if not isinstance(raw, dict):
         raise PolicyError(f"'{key}' must be a string or a mapping")
     _reject_unknown_keys(raw, HEADROOM_SOURCE_ENTRY_KEYS, key)
@@ -1272,7 +1273,13 @@ def _parse_headroom_source_entry(raw: Any, key: str) -> tuple[str, dict[str, str
         raise PolicyError(f"'{key}.source' is required")
     source = _require_str(raw["source"], f"{key}.source")
     windows = _parse_headroom_windows(raw.get("windows"), f"{key}.windows")
-    return source, windows
+    members = _parse_headroom_members(
+        raw.get("members"),
+        f"{key}.members",
+        declared_slot_ids=set(windows.values()),
+        windows_key=f"{key}.windows",
+    )
+    return source, windows, members
 
 
 def _parse_headroom_windows(raw: Any, key: str) -> dict[str, str]:
@@ -1288,6 +1295,59 @@ def _parse_headroom_windows(raw: Any, key: str) -> dict[str, str]:
     raw = _require_dict(raw, key)
     _reject_unknown_keys(raw, set(HEADROOM_WINDOW_SLOTS), key)
     return {slot: _require_str(sub_id, f"{key}.{slot}") for slot, sub_id in raw.items()}
+
+
+def _parse_headroom_members(
+    raw: Any, key: str, *, declared_slot_ids: set[str], windows_key: str
+) -> dict[str, tuple[str, ...]]:
+    """Parse a `members` mapping: which Health Keys draw on each slot.
+
+    `None` (the key is absent) reads as "names no member", the same as an
+    empty mapping — a Sub-allowance nobody has assigned yet, reported by
+    `doctor`, never a parse failure (ticket 10).
+
+    Each key names the window its members draw on. It is EITHER a slot id
+    `windows_key` declares, or a codexbar `extraRateWindows` id.
+    `route_binding_window` resolves an extra window first and a declared
+    slot second, so both forms already reach a figure.
+
+    Both stay legal here, and `doctor` reports a key that reaches neither.
+    An earlier rule rejected a key `windows_key` did not declare, on the
+    reasoning that only a typo could produce one. That reasoning was wrong
+    twice.
+
+    It broke the case the Sub-allowance exists for. Claude's
+    `claude-weekly-scoped-fable` is an extra window, not one of the three
+    named slots, so the honest declaration was refused and the operator had
+    to name it under an unused slot instead — stating that Claude's
+    `tertiary` IS the fable window. That is false, and a named slot leaves
+    the parent's own figure, so a real monthly window arriving later would
+    stop binding with no symptom.
+
+    And a Feed change CAN produce an unreachable key. Measured 2026-07-28:
+    codexbar published `claude-weekly-scoped-all-model` at 18:48Z and had
+    dropped it by 20:52Z, moving the figure into `secondary`. A Policy that
+    named it would then fail to parse, so one vendor release would stop the
+    Generator for every provider.
+
+    Each value is a list of Health Keys, read verbatim as exact strings.
+    Never a glob, a prefix or a regular expression: `gemini-3*-flash*`,
+    written for Flash, also matches `gemini-3.1-flash-lite` (measured
+    2026-07-29), so a pattern would silently attach one model's figure to
+    another's Route.
+    """
+    if raw is None:
+        return {}
+    raw = _require_dict(raw, key)
+    members: dict[str, tuple[str, ...]] = {}
+    for slot_id, health_keys_raw in raw.items():
+        slot_id = _require_str(slot_id, key)
+        health_keys_list = _require_list(health_keys_raw, f"{key}.{slot_id}")
+        members[slot_id] = tuple(
+            _require_str(item, f"{key}.{slot_id}[{i}]")
+            for i, item in enumerate(health_keys_list)
+        )
+    return members
 
 
 def load_policy(path: Path) -> Policy:

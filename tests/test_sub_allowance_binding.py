@@ -14,13 +14,22 @@ either way, which hid the case that matters -- fable running dry with the
 rest of the pool untouched. This file pins the fix: a Route binds on the
 WORSE of its Allowance's own windows and its own Sub-allowance's window,
 and containment runs one way, out no, in yes.
+
+Ticket 10 retired `DeclaredOffering.sub_allowance_window`. This file's
+join now runs through Policy's `headroom.sources.<id>.members`. A
+`members` key names either a slot id `windows` declares, or a codexbar
+`extraRateWindows` id, and both forms are legal. Fable's own window,
+`claude-weekly-scoped-fable`, is a genuine extra window, not one of the
+three named slots, so the tests below declare it the honest way: a
+`members` entry naming the extra window id directly, with no `windows`
+entry inventing a slot for it. `route_binding_window` resolves an extra
+window first and a declared slot second, so the id reaches the same
+figure either way.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
-
-import pytest
 
 from litellm_maintainer import guidance
 from litellm_maintainer.codexbar import (
@@ -32,7 +41,7 @@ from litellm_maintainer.codexbar import (
 from litellm_maintainer.feed import parse_feed
 from litellm_maintainer.headroom import HeadroomRecord, HeadroomState
 from litellm_maintainer.plan import PlanReport
-from litellm_maintainer.policy import PolicyError, parse_policy
+from litellm_maintainer.policy import parse_policy
 
 NOW = datetime(2026, 7, 28, 21, 0, tzinfo=timezone.utc)
 
@@ -56,13 +65,16 @@ FEED_RAW = {
     ],
 }
 
-# Two Aliases sharing one pool. `FABLE` names the window that measures its
-# own cap; `OPUS` is an ordinary sibling that names none.
+# The extraRateWindows id codexbar publishes for fable's own window.
+FABLE_WINDOW_ID = "claude-weekly-scoped-fable"
+
+# Two Aliases sharing one pool. `FABLE` is capped inside the pool
+# (`sub_allowance: True`); which window measures its own cap is now named
+# in `headroom.sources` (`_policy`'s own `members` argument), never here.
 FABLE = {
     "alias": "claude-fable-5",
     "entitlement_pool": "claude-subscription",
     "sub_allowance": True,
-    "sub_allowance_window": "claude-weekly-scoped-fable",
     "litellm_params": {"model": "anthropic/fable"},
 }
 OPUS = {
@@ -72,7 +84,9 @@ OPUS = {
 }
 
 
-def _policy(declared):
+def _policy(declared, *, members: dict[str, list[str]] | None = None):
+    if members is None:
+        members = {FABLE_WINDOW_ID: ["claude-fable-5"]}
     return parse_policy(
         {
             "providers": {"openrouter": {"mode": "all"}},
@@ -98,7 +112,20 @@ def _policy(declared):
             # requires Policy to still declare the Allowance AND agree with
             # the stored record's `source` (defect 2), not merely that a
             # record exists under the right key.
-            "headroom": {"sources": {"pool:claude-subscription": "codexbar:claude/"}},
+            "headroom": {
+                "sources": {
+                    "pool:claude-subscription": {
+                        "source": "codexbar:claude/",
+                        # No 'windows' entry: fable's window is a codexbar
+                        # extra window, not one of the three named slots.
+                        # Naming a slot for it would leave the parent's own
+                        # binding computation (ticket 10 measured this on
+                        # 2026-07-28) and would state something false about
+                        # Claude's real Reading.
+                        "members": members,
+                    }
+                }
+            },
         }
     )
 
@@ -107,7 +134,7 @@ def _claude_reading(
     *,
     parent_used_percent: float,
     fable_used_percent: float | None,
-    window_id: str = "claude-weekly-scoped-fable",
+    window_id: str = FABLE_WINDOW_ID,
 ) -> CodexbarReading:
     extra_windows = ()
     if fable_used_percent is not None:
@@ -145,10 +172,10 @@ def _headroom_state(reading: CodexbarReading) -> HeadroomState:
     )
 
 
-def _derive(*, declared, admitted, headroom_state):
+def _derive(*, declared, admitted, headroom_state, members=None):
     return guidance.derive(
         feed=parse_feed(FEED_RAW),
-        policy=_policy(declared),
+        policy=_policy(declared, members=members),
         health={},
         report=PlanReport(
             admitted=admitted,
@@ -165,43 +192,6 @@ def _route(answer, alias):
             if route.alias == alias:
                 return route
     raise AssertionError(f"no Route for {alias!r}")  # pragma: no cover
-
-
-# --- Policy: the window id beside the flag ----------------------------------
-
-
-def test_sub_allowance_true_alone_still_parses_with_no_window():
-    policy = _policy([OPUS, {**FABLE, "sub_allowance_window": None}])
-
-    declared = next(d for d in policy.declared if d.alias == "claude-fable-5")
-    assert declared.sub_allowance is True
-    assert declared.sub_allowance_window is None
-
-
-def test_sub_allowance_window_parses_beside_the_flag():
-    policy = _policy([OPUS, FABLE])
-
-    declared = next(d for d in policy.declared if d.alias == "claude-fable-5")
-    assert declared.sub_allowance_window == "claude-weekly-scoped-fable"
-
-
-def test_a_window_named_without_sub_allowance_set_is_refused():
-    with pytest.raises(PolicyError, match="sub_allowance_window"):
-        _policy(
-            [
-                {
-                    "alias": "claude-fable-5",
-                    "entitlement_pool": "claude-subscription",
-                    "sub_allowance_window": "claude-weekly-scoped-fable",
-                    "litellm_params": {"model": "anthropic/fable"},
-                }
-            ]
-        )
-
-
-def test_a_window_id_that_is_not_a_string_is_refused():
-    with pytest.raises(PolicyError, match="sub_allowance_window"):
-        _policy([{**FABLE, "sub_allowance_window": 7}])
 
 
 # --- The join: a Route binds on the worse of the two ------------------------
@@ -244,19 +234,20 @@ def test_a_drained_parent_reaches_every_route_including_the_sub_allowance():
     assert opus_route.headroom.used_percent == 100
 
 
-def test_a_sub_allowance_with_no_declared_window_binds_on_its_parent_alone():
-    fable_no_window = {**FABLE, "sub_allowance_window": None}
+def test_a_sub_allowance_no_member_lists_binds_on_its_parent_alone():
     reading = _claude_reading(parent_used_percent=70, fable_used_percent=100)
     answer = _derive(
-        declared=[OPUS, fable_no_window],
+        declared=[OPUS, FABLE],
         admitted=("claude-opus-5", "claude-fable-5"),
         headroom_state=_headroom_state(reading),
+        members={},  # nobody assigned to the declared slot yet
     )
 
     fable_route = _route(answer, "claude-fable-5")
 
-    # No window named, so the Route reads the parent's own figure -- the
-    # Reading's fable window at 100% must publish no sub-figure here.
+    # No member names 'claude-fable-5', so the Route reads the parent's
+    # own figure -- the Reading's fable window at 100% must publish no
+    # sub-figure here.
     assert fable_route.headroom is not None
     assert fable_route.headroom.used_percent == 70
 
@@ -271,7 +262,7 @@ def test_nothing_infers_a_window_id_from_an_alias():
         parent_used_percent=70, fable_used_percent=100, window_id="opaque-vendor-string-9f2"
     )
     answer = _derive(
-        declared=[OPUS, FABLE],  # FABLE names "claude-weekly-scoped-fable"
+        declared=[OPUS, FABLE],  # members claims FABLE_WINDOW_ID, not the opaque id
         admitted=("claude-opus-5", "claude-fable-5"),
         headroom_state=_headroom_state(reading),
     )
@@ -302,7 +293,8 @@ def test_a_client_facing_variant_binds_exactly_as_the_alias_it_widens():
 
     # The variant contributes no Route of its own (ADR 0007): it folds
     # onto its sibling's Route as `wide_alias`, so its own Sub-allowance
-    # figure is exactly the sibling's -- nothing extra was declared for it.
+    # figure is exactly the sibling's -- nothing extra was declared for it,
+    # and `members` never lists the variant's own Alias.
     assert fable_route.wide_alias == "claude-fable-5[1m]"
     assert fable_route.headroom is not None
     assert fable_route.headroom.used_percent == 100

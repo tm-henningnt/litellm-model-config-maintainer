@@ -190,6 +190,37 @@ def window_is_void(
 SLOT_NAMES = ("primary", "secondary", "tertiary")
 
 
+def slot_id_for_health_key(
+    members: Mapping[str, tuple[str, ...]] | None, health_key: str
+) -> str | None:
+    """The declared slot id `health_key` draws on, or `None`.
+
+    `members` is Policy's `headroom.sources.<id>.members` mapping for ONE
+    Allowance (`Headroom.source_members`): each declared slot id to the
+    Health Keys that draw on it (ticket 10). `health_key` is a Route's own
+    Health Key — a Feed Offering's id, or a Declared Offering's Alias
+    (`DeclaredOffering.health_key`).
+
+    The caller passes the resolved slot id straight to
+    `route_binding_window`'s `sub_allowance_window_id`, which matches it
+    against `slot_windows` exactly as it always has: this function only
+    answers "which slot, if any", never how the figure is read.
+
+    Returns `None` when `members` is empty or absent (no Sub-allowance
+    declared, or none assigned yet) or when no slot lists `health_key`: an
+    ordinary Route, or an admitted Offering nobody has assigned to a slot
+    (`doctor` reports the gap). A Health Key belongs in one slot; where
+    Policy lists it under two by mistake, the first match in `members`'
+    own iteration order wins.
+    """
+    if not members:
+        return None
+    for slot_id, health_keys in members.items():
+        if health_key in health_keys:
+            return slot_id
+    return None
+
+
 def binding_window(
     reading: CodexbarReading,
     *,

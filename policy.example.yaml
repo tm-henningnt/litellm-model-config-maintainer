@@ -399,33 +399,28 @@ declared:
   # `headroom.sources."pool:example-gemini".windows` mapping below. Each
   # names `entitlement_pool: "example-gemini"`, so `allowance_id_for_declared`
   # reads `pool:example-gemini` for all three -- the same Allowance the
-  # headroom mapping keys on -- and `sub_allowance_window` names the slot
-  # id declared there. Measured 2026-07-29: `codexbar --provider gemini`
-  # labels its three slots `Pro`, `Flash` and `Flash Lite`, one quota per
-  # MODEL rather than a nested time window, so each model gets its own
-  # Sub-allowance instead of sharing one worst-of figure. See
+  # headroom mapping keys on. `sub_allowance: true` still marks each one
+  # capped inside that pool for HEALTH containment (`reduce.py`); which
+  # slot each one's HEADROOM binds on is named separately, in
+  # `headroom.sources."pool:example-gemini".members` below, keyed by each
+  # Offering's own Health Key -- its Alias, since none of these is a
+  # Client-Facing Variant. Measured 2026-07-29: `codexbar --provider
+  # gemini` labels its three slots `Pro`, `Flash` and `Flash Lite`, one
+  # quota per MODEL rather than a nested time window, so each model gets
+  # its own Sub-allowance instead of sharing one worst-of figure. See
   # `docs/gotchas.md`, "codexbar's three window slots do not mean one
   # thing".
   #
-  # LIMITATION: only a Declared Offering can name a slot.
-  # `sub_allowance_window` is a field on a Declared Offering, and a
-  # Discovered Offering has none. So a per-model provider the Feed
-  # publishes gets the safe half of this and not the useful half: naming
-  # the slots keeps them out of the parent's worst-of figure, so the
-  # Allowance stops reporting drained, but no Route can claim a slot and
-  # every one of them reads `headroom: null`.
-  #
-  # Measured 2026-07-29 against the operator's own `gemini` provider,
-  # which runs `mode: all` from the Feed: the Allowance moved from a wrong
-  # 100% to null, and all six Routes read null. Declare such a provider's
-  # models by hand to get per-model figures, or leave the slots unnamed
-  # and the provider unmapped.
+  # A Feed provider running `mode: all` can claim a slot the same way,
+  # naming its own Offering id in `members` instead of a Declared
+  # Offering's Alias -- see the `members` mapping below. These three stay
+  # Declared Offerings only because this is a public example and the
+  # operator's real `gemini` provider needs a live credential.
   - alias: "claude-example-gemini-pro"
     reference_model: "example-gemini/example-gemini-pro"
     cost_basis: "flat_rate"
     entitlement_pool: "example-gemini"
     sub_allowance: true
-    sub_allowance_window: "gemini-pro"
     litellm_params:
       model: "gemini/example-gemini-pro"
       api_key: "os.environ/EXAMPLE_GEMINI_API_KEY"
@@ -435,7 +430,6 @@ declared:
     cost_basis: "flat_rate"
     entitlement_pool: "example-gemini"
     sub_allowance: true
-    sub_allowance_window: "gemini-flash"
     litellm_params:
       model: "gemini/example-gemini-flash"
       api_key: "os.environ/EXAMPLE_GEMINI_API_KEY"
@@ -445,10 +439,26 @@ declared:
     cost_basis: "flat_rate"
     entitlement_pool: "example-gemini"
     sub_allowance: true
-    sub_allowance_window: "gemini-flash-lite"
     litellm_params:
       model: "gemini/example-gemini-flash-lite"
       api_key: "os.environ/EXAMPLE_GEMINI_API_KEY"
+
+  # A Sub-allowance capped inside a TIME window rather than by model --
+  # `headroom.sources."pool:example-claude-subscription"` below names
+  # `claude-weekly-scoped-fable` directly, with no `windows` entry
+  # inventing a slot for it. `sub_allowance: true` here is a different
+  # concern: it marks this Offering capped inside the pool for HEALTH
+  # containment (`reduce.py`, Health State). Which window its HEADROOM
+  # binds on is a separate declaration, in `members` below, and the two
+  # need not agree on a slot at all.
+  - alias: "claude-example-fable"
+    reference_model: "example-anthropic/example-fable"
+    cost_basis: "flat_rate"
+    entitlement_pool: "example-claude-subscription"
+    sub_allowance: true
+    litellm_params:
+      model: "anthropic/example-fable"
+      api_key: "os.environ/EXAMPLE_ANTHROPIC_API_KEY"
 
 # ─────────────────────────────────────────────────────────────
 # client_facing_variants
@@ -730,16 +740,56 @@ headroom:
     # `windows` names what each slot measures instead: an operator-chosen
     # Sub-allowance id, never codexbar's own id (codexbar labels these
     # three slots only in its TEXT output, never in the JSON). A named
-    # slot leaves the worst-of computation above and binds only the Route
-    # naming it in `sub_allowance_window`, in `declared` above
-    # (`claude-example-gemini-pro`, `-flash` and `-flash-lite`). A slot
-    # left unnamed would stay a parent window and keep binding every
-    # Route on the Allowance; naming all three, as here, leaves none, so
-    # this Allowance publishes no Headroom of its own — correct, since
-    # nothing then caps it as a whole.
+    # slot leaves the worst-of computation above; naming all three, as
+    # here, leaves none, so this Allowance publishes no Headroom of its
+    # own — correct, since nothing then caps it as a whole.
+    #
+    # `members` names which Health Key draws on each slot. A key takes
+    # EITHER of two forms:
+    #
+    #   1. A slot id `windows` declares -- Gemini below. Use this form for
+    #      a per-model provider, where `windows` already names the slot.
+    #   2. A codexbar `extraRateWindows` id, named directly, with no
+    #      `windows` entry -- Claude's fable case further below. Use this
+    #      form for a Sub-allowance capped inside a TIME window that is not
+    #      one of the three named slots. `route_binding_window` resolves an
+    #      extra window first and a declared slot second, so both forms
+    #      reach a figure the same way.
+    #
+    # NEVER invent a `windows` slot for form 2. Naming one states something
+    # FALSE about the Reading (that slot IS this window, when it is not),
+    # and it leaves the parent Allowance's own worst-of computation, so a
+    # real slot arriving later on that id would stop binding with no
+    # symptom (measured 2026-07-28 against Claude's `tertiary`).
+    #
+    # a Feed Offering's own id or a Declared Offering's Alias names a
+    # member either way, since none of these examples is a Client-Facing
+    # Variant. A slot named in `windows` but missing from `members` stays
+    # out of the worst-of computation with nobody assigned to it yet;
+    # `doctor` reports that gap rather than staying silent. Match every
+    # entry EXACTLY: never a glob, a prefix or a regular expression.
+    # Measured 2026-07-29, `gemini-3*-flash*` (written for Flash) also
+    # matches `gemini-3.1-flash-lite`, which would silently give Flash
+    # Lite's Route Flash's own figure.
     "pool:example-gemini":
       source: "codexbar:gemini/operator@example.com"
       windows:
         primary: "gemini-pro"
         secondary: "gemini-flash"
         tertiary: "gemini-flash-lite"
+      members:
+        "gemini-pro": ["claude-example-gemini-pro"]
+        "gemini-flash": ["claude-example-gemini-flash"]
+        "gemini-flash-lite": ["claude-example-gemini-flash-lite"]
+
+    # Form 2: `claude-weekly-scoped-fable` is a codexbar extra window, not
+    # one of Claude's three named slots (its own three ARE nested time
+    # windows -- Session, 5-hour, Weekly -- so this Allowance needs no
+    # `windows` mapping of its own; see the plain-string entries above).
+    # `claude-example-fable`'s Route binds on the worse of this window and
+    # the Allowance's own parent window, exactly as an operator-declared
+    # slot would.
+    "pool:example-claude-subscription":
+      source: "codexbar:claude/"
+      members:
+        "claude-weekly-scoped-fable": ["claude-example-fable"]

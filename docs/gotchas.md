@@ -685,14 +685,17 @@ break is invisible unless something names it.
    discriminating one account from another — the exact failure ADR 0009
    and the headroom spec's decision 4 refuse to paper over.
 3. Policy's `headroom.command` binary is not on the PATH.
-4. A declared `sub_allowance_window` id no Reading publishes any more.
-   Measured 2026-07-28: codexbar's own shape moved inside one capture
-   session. At 18:48Z the Claude Reading carried an extra window,
-   `claude-weekly-scoped-all-model`, at 82%, beside
+4. A declared slot (`headroom.sources.<id>.windows`) the Reading no
+   longer publishes. Measured 2026-07-28: codexbar's own shape moved
+   inside one capture session. At 18:48Z the Claude Reading carried an
+   extra window, `claude-weekly-scoped-all-model`, at 82%, beside
    `claude-weekly-scoped-fable` at 59%. At 20:52Z it carried only the
    fable window; the all-model figure had moved into `secondary`. A
-   declared window id can stop being published with no other symptom at
-   all.
+   declared slot can stop being published with no other symptom at all.
+   Three more checks (ticket 10) name a `members` mapping gone stale: an
+   admitted Health Key no member claims, a declared slot with no members,
+   and a member naming no known Health Key. All three read from Policy
+   and the Feed alone, so they fire with no live codexbar Reading at all.
 5. An installed refresh job whose `StartInterval` no longer matches
    Policy's `headroom.interval_minutes`. The job bakes its interval into
    the plist at install time, because it has no gate of its own to
@@ -769,8 +772,7 @@ slot states the same `windowMinutes` — Gemini stated 1440 three times,
 where ClinePass states 300, 10080 and 43200.
 
 A per-model quota is a Sub-allowance in this project's language. Since
-2026-07-29, Policy can name one against either an `extraRateWindows`
-entry, as before, or against one of these three slots directly:
+2026-07-29, Policy can name one of these three slots directly:
 
 ```yaml
 "provider:gemini":
@@ -779,13 +781,23 @@ entry, as before, or against one of these three slots directly:
     primary: "gemini-pro"
     secondary: "gemini-flash"
     tertiary: "gemini-flash-lite"
+  members:
+    "gemini-flash": ["gemini:gemini-3-flash-preview", "gemini:gemini-3.5-flash"]
 ```
 
-A slot named this way leaves the worst-of computation above and binds
-only the Route that names it in `sub_allowance_window`. A slot left
-unnamed stays a parent window and keeps binding every Route, exactly as
-before. Where every slot is named, the Allowance publishes no Headroom
-of its own — correct, since nothing then caps it as a whole.
+A slot named this way leaves the worst-of computation above. `members`
+says which Health Key draws on it — a Feed Offering's own id, or a
+Declared Offering's Alias, matched EXACTLY, never as a glob, a prefix or
+a regular expression: `gemini-3*-flash*`, written for Flash, also
+matches `gemini-3.1-flash-lite` (measured 2026-07-29). Only a Route whose
+Health Key `members` lists binds on the slot; a slot left unnamed in
+`windows` stays a parent window and keeps binding every Route, exactly as
+before. Where every slot is named, the Allowance publishes no Headroom of
+its own — correct, since nothing then caps it as a whole.
 
-`policy.example.yaml` maps Gemini this way, with the measurement recorded
-beside it.
+Since 2026-07-29 (ticket 10) `members` reaches a Feed provider's own
+Offerings, not only a Declared Offering: `gemini` running `mode: all`
+from the Feed can now claim a slot the same way a hand-declared Offering
+always could, keyed by its own Offering id. `policy.example.yaml` still
+maps Gemini through three Declared Offerings, because a public example
+needs no live Feed credential; the mechanism is the same either way.
