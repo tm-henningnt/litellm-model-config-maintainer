@@ -1310,3 +1310,28 @@ def test_a_machine_with_no_headroom_source_raises_no_staleness_check():
     kwargs = _all_ok_kwargs(policy, feed)
 
     assert _check(diagnose(**kwargs), "headroom.refresh_current") == []
+
+
+def test_a_draw_note_naming_no_known_health_key_fails():
+    policy = parse_policy(_policy_raw(draw_notes={"openrouter:gone": "10% of normal"}))
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(diagnose(**kwargs), "draw_notes.unknown.openrouter:gone")[0]
+
+    assert check.ok is False
+    assert check.remedy is not None
+
+
+def test_a_draw_note_naming_a_known_health_key_passes():
+    policy = parse_policy(
+        _policy_raw(draw_notes={"openrouter:vendor/coder-large": "10% of normal"})
+    )
+    feed = parse_feed(_feed_raw())
+    kwargs = _all_ok_kwargs(policy, feed)
+
+    check = _check(
+        diagnose(**kwargs), "draw_notes.unknown.openrouter:vendor/coder-large"
+    )[0]
+
+    assert check.ok is True

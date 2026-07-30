@@ -145,3 +145,36 @@ def test_an_entry_stating_neither_still_parses():
 
     assert policy.allowances["provider:fixed"].tier is None
     assert policy.allowances["provider:fixed"].scale_note is None
+
+
+# --- `draw_notes`: how fast ONE Offering empties its Allowance -----------
+#
+# `scale_note` sizes the Allowance. This states the rate a single Offering
+# draws on it, and the two are different questions: a pool can hold six
+# Offerings that empty it at six rates, and for a subscription Offering the
+# Feed publishes no rate at all.
+
+
+def test_draw_notes_parse_keyed_by_health_key():
+    raw = _valid_policy_dict()
+    raw["draw_notes"] = {"prov:model-a": "10% of the normal rate during preview"}
+
+    policy = parse_policy(raw)
+
+    assert policy.draw_notes["prov:model-a"].startswith("10%")
+
+
+def test_an_absent_draw_notes_block_states_none():
+    policy = parse_policy(_valid_policy_dict())
+
+    assert policy.draw_notes == {}
+
+
+def test_a_draw_note_that_is_not_a_string_is_rejected():
+    # Prose, never a number. A vendor states a multiple, a window and a
+    # promotion; collapsing that to one figure states something it did not.
+    raw = _valid_policy_dict()
+    raw["draw_notes"] = {"prov:model-a": 0.1}
+
+    with pytest.raises(PolicyError, match="draw_notes"):
+        parse_policy(raw)

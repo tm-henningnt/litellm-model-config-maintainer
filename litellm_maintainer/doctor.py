@@ -1110,6 +1110,46 @@ def _headroom_staleness_checks(policy: Policy, warnings: tuple[str, ...]) -> lis
     ]
 
 
+def _draw_notes_checks(policy: Policy, feed: Feed) -> list[Check]:
+    """Check: a `draw_notes` key naming no known Health Key.
+
+    It rots exactly the way a `members` key does, and it rots more
+    quietly: a note on a key nothing matches publishes nothing, and the
+    Route it was written for goes on publishing `draw_note: null`. So the
+    operator sees the line in Policy, believes a caller reads it, and no
+    caller ever does.
+
+    Static: Policy and the Feed alone, no live Reading needed.
+    """
+    if not policy.draw_notes:
+        return []
+    known = {o.id for o in feed.offerings} | {d.health_key for d in policy.declared}
+    checks: list[Check] = []
+    for health_key in sorted(policy.draw_notes):
+        name = f"draw_notes.unknown.{health_key}"
+        if health_key in known:
+            checks.append(
+                Check(name=name, ok=True, detail=f"{health_key!r} is a known Health Key.")
+            )
+        else:
+            checks.append(
+                Check(
+                    name=name,
+                    ok=False,
+                    detail=(
+                        f"'draw_notes' names {health_key!r}, which matches no Offering "
+                        "the Feed publishes and no Declared Offering's Alias. Every "
+                        "Route it was written for publishes 'draw_note: null'."
+                    ),
+                    remedy=(
+                        f"check {health_key!r} against the Feed and against 'declared', "
+                        "then correct or remove it from 'draw_notes'"
+                    ),
+                )
+            )
+    return checks
+
+
 def _headroom_run_check(policy: Policy, run_error: str | None) -> Check | None:
     """Check: whether the LIVE codexbar run made for the checks above
     actually answered.
@@ -1336,6 +1376,7 @@ def diagnose(
         _headroom_mapping_checks(policy, headroom_readings, headroom_stored_extra_window_ids)
     )
     checks.extend(_headroom_staleness_checks(policy, headroom_staleness_warnings))
+    checks.extend(_draw_notes_checks(policy, feed))
     run_check = _headroom_run_check(policy, headroom_run_error)
     if run_check is not None:
         checks.append(run_check)

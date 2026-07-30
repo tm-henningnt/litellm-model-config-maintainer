@@ -940,6 +940,30 @@ headroom:
 # rough equivalence, and inventing a single figure they declined to give
 # would repeat what `metered` already got wrong here: a published list
 # price read as this account's own bill.
+# DRAW NOTES: how fast ONE Offering empties its Allowance.
+#
+# `allowances.<id>.scale_note` sizes the Allowance. This states the rate a
+# single Offering draws on it. A pool can hold six Offerings drawing at six
+# rates, and for a subscription Offering the Feed publishes no rate at all,
+# so nothing else can tell them apart.
+#
+# Keyed by Health Key -- a Feed Offering's own id, or a Declared Offering's
+# Alias. Matched exactly, the same rule `headroom.sources.<id>.members`
+# follows. `doctor` reports a key naming no known Health Key.
+#
+# Prose, never a number. A vendor states a multiple, a window and a
+# promotion at once; one figure would state something it did not. Published
+# on every `guidance` Route, verbatim. NOT on `entitlements`, which is keyed
+# by Allowance and has no Offering to hang it on.
+#
+# Measured 2026-07-30: one preview model billed 10% of its pool's normal
+# rate, and a stacked discount inside one daily window took a further 80%
+# off, compounding to 2%. State the window in UTC. The vendor stated it in
+# its own local time, which was eight hours from the operator's, so read as
+# local it named the wrong half of the day.
+draw_notes:
+  "example-pool:example-preview-model": "Preview: draws 10% of the normal rate. Between 14:00 and 00:00 UTC a stacked discount takes a further 80% off, compounding to 2%. Preview terms; the vendor may end them without notice."
+
 allowances:
   "pool:example-claude-subscription":
     tier: "claude-max-5x"

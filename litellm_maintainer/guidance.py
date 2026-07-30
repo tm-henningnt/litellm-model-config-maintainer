@@ -231,6 +231,13 @@ class Route:
     # `headroom`, exactly as `tier` is read: both answer "a share of
     # WHAT". See `policy.AllowanceInfo.scale_note`.
     scale_note: str | None = None
+    # How fast THIS Offering draws on its Allowance, as the operator
+    # states it in `policy.draw_notes`. Prose, verbatim, ranked by nothing.
+    #
+    # A different question from `scale_note`, which sizes the whole
+    # Allowance: a pool can hold six Offerings that empty it at six rates,
+    # and for a subscription Offering the Feed publishes no rate at all.
+    draw_note: str | None = None
     # This Route's Binding Window figure, or `None`. `None` covers every
     # case that must never read as free capacity: Policy names no
     # `headroom_source` for this Allowance, no Reading has been captured
@@ -362,6 +369,7 @@ class Route:
             "fair_use": self.fair_use,
             "tier": self.tier,
             "scale_note": self.scale_note,
+            "draw_note": self.draw_note,
             "headroom": self.headroom.as_dict() if self.headroom else None,
             "entitlement": self.entitlement,
             "available": self.available,
@@ -907,6 +915,7 @@ def derive(
                 fair_use=False,
                 tier=_tier_for_allowance(policy, allowance_id),
                 scale_note=_scale_note_for_allowance(policy, allowance_id),
+                draw_note=policy.draw_notes.get(offering_id),
                 headroom=route_headroom,
                 demoted_by_headroom=_demoted_by_headroom(
                     route_headroom, demote_at_full=policy.headroom.demote_at_full
@@ -995,6 +1004,7 @@ def derive(
                 fair_use=declared.fair_use,
                 tier=_tier_for_allowance(policy, declared_allowance_id),
                 scale_note=_scale_note_for_allowance(policy, declared_allowance_id),
+                draw_note=policy.draw_notes.get(declared.health_key),
                 headroom=declared_route_headroom,
                 demoted_by_headroom=_demoted_by_headroom(
                     declared_route_headroom, demote_at_full=policy.headroom.demote_at_full

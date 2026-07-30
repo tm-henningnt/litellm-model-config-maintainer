@@ -382,6 +382,24 @@ it: the source publishes no usable name, so a stale Tier after a
 downgrade reads exactly like a current one.
 _Avoid_: plan, level, seat, subscription
 
+**Scale Note**:
+How big an Allowance is, in the operator's own words, where the vendor
+states a size but sells no Tier. Some vendors sell one fixed price, one
+quota, and nothing above or below it, so a Tier has nothing to name.
+Prose, published verbatim, ranked by nothing. Stated in
+`allowances.<id>.scale_note`.
+_Avoid_: quota size, budget, limit
+
+**Draw Note**:
+How fast ONE Offering empties its Allowance, in the operator's own words.
+A Scale Note sizes the Allowance; a Draw Note states the rate a single
+Offering draws on it, and a pool can hold several that draw at several
+rates. Needed because a subscription Offering carries no published rate
+at all. Keyed by Health Key in `draw_notes`, published on every Route for
+that Offering, and on no Entitlement — an Entitlement is keyed by
+Allowance and has no Offering to hang it on.
+_Avoid_: burn rate, cost, multiplier, price
+
 **Headroom**:
 How much of an Allowance is spent, as a source measured it. An Allowance
 stays a key; a Headroom is a Reading about it. Measured, and it lags: a

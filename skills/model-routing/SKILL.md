@@ -247,6 +247,22 @@ nothing. Read either beside `headroom`; a share means little without one.
 
 `null` on both means the operator stated neither, never that no scale exists.
 
+### `draw_note` says how fast ONE model empties the pool
+
+`tier` and `scale_note` size the allowance. `draw_note` states the rate a
+single route draws on it — a different question, and the one that decides which
+model to send bulk work to.
+
+It matters most where nothing else can tell you. A subscription offering
+carries no published rate: `output_usd_per_1m_tokens` reads `null`, and the
+feed scores it not at all. Measured 2026-07-30 on one pool of six models: one
+billed 10% of the normal rate, and 2% inside a daily window, so it did fifty
+times the work per unit drawn. Every rate field on it was `null`, and the two
+models beside it were indistinguishable from it.
+
+Prose. Print it, rank nothing by it, parse nothing out of it. Read it before
+you pick a model inside one allowance, not just between allowances.
+
 ### `not_callable_because` on a row
 
 A row carries `not_callable_because` for the same purpose, with the same value

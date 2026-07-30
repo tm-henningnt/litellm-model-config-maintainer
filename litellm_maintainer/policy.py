@@ -51,6 +51,7 @@ TOP_LEVEL_KEYS = {
     "client_facing_variants",
     "headroom",
     "allowances",
+    "draw_notes",
 }
 CLIENT_FACING_VARIANT_KEYS = {
     "suffix",
@@ -76,6 +77,7 @@ REQUIRED_TOP_LEVEL_KEYS = TOP_LEVEL_KEYS - {
     "client_facing_variants",
     "headroom",
     "allowances",
+    "draw_notes",
 }
 
 PROVIDER_RULE_KEYS = {
@@ -855,6 +857,22 @@ class Policy:
     # the Policy names no `allowances` block, and every Allowance then
     # publishes `tier: null`, so a Policy written before this field
     # behaves exactly as before.
+    # How fast one Offering draws on its Allowance, as the operator states
+    # it, keyed by Health Key. Free prose, published verbatim on every
+    # Route for that Offering, ranked by nothing and parsed by nothing.
+    #
+    # `allowances.<id>.scale_note` answers "how big is this Allowance".
+    # This answers "how fast does THIS model empty it", and the two are
+    # different questions: one belongs to the credential, one to the
+    # model. A pool can hold six Offerings that draw at six rates.
+    #
+    # Measured 2026-07-30 on one pool. `qwen3.8-max-preview` bills at 10%
+    # of the normal Credits rate during its preview, and a stacked
+    # discount takes a further 80% off inside one daily window, so the two
+    # compound to 2%. Fifty times the work per Credit, on one Offering of
+    # six, invisible in every rate the Feed publishes -- it publishes none
+    # for a subscription Offering at all.
+    draw_notes: dict[str, str] = field(default_factory=dict)
     allowances: dict[str, AllowanceInfo] = field(default_factory=dict)
 
 
@@ -1002,6 +1020,28 @@ def _parse_withheld(raw: Any) -> dict[str, str]:
     raw = _require_dict(raw, "withheld")
     for k, v in raw.items():
         _require_str(v, f"withheld.{k}")
+    return dict(raw)
+
+
+def _parse_draw_notes(raw: Any) -> dict[str, str]:
+    """Parse the `draw_notes` block: how fast each Offering draws.
+
+    Keyed by Health Key, the one name this system already records either
+    kind of Offering under — a Feed Offering's own id, or a Declared
+    Offering's Alias. The same key `withheld` and
+    `headroom.sources.<id>.members` use, matched exactly.
+
+    Prose, never a number. A vendor states these as multiples, windows and
+    promotions ("10% of the normal rate during preview, and 20% of that
+    between 22:00 and 08:00 Beijing time"), and collapsing that to one
+    figure would state something the vendor did not. `None` — the block is
+    absent — reads as "the operator states none", the ordinary case.
+    """
+    if raw is None:
+        return {}
+    raw = _require_dict(raw, "draw_notes")
+    for health_key, note in raw.items():
+        _require_str(note, f"draw_notes.{health_key}")
     return dict(raw)
 
 
@@ -1254,6 +1294,7 @@ def parse_policy(raw: Any) -> Policy:
         approved_candidates=_parse_approved_candidates(raw["approved_candidates"]),
         naming=_parse_naming(raw["naming"]),
         withheld=_parse_withheld(raw["withheld"]),
+        draw_notes=_parse_draw_notes(raw.get("draw_notes")),
         declared=_parse_declared(raw["declared"]),
         pacing=_parse_pacing(raw["pacing"]),
         schedule=_parse_schedule(raw["schedule"]),
