@@ -1529,3 +1529,31 @@ def test_a_job_with_no_environment_writes_no_environment_key():
 
     assert spec.environment == ()
     assert "EnvironmentVariables" not in plistlib.loads(render_plist(spec))
+
+
+# --- Both jobs go through the resilient entry point ----------------------
+
+
+def test_the_tick_plist_invokes_tick_entry_not_the_cli_directly():
+    # `cli` imports most of the package at module level, so one syntax
+    # error stops it before any code runs and the tick writes NOTHING.
+    # `tick_entry` catches that and records it. Measured 2026-07-30.
+    spec = build_plist_spec(
+        python_executable="/venv/bin/python",
+        policy_path="/home/policy.yaml",
+        feed_path="/home/feed.json",
+    )
+
+    assert "litellm_maintainer.tick_entry" in spec.program_arguments
+    assert "litellm_maintainer.cli" not in spec.program_arguments
+
+
+def test_the_headroom_plist_invokes_tick_entry_too():
+    spec = build_headroom_plist_spec(
+        python_executable="/venv/bin/python",
+        policy_path="/home/policy.yaml",
+        interval_minutes=15,
+    )
+
+    assert "litellm_maintainer.tick_entry" in spec.program_arguments
+    assert "litellm_maintainer.cli" not in spec.program_arguments

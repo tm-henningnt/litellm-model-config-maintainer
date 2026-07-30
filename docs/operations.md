@@ -167,6 +167,39 @@ This prints the `launchctl unload` command first, then removes the
 plist file. Run the printed command yourself; `uninstall` never calls
 `launchctl`.
 
+## Repair a scheduled job that stopped
+
+`runs.log` stops gaining lines, or `launchctl list` shows a non-zero exit.
+
+Read the real state first. `launchctl list` reports the last exit code,
+not whether the job still runs:
+
+```
+launchctl print "gui/$(id -u)/no.tallmaker.litellm-maintainer.tick"
+```
+
+`state = spawn scheduled` beside `last exit code = 78: EX_CONFIG` means
+launchd parked the job. It stops respawning a job that exits `EX_CONFIG`,
+so correcting the fault does not restore the schedule.
+
+Reload it:
+
+```
+launchctl unload ~/Library/LaunchAgents/no.tallmaker.litellm-maintainer.tick.plist
+launchctl load -w ~/Library/LaunchAgents/no.tallmaker.litellm-maintainer.tick.plist
+```
+
+Confirm within one interval:
+
+```
+launchctl list | grep tallmaker
+tail -2 $LITELLM_MAINTAINER_HOME/state/runs.log
+```
+
+A line reading `did not start:` names an import that failed and the
+exception behind it. Fix that, then reload again — the line says so,
+because fixing alone is not enough.
+
 ## Fix a rotted Headroom mapping
 
 `doctor` failed a `headroom.*` check, or `guidance`/`entitlements` printed

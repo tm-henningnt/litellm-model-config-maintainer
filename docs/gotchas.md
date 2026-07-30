@@ -1134,3 +1134,59 @@ compare `read_at` per record in `state/headroom.json` to find which froze.
 `doctor.headroom.binary` does not catch either fault. It resolves the
 command against YOUR `PATH`, not the job's, so it answers "can I run this"
 where the question is "can the job run this".
+
+## launchd stops respawning a job that exits EX_CONFIG
+
+Fixing the code does not restart the schedule. You must reload the job.
+
+Measured 2026-07-30. A syntax error in `policy.py` made the CLI fail at
+import. The tick job exited, launchd recorded `78: EX_CONFIG`, and it
+stopped scheduling the job entirely. The fault was corrected minutes
+later. The tick stayed dead for three hours.
+
+Two things hid it, and each is worse than it sounds.
+
+**`runs.log` went silent rather than reporting.** The failure was at
+import time, so no project code ran and nothing could append a line. A
+reader tailing the log sees entries simply stop, which reads as a
+scheduler that is not firing rather than a program that will not start.
+
+**`launchctl list` showed the job present.** It reports the LAST exit
+code, so `78` sat there looking like a historical failure. Only
+`launchctl print` names the real state:
+
+```
+launchctl print "gui/$(id -u)/no.tallmaker.litellm-maintainer.tick"
+```
+
+```
+state = spawn scheduled
+runs = 2581
+last exit code = 78: EX_CONFIG
+```
+
+`spawn scheduled` with a stale run count and `EX_CONFIG` means parked,
+not running. The project never returns 78 itself: that is launchd's own
+reading of a process that died before it could do anything.
+
+Two defences are now in place.
+
+`litellm_maintainer.tick_entry` is what both plists invoke, never
+`litellm_maintainer.cli`. It imports the standard library and `paths` —
+nothing that can carry a project fault — then imports the CLI inside a
+`try`. A failure appends one line to `runs.log` naming the exception and
+telling the reader to reload the job, then re-raises so the traceback
+still reaches `tick.err.log`.
+
+`doctor` fires `headroom.refresh_current` when a mapped Allowance stops
+refreshing, which catches the headroom job going the same way.
+
+To repair a parked job:
+
+```
+launchctl unload ~/Library/LaunchAgents/no.tallmaker.litellm-maintainer.tick.plist
+launchctl load -w ~/Library/LaunchAgents/no.tallmaker.litellm-maintainer.tick.plist
+```
+
+Then confirm the exit code is 0, and that `runs.log` gains a line within
+one interval.

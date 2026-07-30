@@ -332,10 +332,16 @@ def build_plist_spec(
     to `providers/*.py` reaches the proxy only when the operator copies
     it by hand.
     """
+    # `tick_entry`, never `cli` directly. `cli` imports most of this
+    # package at module level, so one syntax error anywhere stops it
+    # before any code runs and the tick writes NOTHING -- no run line, no
+    # error line, just a log that stops. `tick_entry` imports the standard
+    # library and `paths`, catches the import failure, and records it.
+    # Measured 2026-07-30; see that module's docstring.
     arguments: list[str] = [
         python_executable,
         "-m",
-        "litellm_maintainer.cli",
+        "litellm_maintainer.tick_entry",
         "run",
         "--policy",
         policy_path,
@@ -453,7 +459,7 @@ def build_headroom_plist_spec(
     arguments: list[str] = [
         python_executable,
         "-m",
-        "litellm_maintainer.cli",
+        "litellm_maintainer.tick_entry",
         "headroom",
         "refresh",
         "--policy",
