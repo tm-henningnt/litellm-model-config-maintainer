@@ -923,9 +923,28 @@ headroom:
 # that no Offering, Discovered or Declared, reaches — a typo, or a
 # provider removed from Policy since. It cannot catch a Tier gone stale;
 # nothing can.
+# An entry may state `tier`, `scale_note`, both, or neither. A PRESENT
+# entry with no `tier` says the operator looked and found no subscription
+# level; an ABSENT entry says nobody looked, and `doctor` fails
+# `allowances.tier_unstated` for an Allowance that publishes a Headroom.
+# Both publish `tier: null` either way.
+#
+# `scale_note` is free prose, for a vendor that sells ONE fixed price with
+# ONE quota and no levels at all. `tier` then has nothing to hold, and a
+# caller reads a share against no scale whatever. Measured 2026-07-30 on
+# two such Allowances: one states its quota as "roughly 2x to 5x its API
+# cost", the other as about 12 USD per 5 hours of API-equivalent spend.
+# Both are real scale; neither is a subscription level.
+#
+# Prose, and deliberately not a number. The vendors state a RANGE or a
+# rough equivalence, and inventing a single figure they declined to give
+# would repeat what `metered` already got wrong here: a published list
+# price read as this account's own bill.
 allowances:
   "pool:example-claude-subscription":
     tier: "claude-max-5x"
+  "provider:example-fixed-price":
+    scale_note: "10 USD/month, one quota, no levels. Vendor states it as roughly 2x-5x its own API cost."
   "credential:EXAMPLE_CHATGPT_SEAT1_WORKER_KEY":
     tier: "chatgpt-plus"
   "credential:EXAMPLE_CHATGPT_SEAT2_WORKER_KEY":

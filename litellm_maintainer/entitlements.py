@@ -456,6 +456,10 @@ class Entitlement:
     # of this Tier's own ceiling, so it means nothing without the Tier
     # beside it.
     tier: str | None = None
+    # How big the Allowance is, as the operator states it, where the
+    # vendor states a size but sells no Tier. Prose, verbatim, ranked by
+    # nothing. See `policy.AllowanceInfo.scale_note`.
+    scale_note: str | None = None
     # How much of this Allowance a source has measured, or `None`. `None`
     # covers three cases alike: Policy declares no `headroom_source`, no
     # Reading has been captured yet, or every window in the Reading is void.
@@ -503,6 +507,7 @@ class Entitlement:
             "allowance_id": self.allowance_id,
             "fair_use": self.fair_use,
             "tier": self.tier,
+            "scale_note": self.scale_note,
             "entitlement": self.kind,
             "state": self.state,
             "cost_basis": self.cost_basis,
@@ -896,6 +901,7 @@ def derive(
                 withheld=withheld_counts.get(provider_id, 0),
                 candidates=candidate_counts.get(provider_id, 0),
                 tier=_tier_for_allowance(policy, allowance_id),
+                scale_note=_scale_note_for_allowance(policy, allowance_id),
                 headroom=headroom_by_allowance.get(allowance_id),
             )
         )
@@ -1013,6 +1019,7 @@ def _declared_entitlements(
                 unavailable_offerings=unavailable,
                 fair_use=any(d.fair_use for d in group),
                 tier=_tier_for_allowance(policy, allowance),
+                scale_note=_scale_note_for_allowance(policy, allowance),
                 headroom=headroom_by_allowance.get(allowance),
             )
         )
@@ -1029,6 +1036,18 @@ def _tier_for_allowance(policy: Policy, allowance_id: str) -> str | None:
     """
     entry = policy.allowances.get(allowance_id)
     return entry.tier if entry is not None else None
+
+
+def _scale_note_for_allowance(policy: Policy, allowance_id: str) -> str | None:
+    """The scale note the operator states for `allowance_id`, or `None`.
+
+    Reads the same block `_tier_for_allowance` does. Prose, published
+    verbatim; see `policy.AllowanceInfo.scale_note` for why it is not a
+    number. It answers the question `tier` cannot for a vendor that sells
+    one fixed price with one quota and no levels.
+    """
+    entry = policy.allowances.get(allowance_id)
+    return entry.scale_note if entry is not None else None
 
 
 def _health_field(health: dict[str, OfferingHealth], offering_id: str, name: str):

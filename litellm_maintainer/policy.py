@@ -59,7 +59,7 @@ CLIENT_FACING_VARIANT_KEYS = {
 }
 # The one key an `allowances.<allowance_id>` entry may carry. See
 # `AllowanceInfo`.
-ALLOWANCE_ENTRY_KEYS = {"tier"}
+ALLOWANCE_ENTRY_KEYS = {"tier", "scale_note"}
 
 # `translation_overrides` and `proxy_settings` are optional. Neither is
 # the norm: leave `translation_overrides` out of a Policy that needs no
@@ -785,9 +785,28 @@ class AllowanceInfo:
     belongs to the Allowance itself: it holds whether or not `codexbar`
     can read that Allowance at all, and more Allowance-level facts may
     join it later.
+
+    `scale_note` is free prose stating how big the Allowance is, where the
+    vendor states a size but no Tier. Some vendors sell ONE fixed price
+    with ONE quota and no levels at all, so `tier` has nothing to hold,
+    and a caller then reads a share against no scale whatever.
+
+    Measured 2026-07-30, on two of one operator's six mapped Allowances:
+    ClinePass sells 10 USD per month and calls the quota "generous",
+    stating only that it is roughly 2x to 5x its own API cost. OpenCode Go
+    sells 10 USD per month and states roughly 12 USD per 5 hours, 30 per
+    week and 60 per month of API-equivalent spend. Both are real scale.
+    Neither is a subscription level.
+
+    Prose, and deliberately not a number. The vendors state a RANGE, or a
+    rough equivalence, and inventing a single figure they declined to give
+    would repeat the mistake `metered` already made here: a published list
+    price read as this account's own bill. Published verbatim, ranked by
+    nothing, parsed by nothing — the same contract `tier` carries.
     """
 
     tier: str | None = None
+    scale_note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1497,7 +1516,10 @@ def _parse_allowances(raw: Any) -> dict[str, AllowanceInfo]:
         tier = entry.get("tier")
         if tier is not None:
             tier = _require_str(tier, f"{key}.tier")
-        allowances[allowance_id] = AllowanceInfo(tier=tier)
+        scale_note = entry.get("scale_note")
+        if scale_note is not None:
+            scale_note = _require_str(scale_note, f"{key}.scale_note")
+        allowances[allowance_id] = AllowanceInfo(tier=tier, scale_note=scale_note)
     return allowances
 
 

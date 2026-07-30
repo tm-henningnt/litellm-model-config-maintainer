@@ -39,6 +39,7 @@ from litellm_maintainer.entitlements import (
     METERED,
     PASSTHROUGH,
     UNKNOWN_BASIS,
+    _scale_note_for_allowance,
     _tier_for_allowance,
     allowance_id_for_declared,
     allowance_id_for_provider,
@@ -225,6 +226,11 @@ class Route:
     # this Route's rank. `entitlements` publishes the same string for the
     # same Allowance — one read answers the question either way.
     tier: str | None = None
+    # How big this Allowance is, where the vendor states a size but sells
+    # no Tier. Prose, verbatim, ranked by nothing. Read it beside
+    # `headroom`, exactly as `tier` is read: both answer "a share of
+    # WHAT". See `policy.AllowanceInfo.scale_note`.
+    scale_note: str | None = None
     # This Route's Binding Window figure, or `None`. `None` covers every
     # case that must never read as free capacity: Policy names no
     # `headroom_source` for this Allowance, no Reading has been captured
@@ -355,6 +361,7 @@ class Route:
             "allowance_id": self.allowance_id,
             "fair_use": self.fair_use,
             "tier": self.tier,
+            "scale_note": self.scale_note,
             "headroom": self.headroom.as_dict() if self.headroom else None,
             "entitlement": self.entitlement,
             "available": self.available,
@@ -899,6 +906,7 @@ def derive(
                 # operator's default too, so both kinds agree.
                 fair_use=False,
                 tier=_tier_for_allowance(policy, allowance_id),
+                scale_note=_scale_note_for_allowance(policy, allowance_id),
                 headroom=route_headroom,
                 demoted_by_headroom=_demoted_by_headroom(
                     route_headroom, demote_at_full=policy.headroom.demote_at_full
@@ -986,6 +994,7 @@ def derive(
                 allowance_id=declared_allowance_id,
                 fair_use=declared.fair_use,
                 tier=_tier_for_allowance(policy, declared_allowance_id),
+                scale_note=_scale_note_for_allowance(policy, declared_allowance_id),
                 headroom=declared_route_headroom,
                 demoted_by_headroom=_demoted_by_headroom(
                     declared_route_headroom, demote_at_full=policy.headroom.demote_at_full

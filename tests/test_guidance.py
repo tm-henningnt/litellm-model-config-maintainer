@@ -1616,3 +1616,142 @@ def test_a_row_with_one_excluded_route_names_the_measured_cause_not_the_report()
     assert row.callable_now is False
     assert row.not_callable_because == "health"
     assert any(r.not_recommended_because == "headroom" for r in row.routes)
+
+
+# --- Two guarantees a downstream gate is built on, asked 2026-07-29 ------
+
+
+def test_a_callable_row_reads_null_even_while_it_holds_a_demoted_route():
+    # Answers question 1. The row keeps a recommendable Route, so it stays
+    # callable and states no cause; each Route carries its own.
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+        _offering_raw(id="other:a", provider_id="other", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}, "other": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(
+        admitted=("prov:a", "other:a"),
+        aliases={"prov:a": "claude-a", "other:a": "claude-other-a"},
+    )
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    row = derive(
+        feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+    ).rows[0]
+
+    assert row.callable_now is True
+    assert row.not_callable_because is None
+    assert any(r.not_recommended_because == "headroom" for r in row.routes)
+    assert any(r.not_recommended_because is None for r in row.routes)
+
+
+def test_callable_now_is_false_exactly_when_every_route_states_a_cause():
+    """Answers question 2, and pins the equivalence a row gate rests on.
+
+    `callable_now` is `best_route is not None`, and `best_route` is the
+    first recommendable Route. So the row is uncallable exactly when every
+    Route carries a non-null `not_recommended_because`, and a consumer
+    that filters Routes by their own reason needs no row gate for
+    correctness. The row's own field is a summary, never a fact the Routes
+    lack.
+
+    Stated as a test because a downstream gate is built on it. Deriving it
+    from two other properties by reading the code is exactly the coupling
+    that breaks silently.
+    """
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+        _offering_raw(id="other:a", provider_id="other", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}, "other": {"mode": "all"}},
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    for report in (
+        PlanReport(admitted=("prov:a", "other:a"), aliases={"prov:a": "claude-a"}),
+        PlanReport(admitted=("prov:a",), excluded=("other:a",), aliases={"prov:a": "claude-a"}),
+        PlanReport(admitted=(), excluded=("prov:a", "other:a")),
+    ):
+        for row in derive(
+            feed=feed, policy=policy, health={}, report=report, now=NOW, headroom_state=state
+        ).rows:
+            every_route_states_a_cause = all(
+                route.not_recommended_because is not None for route in row.routes
+            )
+            assert row.callable_now is not every_route_states_a_cause
+
+
+def test_a_row_can_hold_an_exhausted_route_beside_one_only_demoted():
+    """The mixed shape a downstream gate asked about. It OCCURS.
+
+    A Passthrough Auth Route exhausted (recorded, never Excluded -- ADR
+    0010) and a Feed Route demoted by a 100% Reading, joined into one row
+    by a Reference Model. Neither is recommendable, so the row is
+    uncallable, and a fact outranks a report, so the row states
+    `"exhausted"`. The demoted Route beside it is still `available: true`
+    and `exhausted: false`: nothing measured it.
+
+    A consumer that drops the whole row on that reason therefore refuses
+    one Route on the strength of a Reading. Reading each Route's own
+    `not_recommended_because` is the intended behaviour, and
+    `test_callable_now_is_false_exactly_when_every_route_states_a_cause`
+    is what makes it safe: the row's reason is a summary, never a fact the
+    Routes lack.
+    """
+    declared = [
+        {
+            "alias": "claude-seat",
+            "passthrough_auth": True,
+            "reference_model": "model-x",
+            "entitlement_pool": "seatpool",
+            "litellm_params": {"model": "anthropic/x"},
+        }
+    ]
+    feed = _feed_with(
+        _offering_raw(id="prov:a", provider_id="prov", canonical_model_id="model-x"),
+    )
+    policy = _policy(
+        providers={"prov": {"mode": "all"}},
+        declared=declared,
+        headroom={"sources": MAPPED_HEADROOM_SOURCES, "demote_at_full": True},
+    )
+    report = PlanReport(admitted=("prov:a", "claude-seat"), aliases={"prov:a": "claude-a"})
+    health = {"claude-seat": _exhausted_record(reset_at=NOW + timedelta(hours=2))}
+    state = HeadroomState(
+        records={
+            "provider:prov": _headroom_record(
+                "provider:prov",
+                primary=CodexbarWindow(used_percent=100, window_minutes=10080, resets_at=None),
+            )
+        }
+    )
+
+    row = derive(
+        feed=feed, policy=policy, health=health, report=report, now=NOW, headroom_state=state
+    ).rows[0]
+
+    assert {r.not_recommended_because for r in row.routes} == {"exhausted", "headroom"}
+    assert row.callable_now is False
+    assert row.not_callable_because == "exhausted"
+    demoted = next(r for r in row.routes if r.not_recommended_because == "headroom")
+    assert demoted.available is True
+    assert demoted.exhausted is False

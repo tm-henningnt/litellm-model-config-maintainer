@@ -237,12 +237,32 @@ maintainer called this offering and was told no. The third is a report
 through a mapping that can rot. It is `null` whenever `recommendable` is
 `true`.
 
+### `tier` and `scale_note` both answer "a share of WHAT"
+
+`tier` names a subscription level. Some vendors sell none: one fixed price, one
+quota, no levels above or below it. `scale_note` is free prose stating how big
+the allowance is where the vendor states a size but no level — "roughly 2x to 5x
+its API cost", say. Both are operator-stated, published verbatim, and ranked by
+nothing. Read either beside `headroom`; a share means little without one.
+
+`null` on both means the operator stated neither, never that no scale exists.
+
+### `not_callable_because` on a row
+
 A row carries `not_callable_because` for the same purpose, with the same value
 set. `"headroom"` there means every route in the row is demoted only by a
 reading. The routes are still `available` and not `exhausted`, so a caller that
 declines to refuse work on a report may keep the whole row. Any other value is
 measured. Check it before you drop a row on `callable_now: false` — the row gate
 fires on a reading exactly as the route gate does.
+
+Two guarantees, both pinned by tests, because a gate gets built on them.
+**`callable_now` is `false` exactly when every route carries a non-null
+`not_recommended_because`.** So filtering routes by their own reason is already
+correct, and the row field is a summary rather than a fact the routes lack. And
+**a row can state a measured reason while holding a route nothing measured** —
+one exhausted route beside one merely demoted reads `"exhausted"`, because a
+fact outranks a report. Where that distinction matters, gate on the routes.
 
 A reading never clears an exhaustion: a route the maintainer measured as
 exhausted stays not recommendable no matter what a later reading says,

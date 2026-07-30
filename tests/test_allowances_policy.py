@@ -97,3 +97,51 @@ def test_an_entry_must_be_a_mapping():
 
     with pytest.raises(PolicyError, match="allowances.pool:claude-subscription"):
         parse_policy(raw)
+
+
+# --- `scale_note`: a size where the vendor sells no level ----------------
+
+
+def test_an_allowance_entry_may_state_a_scale_note():
+    raw = _valid_policy_dict()
+    raw["allowances"] = {
+        "provider:fixed": {"scale_note": "10 USD/month, roughly 2x-5x its API cost"}
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.allowances["provider:fixed"].tier is None
+    assert "2x-5x" in policy.allowances["provider:fixed"].scale_note
+
+
+def test_an_allowance_entry_may_state_both_a_tier_and_a_scale_note():
+    raw = _valid_policy_dict()
+    raw["allowances"] = {
+        "provider:fixed": {"tier": "pro", "scale_note": "about 60 USD/month equivalent"}
+    }
+
+    policy = parse_policy(raw)
+
+    assert policy.allowances["provider:fixed"].tier == "pro"
+    assert policy.allowances["provider:fixed"].scale_note == "about 60 USD/month equivalent"
+
+
+def test_a_scale_note_that_is_not_a_string_is_rejected():
+    # Deliberately prose, never a number: a vendor states a range, and
+    # inventing one figure it declined to give is the mistake `metered`
+    # already made here.
+    raw = _valid_policy_dict()
+    raw["allowances"] = {"provider:fixed": {"scale_note": 60}}
+
+    with pytest.raises(PolicyError, match="scale_note"):
+        parse_policy(raw)
+
+
+def test_an_entry_stating_neither_still_parses():
+    raw = _valid_policy_dict()
+    raw["allowances"] = {"provider:fixed": {}}
+
+    policy = parse_policy(raw)
+
+    assert policy.allowances["provider:fixed"].tier is None
+    assert policy.allowances["provider:fixed"].scale_note is None
