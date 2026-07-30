@@ -1079,3 +1079,58 @@ A downstream consumer reported its Readings as coming "from the installed
 `headroom refresh` job". They came from a manual run. The figures were real
 and current when read, so the findings held — but nobody had verified the
 pipeline ran on its own, and the claim went unchallenged for a day.
+
+## A launchd job inherits almost nothing, and one failure is silent
+
+The refresh job runs a third-party binary. It gets neither your shell's
+`PATH` nor your login environment, and each gap fails differently.
+
+Measured 2026-07-30, on one machine.
+
+**No `PATH` holding the binary. Loud.** `headroom.command: "codexbar"`
+resolved from a shell and not from the job. The job ran every 15 minutes
+for 17 hours, failed every run with
+`[Errno 2] No such file or directory: 'codexbar'`, and Headroom State never
+moved past the last manual refresh.
+
+**No `USER`. Silent, and worse.** With `USER` unset, `codexbar` returned
+`usage: null` for the Claude provider in 10 of 10 runs, and a figure in 10
+of 10 runs with it set. Nothing else changed. The refresh then reported:
+
+```
+updated 5 of 6 mapped Allowances
+```
+
+No error, and no name. A Reading that cannot be read keeps the previous
+one, by design — so one Allowance quietly froze while the other five stayed
+current, and the count was the only tell.
+
+Two defences, and use both:
+
+- **State `headroom.command` as an absolute path**, never a bare name.
+- **`headroom install` writes `USER` and `PATH` into the plist**, from the
+  environment you install from. Reinstall after changing either.
+
+Reinstalling is not enough on its own. `launchctl` reads the plist at load
+time, so unload and load again:
+
+```
+litellm-maintainer headroom install --policy $LITELLM_MAINTAINER_HOME/policy.yaml \
+  --target-dir ~/Library/LaunchAgents --env <absolute path>
+launchctl unload ~/Library/LaunchAgents/no.tallmaker.litellm-maintainer.headroom-refresh.plist
+launchctl load -w ~/Library/LaunchAgents/no.tallmaker.litellm-maintainer.headroom-refresh.plist
+```
+
+Then prove it, rather than assuming:
+
+```
+launchctl kickstart -k "gui/$(id -u)/no.tallmaker.litellm-maintainer.headroom-refresh"
+cat $LITELLM_MAINTAINER_HOME/state/headroom-refresh.out.log
+```
+
+It must read `updated N of N`. Any smaller number names no Allowance, so
+compare `read_at` per record in `state/headroom.json` to find which froze.
+
+`doctor.headroom.binary` does not catch either fault. It resolves the
+command against YOUR `PATH`, not the job's, so it answers "can I run this"
+where the question is "can the job run this".

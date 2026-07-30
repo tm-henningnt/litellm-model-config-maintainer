@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import plistlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from litellm_maintainer.plan import PlanReport, PlanResult
 from litellm_maintainer.policy import Schedule, load_policy
 from litellm_maintainer.reduce import HealthState, OfferingHealth
 from litellm_maintainer.schedule import (
+    build_headroom_plist_spec,
     build_plist_spec,
     due,
     health_state_age,
@@ -1480,3 +1482,50 @@ def test_a_burst_of_failures_cannot_turn_every_tick_into_a_run():
     assert past_floor.run is True
     # Still far inside the hour the interval alone would have imposed.
     assert JOURNAL_FLOOR < timedelta(minutes=60)
+
+
+# --- The refresh job's own environment, measured 2026-07-30 --------------
+#
+# A launchd job inherits almost nothing, and the source this one runs is a
+# third-party binary. Two failures, each different:
+#
+#   no PATH holding the binary -> every run fails loudly, state never moves
+#   no USER                    -> codexbar returns `usage: null` for the
+#                                 Claude provider, the run updates 5 of 6
+#                                 and reports no error at all
+#
+# The second is the worse one: silent, partial, and indistinguishable from
+# a provider the source does not know.
+
+
+def test_the_headroom_job_carries_user_and_path_into_its_environment():
+    spec = build_headroom_plist_spec(
+        python_executable="/venv/bin/python",
+        policy_path="/home/policy.yaml",
+        interval_minutes=15,
+        user="operator",
+        path="/opt/homebrew/bin:/usr/bin",
+    )
+
+    assert dict(spec.environment) == {
+        "USER": "operator",
+        "PATH": "/opt/homebrew/bin:/usr/bin",
+    }
+
+    document = plistlib.loads(render_plist(spec))
+
+    assert document["EnvironmentVariables"]["USER"] == "operator"
+    assert document["EnvironmentVariables"]["PATH"] == "/opt/homebrew/bin:/usr/bin"
+
+
+def test_a_job_with_no_environment_writes_no_environment_key():
+    # The tick reads only files this package resolves by absolute path, so
+    # it needs none. An empty dict in the plist would be noise.
+    spec = build_headroom_plist_spec(
+        python_executable="/venv/bin/python",
+        policy_path="/home/policy.yaml",
+        interval_minutes=15,
+    )
+
+    assert spec.environment == ()
+    assert "EnvironmentVariables" not in plistlib.loads(render_plist(spec))

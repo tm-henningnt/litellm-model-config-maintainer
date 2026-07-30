@@ -278,6 +278,14 @@ class PlistSpec:
     tick_seconds: int
     standard_out_path: str | None = None
     standard_error_path: str | None = None
+    # What launchd must put in the job's environment. Empty for the tick,
+    # which reads only files this package resolves by absolute path.
+    #
+    # A job inherits almost nothing. Measured 2026-07-30: `codexbar`
+    # returned `usage: null` for the Claude provider in 10 of 10 runs
+    # without `USER`, and a figure in 10 of 10 with it, so the refresh job
+    # updated 5 of 6 Allowances and never said which one it missed.
+    environment: tuple[tuple[str, str], ...] = ()
 
 
 def build_plist_spec(
@@ -388,6 +396,8 @@ def build_headroom_plist_spec(
     label: str = HEADROOM_LABEL,
     standard_out_path: str | None = None,
     standard_error_path: str | None = None,
+    user: str | None = None,
+    path: str | None = None,
 ) -> PlistSpec:
     """Build the launchd job spec that invokes `litellm_maintainer headroom refresh`.
 
@@ -421,6 +431,24 @@ def build_headroom_plist_spec(
     Warning: pass `env_path` as an ABSOLUTE path. launchd runs a job
     from `/`, and `cli._default_env_path` resolves `.env.local` relative
     to the working directory, so a relative path here resolves nothing.
+
+    `user` and `path` go into the job's own environment, because the
+    source this job runs is a third-party binary and inherits nothing.
+    Both were measured on 2026-07-30, and each failed differently:
+
+    - Without `PATH` holding the binary's directory, a bare
+      `headroom.command` resolves nothing. The job ran every 15 minutes
+      for 17 hours, failed every time with "[Errno 2] No such file or
+      directory", and Headroom State never moved. State the command as an
+      absolute path in Policy as well; this is the belt, that is the
+      braces.
+    - Without `USER`, `codexbar` returned `usage: null` for the Claude
+      provider in 10 of 10 runs, and a figure in 10 of 10 with it. The
+      refresh then updated 5 of 6 Allowances and reported no error, since
+      a Reading that cannot be read correctly keeps the previous one.
+
+    The second is the worse failure: it is silent, partial, and it looks
+    exactly like a provider the source happens not to know.
     """
     arguments: list[str] = [
         python_executable,
@@ -435,12 +463,18 @@ def build_headroom_plist_spec(
         arguments += ["--home", home]
     if env_path is not None:
         arguments += ["--env", env_path]
+    environment: list[tuple[str, str]] = []
+    if user:
+        environment.append(("USER", user))
+    if path:
+        environment.append(("PATH", path))
     return PlistSpec(
         label=label,
         program_arguments=tuple(arguments),
         tick_seconds=interval_minutes * 60,
         standard_out_path=standard_out_path,
         standard_error_path=standard_error_path,
+        environment=tuple(environment),
     )
 
 
@@ -456,6 +490,8 @@ def render_plist(spec: PlistSpec) -> bytes:
         document["StandardOutPath"] = spec.standard_out_path
     if spec.standard_error_path:
         document["StandardErrorPath"] = spec.standard_error_path
+    if spec.environment:
+        document["EnvironmentVariables"] = dict(spec.environment)
     return plistlib.dumps(document)
 
 

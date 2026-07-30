@@ -1126,6 +1126,11 @@ def cmd_headroom_install(args: argparse.Namespace) -> int:
         interval_minutes=policy.headroom.interval_minutes,
         standard_out_path=standard_out_path,
         standard_error_path=standard_error_path,
+        # The source this job runs is a third-party binary and inherits
+        # nothing from a login shell. Both were measured 2026-07-30; see
+        # `build_headroom_plist_spec`.
+        user=os.environ.get("USER"),
+        path=os.environ.get("PATH"),
     )
     path = install_plist(target_dir, spec)
     print(f"Wrote {path}")
