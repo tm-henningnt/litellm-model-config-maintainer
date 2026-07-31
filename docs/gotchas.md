@@ -668,6 +668,59 @@ Fail-open is what kept this from being serious. All 36 entries were
 `classify`'s fail-closed default the first tick would have Excluded 36
 Aliases.
 
+## A timeout is a failure the provider never stated
+
+Warning: a timeout shares a bucket with three conditions the provider
+DID state. Read the reason, never the bucket, wherever the code asks
+whether a failure speaks for itself.
+
+`classify` maps every transport condition to `self_healing` with the
+reason `timeout`. No response arrived, so there is no provider message
+to read. The same bucket also carries a quota exhaustion, a gateway
+error and a rate limit, and each of those quotes the provider's own
+wording.
+
+A journal-triggered run probes only what needs confirming. It used to
+read the bucket, so a timeout took the self-identifying path and
+Excluded the Offering on real traffic alone.
+
+Measured 2026-07-31 on `claude-chatgpt1-gpt-5.6-sol`, the slowest model
+on that seat:
+
+1. A `claude -p` run pinned to that Alias sent a long agentic request.
+2. Two requests raised `litellm.exceptions.Timeout`.
+3. The tick woke early on `journal_pending` and printed `0 confirming
+   Probe(s), no sweep`.
+4. `reduce` Excluded the Offering. It excludes on the FIRST failing
+   event; `failure_count` is recorded and no code reads it as a
+   threshold.
+5. The Generated Config went from 102 Aliases to 101, under a job that
+   was still running against that Alias.
+
+The Offering answered a Probe 23 hours before and answered one again
+afterwards. Nothing was wrong with it. The client's own deadline, a slow
+model and a busy worker all arrive here as the same condition.
+
+Recovery made it worse instead of self-correcting. A timeout carries no
+reset time, so `reduce._apply_reset_expiry` cannot clear the exclusion by
+the clock. Only a Probe can. The journal-triggered run also reset
+`last_run_at`, which postponed the next sweep from 14:03Z to 14:58Z --
+so the run that Excluded the Offering delayed the one Probe that could
+restore it by 55 minutes.
+
+The repair is one condition in `cli._needs_confirming`: a timeout gets
+exactly one confirming Probe, like an `inconclusive` outcome. The Probe
+overrules the observation, because `reduce` applies a Probe outcome last.
+An Offering that answers keeps its place; one that times out on an
+eight-token known-good request too is Excluded on two independent
+measurements.
+
+Two cases the repair does not reach. A Passthrough Auth Offering is
+never probed, so a timeout still Excludes it with no confirmation and no
+clock recovery. Only the operator clears that, by editing Health State.
+And the interval reset stands: a journal-triggered run still postpones
+the next sweep.
+
 ## A rotted Headroom mapping looks exactly like an unmapped Allowance
 
 Every part of the Headroom capability degrades to one symptom: no

@@ -224,6 +224,47 @@ def _fold_into_health_state(
         return next_health
 
 
+def _needs_confirming(outcome) -> bool:
+    """State whether one Journal observation needs a Probe to confirm it.
+
+    Two conditions qualify, and both are conditions the provider did
+    not state.
+
+    `inconclusive`: the attempt measured nothing. One ambiguous call
+    must never change Health State on its own.
+
+    A timeout: no response arrived, so there is no provider message to
+    read. `classify` maps every transport condition to `self_healing`
+    with the reason `timeout`, which is the right CONDITION, and it is
+    the one failing condition that carries no provider statement at
+    all. The client's own deadline, a slow model and a busy worker are
+    indistinguishable from here, and on real traffic the client chooses
+    the prompt, the tools and the token count -- the same argument ADR
+    0008 makes for an unrecognised failure.
+
+    Measured 2026-07-31: two timeouts on `claude-chatgpt1-gpt-5.6-sol`,
+    the slowest model on that seat, Excluded it with no Probe. The
+    Offering answered a Probe 23 hours earlier and answered one again
+    afterwards. It was removed from the Generated Config under a
+    `claude -p` run that was pinned to that very Alias, so a slow answer
+    took the model out from under a live job.
+
+    Recovery made it worse rather than self-correcting. A timeout
+    carries no reset time, so `reduce._apply_reset_expiry` cannot clear
+    the exclusion by the clock: only a Probe can. The journal-triggered
+    run that Excluded the Offering also reset the interval, which
+    postponed the next sweep -- the one Probe that could restore it --
+    by 55 minutes.
+
+    Read the reason, never the bucket. `self_healing` also carries a
+    quota exhaustion, a gateway error and a rate limit, and each of
+    those the provider DID state.
+    """
+    from litellm_maintainer.classify import INCONCLUSIVE, REASON_TIMEOUT
+
+    return outcome.bucket == INCONCLUSIVE or outcome.reason == REASON_TIMEOUT
+
+
 def _confirming_worklist(
     worklist,
     *,
@@ -243,12 +284,19 @@ def _confirming_worklist(
       callback. A quota exhaustion is the clearest case: probing it
       spends a call to re-learn a fact, against a provider that is
       already refusing us.
-    - An ambiguous failure (`inconclusive`) gets exactly one Probe, for
-      that one Offering. One ambiguous call must never change Health
-      State on its own.
+    - A failure the provider never stated gets exactly one Probe, for
+      that one Offering. `_needs_confirming` names those two conditions:
+      an `inconclusive` outcome, and a timeout.
 
     Everything else is left alone. The ordinary tick still sweeps what
     is stale on its own schedule; this run is not that run.
+
+    A confirming Probe overrules the observation that asked for it.
+    `reduce` applies a Probe outcome last, because it carries the
+    timestamp `now` and a Journal entry reports something already past.
+    So an Offering that answers its Probe keeps its place in the
+    Generated Config, and one that fails the Probe too is Excluded on
+    two independent measurements rather than one.
 
     Narrow `targets` ONLY. `admitted` and `skipped_passthrough` stay
     whole, because `reduce` uses them to prune records and to apply the
@@ -262,14 +310,12 @@ def _confirming_worklist(
     """
     from dataclasses import replace as _replace
 
-    from litellm_maintainer.classify import INCONCLUSIVE
-
     key_map = observation_key_map(feed=feed, policy=policy)
     resolved = resolve_observation_keys(list(observations), key_map)
     confirm_keys = {
         observation.offering_id
         for observation in resolved
-        if observation.outcome.bucket == INCONCLUSIVE
+        if _needs_confirming(observation.outcome)
     }
     if not confirm_keys:
         return _replace(worklist, targets=())
