@@ -227,8 +227,8 @@ def _fold_into_health_state(
 def _needs_confirming(outcome) -> bool:
     """State whether one Journal observation needs a Probe to confirm it.
 
-    Two conditions qualify, and both are conditions the provider did
-    not state.
+    Three conditions qualify. None of them attributes the failure to the
+    Offering on one real-traffic event.
 
     `inconclusive`: the attempt measured nothing. One ambiguous call
     must never change Health State on its own.
@@ -249,20 +249,48 @@ def _needs_confirming(outcome) -> bool:
     `claude -p` run that was pinned to that very Alias, so a slow answer
     took the model out from under a live job.
 
-    Recovery made it worse rather than self-correcting. A timeout
-    carries no reset time, so `reduce._apply_reset_expiry` cannot clear
-    the exclusion by the clock: only a Probe can. The journal-triggered
-    run that Excluded the Offering also reset the interval, which
-    postponed the next sweep -- the one Probe that could restore it --
-    by 55 minutes.
+    An authentication failure: the provider DID state this one, so it
+    joins the list on a different argument. A 401 states that the
+    provider refused one request. It does not state that the credential
+    is invalid. Those two readings call for opposite actions, and one
+    event cannot tell them apart.
+
+    This project already accepts that doubt. `reduce`'s
+    `_PASSTHROUGH_EXEMPT_REASONS` holds this exact reason, because a
+    Passthrough Auth Offering carries the caller's credential and the
+    failure belongs to that caller. Here the proxy owns the credential,
+    so the doubt is smaller -- and it is not zero. So confirm the
+    failure; do not exempt it. A Probe sends a known-good synthetic
+    request under the proxy's own credential, which is the measurement
+    that separates the two readings.
+
+    Measured 2026-07-31: `qwencloud-token-plan:qwen3.8-max-preview`
+    Excluded on `authentication_failed` with `failure_count: 7`. The
+    same credential then answered ten Probes out of ten, and the five
+    pool siblings that share it never stopped answering. A revoked
+    credential cannot refuse one Offering and serve five.
+
+    Recovery corrects none of the three by itself. None carries a reset
+    time, so `reduce._apply_reset_expiry` cannot clear the exclusion by
+    the clock. Only a Probe can, and the journal-triggered run that
+    Excluded the Offering also reset the interval, which postponed the
+    next sweep by 55 minutes on the timeout above.
 
     Read the reason, never the bucket. `self_healing` also carries a
     quota exhaustion, a gateway error and a rate limit, and each of
-    those the provider DID state.
+    those the provider DID state. `needs_operator` also carries a quota
+    exhaustion at a zero limit, which states its own condition exactly.
     """
-    from litellm_maintainer.classify import INCONCLUSIVE, REASON_TIMEOUT
+    from litellm_maintainer.classify import (
+        INCONCLUSIVE,
+        REASON_AUTHENTICATION_FAILED,
+        REASON_TIMEOUT,
+    )
 
-    return outcome.bucket == INCONCLUSIVE or outcome.reason == REASON_TIMEOUT
+    return outcome.bucket == INCONCLUSIVE or outcome.reason in (
+        REASON_TIMEOUT,
+        REASON_AUTHENTICATION_FAILED,
+    )
 
 
 def _confirming_worklist(
@@ -284,9 +312,10 @@ def _confirming_worklist(
       callback. A quota exhaustion is the clearest case: probing it
       spends a call to re-learn a fact, against a provider that is
       already refusing us.
-    - A failure the provider never stated gets exactly one Probe, for
-      that one Offering. `_needs_confirming` names those two conditions:
-      an `inconclusive` outcome, and a timeout.
+    - A failure this run cannot attribute to the Offering gets exactly
+      one Probe, for that one Offering. `_needs_confirming` names those
+      three conditions: an `inconclusive` outcome, a timeout, and an
+      authentication failure.
 
     Everything else is left alone. The ordinary tick still sweeps what
     is stale on its own schedule; this run is not that run.

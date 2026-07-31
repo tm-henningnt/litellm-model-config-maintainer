@@ -721,6 +721,71 @@ clock recovery. Only the operator clears that, by editing Health State.
 And the interval reset stands: a journal-triggered run still postpones
 the next sweep.
 
+## A 401 states that one request was refused, not that a key is invalid
+
+Warning: an authentication failure reads as the most self-identifying
+failure there is. It names a cause in plain words. It still does not name
+whose fault the cause is.
+
+`classify` maps HTTP 401, 402 and 403 to `needs_operator` with the reason
+`authentication_failed` (`_OPERATOR_STATUSES`). That bucket Excludes the
+Offering, and it carries no reset time, so the clock can never clear it.
+Only a Probe can.
+
+A journal-triggered run used to Exclude on that reason with no confirming
+Probe, because `cli._needs_confirming` selected on conditions the provider
+never stated and a 401 is stated.
+
+Measured 2026-07-31 on `qwencloud-token-plan:qwen3.8-max-preview`:
+
+1. Real traffic returned an invalid-key error, twice over several minutes.
+2. The tick woke early on `journal_pending` and printed `0 confirming
+   Probe(s), no sweep`.
+3. `reduce` Excluded the Offering. `failure_count` reached 7.
+4. The Generated Config went from 102 Aliases to 100.
+
+The credential was valid throughout. The same key answered ten direct
+requests out of ten, and the five pool siblings that share it read
+`recommendable: true` the whole time. A revoked credential cannot refuse
+one Offering and serve five.
+
+The Offering flapped rather than parked, which made it harder to read.
+`prober._is_fresh` returns False for an Excluded record whose `reset_at`
+is null, so the next sweep probed it and it returned -- until the next
+journal 401 removed it again. The tick log showed `Offering removed`,
+`Offering added`, `Offering removed`.
+
+The repair adds this reason to `cli._needs_confirming`. The argument is
+not the timeout's: `reduce._PASSTHROUGH_EXEMPT_REASONS` already holds
+`authentication_failed`, because a Passthrough Auth Offering carries the
+caller's credential. Where the proxy owns the credential the doubt is
+smaller, and it is not zero. So confirm the failure rather than exempt it.
+A Probe sends a known-good request under the proxy's own credential, which
+is the measurement that separates a refused request from a dead key. A
+genuinely revoked credential fails the Probe too and is Excluded on two
+measurements.
+
+To repair one by hand, probe the provider and then write the config:
+
+```
+litellm-maintainer probe --provider <id> --env .env.local \
+  --feed ~/.config/litellm-maintainer/feed.json \
+  --policy ~/.config/litellm-maintainer/policy.yaml \
+  --home ~/.config/litellm-maintainer
+```
+
+`probe` clears Health State and writes no config, so the proxy keeps
+refusing until `generate` runs. Pass the tick's own `--out`
+(`~/.config/litellm/config.yaml`). The `generate` default writes to the
+instance directory, which the proxy does not read.
+
+One divergence this repair leaves. `watcher.py` still selects on
+`bucket == INCONCLUSIVE`, so the foreground `watch` command confirms
+neither a timeout nor an auth failure. `watch` is a debugging tool and not
+the production path, but it now behaves differently from the tick. Move
+the predicate to `classify` to share it: `cli` imports `watcher` at module
+level, so `watcher` cannot import `cli`.
+
 ## A rotted Headroom mapping looks exactly like an unmapped Allowance
 
 Every part of the Headroom capability degrades to one symptom: no

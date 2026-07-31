@@ -1,23 +1,34 @@
-"""A journal-triggered run must confirm a failure the provider never stated.
+"""A journal-triggered run must confirm what one event cannot attribute.
 
 A run the Observation Journal triggered probes almost nothing. That is
 right for a self-identifying failure: `classify` already read the
 condition from the provider's own message, so a Probe would spend a call
-to re-learn a fact. It is wrong for a condition no provider stated.
+to re-learn a fact. It is wrong where one event cannot say whether the
+Offering is at fault.
 
-A timeout is that condition. No response arrived, so there is no message
-to read. `classify` gives it `self_healing` with the reason `timeout`,
-which shares a bucket with a quota exhaustion, a gateway error and a
-rate limit -- three conditions the provider DID state. Reading the
-bucket alone treated the least self-identifying failure there is as
-self-identifying.
+Three conditions qualify, on two separate arguments.
 
-Measured 2026-07-31: two timeouts on `claude-chatgpt1-gpt-5.6-sol`
-Excluded it with no Probe, and it answered a Probe both before and
-after. A timeout carries no reset time, so
-`reduce._apply_reset_expiry` cannot clear the exclusion by the clock --
-only a Probe can, and the run that Excluded it also postponed the next
-sweep by 55 minutes.
+A timeout states nothing. No response arrived, so there is no message to
+read. `classify` gives it `self_healing` with the reason `timeout`, which
+shares a bucket with a quota exhaustion, a gateway error and a rate limit
+-- three conditions the provider DID state. Reading the bucket alone
+treated the least self-identifying failure there is as self-identifying.
+
+An authentication failure states plenty, and still not enough. A 401 says
+the provider refused one request; it does not say the credential is
+invalid. `reduce._PASSTHROUGH_EXEMPT_REASONS` already holds this reason
+for the case where the caller owns the credential.
+
+Measured 2026-07-31, both on this machine. Two timeouts on
+`claude-chatgpt1-gpt-5.6-sol` Excluded it with no Probe, and it answered a
+Probe both before and after. Then
+`qwencloud-token-plan:qwen3.8-max-preview` Excluded on
+`authentication_failed` while the same key answered ten Probes out of ten
+and its five pool siblings never stopped answering.
+
+Neither reason carries a reset time, so `reduce._apply_reset_expiry`
+cannot clear either exclusion by the clock. Only a Probe can, and the run
+that Excluded the timeout also postponed the next sweep by 55 minutes.
 
 These tests pin the scope of the confirming worklist, and the precedence
 that makes a confirming Probe worth running at all.
@@ -33,6 +44,7 @@ from litellm_maintainer.classify import (
     INCONCLUSIVE,
     NEEDS_OPERATOR,
     REASON_ANSWERED,
+    REASON_AUTHENTICATION_FAILED,
     REASON_GATEWAY_ERROR,
     REASON_QUOTA_EXHAUSTED,
     REASON_TIMEOUT,
@@ -59,6 +71,10 @@ QUOTA_WITH_RESET = Outcome(
 )
 QUOTA_AT_ZERO = Outcome(
     bucket=NEEDS_OPERATOR, reset_at=None, reason=REASON_QUOTA_EXHAUSTED
+)
+# What `classify` returns for HTTP 401, 402 and 403 (`_OPERATOR_STATUSES`).
+AUTH_FAILED = Outcome(
+    bucket=NEEDS_OPERATOR, reset_at=None, reason=REASON_AUTHENTICATION_FAILED
 )
 UNMEASURED = Outcome(bucket=INCONCLUSIVE, reset_at=None, reason=REASON_UNMEASURED)
 PROBE_ANSWERED = Outcome(bucket=ANSWERED, reset_at=None, reason=REASON_ANSWERED)
@@ -174,6 +190,40 @@ def test_a_quota_exhaustion_needs_no_probe_whichever_bucket_it_carries():
     assert at_zero.targets == ()
 
 
+def test_an_authentication_failure_from_real_traffic_gets_one_confirming_probe():
+    """A 401 states that the provider refused one request. It does not
+    state that the credential is invalid, and those two readings call for
+    opposite actions.
+
+    Measured 2026-07-31 on `qwencloud-token-plan:qwen3.8-max-preview`:
+    Excluded on `authentication_failed`, while the same credential
+    answered ten Probes out of ten and its five pool siblings never
+    stopped answering.
+    """
+    narrowed = _narrow(_observed(SEAT1_SOL, AUTH_FAILED))
+
+    assert [target.key for target in narrowed.targets] == [SEAT1_SOL]
+
+
+def test_an_authentication_failure_probes_that_offering_alone():
+    """A credential is shared, so a real revocation would take every
+    sibling down and the ordinary sweep would find them. Probing all of
+    them here would spend the window to confirm one event."""
+    narrowed = _narrow(_observed(SEAT1_SOL, AUTH_FAILED))
+
+    assert SEAT1_TERRA not in {target.key for target in narrowed.targets}
+
+
+def test_an_authentication_failure_on_a_passthrough_offering_reaches_no_probe():
+    """`reduce._PASSTHROUGH_EXEMPT_REASONS` already exempts this reason,
+    so such an observation Excludes nothing and needs no Probe. A Probe
+    would also carry the proxy's credential and measure the wrong
+    thing."""
+    narrowed = _narrow(_observed(DIRECT_CLAUDE, AUTH_FAILED))
+
+    assert narrowed.targets == ()
+
+
 def test_a_timeout_probes_that_offering_alone_and_not_its_siblings():
     """The sibling on the same worker was not measured, so it is not
     confirmed. A worker serving six models times out on the slowest one
@@ -255,4 +305,46 @@ def test_a_probe_that_times_out_too_excludes_on_two_measurements():
     record = next_health.offerings[SEAT1_SOL]
     assert record.excluded is True
     assert record.reason == REASON_TIMEOUT
+    assert record.failure_count == 2
+
+
+def test_a_probe_that_answers_overrules_the_auth_failure_that_asked_for_it():
+    """The qwen3.8 case of 2026-07-31. The credential was valid, so the
+    Offering keeps its place rather than waiting for an operator."""
+    next_health = reduce(
+        prior=HealthState(offerings={}),
+        outcomes={SEAT1_SOL: PROBE_ANSWERED},
+        observations=[_observed(SEAT1_SOL, AUTH_FAILED)],
+        admitted={SEAT1_SOL, SEAT1_TERRA, DIRECT_CLAUDE},
+        passthrough_auth=frozenset({DIRECT_CLAUDE}),
+        now=NOW,
+    )
+
+    record = next_health.offerings[SEAT1_SOL]
+    assert record.excluded is False
+    assert record.failure_count == 0
+    assert record.last_success_at == NOW
+
+
+def test_a_probe_that_fails_auth_too_excludes_on_two_measurements():
+    """A genuinely revoked credential still Excludes the Offering. The
+    Probe carries the proxy's own credential, so a second 401 attributes
+    the failure to the Offering rather than to one caller.
+
+    `needs_operator` carries no reset time, which is correct here: a
+    revoked credential does not refill, and only the operator clears it.
+    """
+    next_health = reduce(
+        prior=HealthState(offerings={}),
+        outcomes={SEAT1_SOL: AUTH_FAILED},
+        observations=[_observed(SEAT1_SOL, AUTH_FAILED)],
+        admitted={SEAT1_SOL, SEAT1_TERRA, DIRECT_CLAUDE},
+        passthrough_auth=frozenset({DIRECT_CLAUDE}),
+        now=NOW,
+    )
+
+    record = next_health.offerings[SEAT1_SOL]
+    assert record.excluded is True
+    assert record.reason == REASON_AUTHENTICATION_FAILED
+    assert record.reset_at is None
     assert record.failure_count == 2
