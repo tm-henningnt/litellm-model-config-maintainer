@@ -1956,6 +1956,102 @@ def fetch_served_aliases(
     return frozenset(aliases), ""
 
 
+def installed_out_path(target_dir: Path | None = None) -> tuple[Path | None, str]:
+    """Return the config path the installed tick writes, and its source.
+
+    The tick's plist carries `--out`, and it is the only record on this
+    machine of which file the proxy actually reads. `deploy` resolves
+    the path from there so the operator cannot write the right config to
+    the wrong file.
+
+    `(None, why)` when no job is installed or the plist cannot be read.
+    """
+    from litellm_maintainer.schedule import DEFAULT_LABEL, plist_path
+
+    target = Path(target_dir or Path.home() / "Library" / "LaunchAgents")
+    if not target.is_dir():
+        return None, "no LaunchAgents directory to read"
+    path = plist_path(target, DEFAULT_LABEL)
+    if not path.exists():
+        return None, "no tick job is installed"
+    try:
+        document = plistlib.loads(path.read_bytes())
+    except Exception:  # noqa: BLE001 - an unreadable plist resolves nothing
+        return None, f"{path} could not be read"
+    arguments = document.get("ProgramArguments")
+    if not isinstance(arguments, list):
+        return None, f"{path} states no ProgramArguments"
+    for index, value in enumerate(arguments):
+        if value == "--out" and index + 1 < len(arguments):
+            return Path(str(arguments[index + 1])), str(path)
+    return None, f"{path} passes no --out"
+
+
+def cmd_deploy(args: argparse.Namespace) -> int:
+    """Apply pending changes to the proxy now, whatever the interval says.
+
+    Warning: this restarts the proxy. Writing the Generated Config is
+    what deploys it, because that file is the one the litellm `--reload`
+    watcher reads, and a restart ends every session in flight. Under ADR
+    0014 a write is a rare, deliberate act, so the operator picks the
+    moment. The command states this before it writes.
+
+    Exit 0 when the config was written, and when it was already current.
+    Exit 1 on any refusal, having written nothing.
+
+    This runs the safety rail and does not imply `--force`. It takes the
+    maintainer lock (ADR 0002), so it can never run beside a tick.
+    """
+    from litellm_maintainer.paths import feed_document_path, policy_path
+
+    home = Path(args.home) if args.home else None
+    # `generate` requires both paths; `deploy` defaults them to the
+    # instance directory, as `status`, `guidance` and `entitlements` do.
+    if not args.policy:
+        args.policy = str(policy_path(home))
+    if not args.feed:
+        args.feed = str(feed_document_path(home))
+
+    resolved_out = Path(args.out) if args.out else None
+    source = "--out"
+    if resolved_out is None:
+        resolved_out, source = installed_out_path(getattr(args, "target_dir", None))
+        if resolved_out is None:
+            print(
+                f"Refused to deploy: no --out given and {source}, so the file "
+                "the proxy reads is unknown. Pass --out with that path.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Writing the config the installed tick writes: {resolved_out}")
+
+    # Warning first, then the action. An unchanged config is not
+    # written at all, so this states the consequence of a CHANGE rather
+    # than promising a restart the next line may then deny.
+    print(
+        "Warning: a change to the Generated Config restarts the proxy and "
+        "ends every session in flight."
+    )
+
+    args.out = str(resolved_out)
+
+    # `generate` holds no lock, because it is a convenience command a
+    # human runs. `deploy` writes the file the proxy reads, so a tick
+    # writing the same file at the same moment must be impossible.
+    from litellm_maintainer.paths import lock_path
+
+    try:
+        with maintainer_lock(lock_path(home)):
+            return cmd_generate(args)
+    except LockBusy:
+        print(
+            "Refused to deploy: another maintainer process holds the lock. "
+            "A tick is running; try again when it finishes.",
+            file=sys.stderr,
+        )
+        return 1
+
+
 def cmd_explain(args: argparse.Namespace) -> int:
     """Name the stage that stopped one Offering reaching a client.
 
@@ -3303,6 +3399,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--env", default=None, help="Path to a .env-style file to redact from output"
     )
     rollback_parser.set_defaults(func=cmd_rollback)
+
+    deploy_parser = subparsers.add_parser(
+        "deploy",
+        help="Apply pending changes to the proxy now, ignoring the tick's interval",
+    )
+    deploy_parser.add_argument(
+        "--feed", default=None, help="Path to the Feed document (default: the instance directory)"
+    )
+    deploy_parser.add_argument(
+        "--policy", default=None, help="Path to the Policy file (default: the instance directory)"
+    )
+    deploy_parser.add_argument(
+        "--out",
+        default=None,
+        help="Where to write (default: the --out the installed tick job passes)",
+    )
+    deploy_parser.add_argument(
+        "--home", default=None, help="Instance directory (default: $LITELLM_MAINTAINER_HOME)"
+    )
+    deploy_parser.add_argument(
+        "--env", default=None, help="Path to a .env-style file to redact from output"
+    )
+    deploy_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Write anyway when only a safety-rail threshold refused",
+    )
+    deploy_parser.set_defaults(func=cmd_deploy)
 
     explain_parser = subparsers.add_parser(
         "explain", help="Name the stage that stopped one Offering reaching a client"
