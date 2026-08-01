@@ -194,6 +194,39 @@ class Explanation:
         }
 
 
+def _stopped(
+    *,
+    query: str,
+    stages: list[Stage],
+    stage: str,
+    kind: str,
+    detail: str,
+    health_key: str | None = None,
+    offering_id: str | None = None,
+    alias: str | None = None,
+) -> Explanation:
+    """Build the answer for a walk that stopped, padding what follows.
+
+    Every stage appears, so a reader sees the whole path and where it
+    ended. A stage after the stop reports UNKNOWN, never PASSED and never
+    STOPPED: the walk never reached it, and an unreached stage is
+    unmeasured rather than good or bad.
+    """
+    reached = STAGES.index(stage)
+    for later in STAGES[reached + 1 :]:
+        stages.append(Stage(later, UNKNOWN, "not reached: the walk stopped earlier."))
+    return Explanation(
+        query=query,
+        health_key=health_key,
+        offering_id=offering_id,
+        alias=alias,
+        stages=tuple(stages),
+        stopped_at=stage,
+        stop_kind=kind,
+        stop_detail=detail,
+    )
+
+
 def _resolve(
     query: str, *, feed: Feed, policy: Policy, report: PlanReport
 ) -> tuple[str | None, str | None, str | None]:
@@ -249,12 +282,12 @@ def explain(
                 "No Feed Offering, Declared Offering or Alias matches this name.",
             )
         )
-        return Explanation(
+        return _stopped(
             query=query,
-            stages=tuple(stages),
-            stopped_at=STAGE_FEED,
-            stop_kind=DECISION,
-            stop_detail=(
+            stages=stages,
+            stage=STAGE_FEED,
+            kind=DECISION,
+            detail=(
                 "Nothing by this name is known. Check the id against "
                 "`status`, or the Feed Document."
             ),
@@ -285,15 +318,15 @@ def explain(
             stages.append(Stage(STAGE_HEALTH, STOPPED, detail))
         else:
             stages.append(Stage(STAGE_POLICY, STOPPED, detail))
-        return Explanation(
+        return _stopped(
             query=query,
+            stages=stages,
+            stage=stage,
+            kind=kind,
+            detail=detail,
             health_key=health_key,
             offering_id=offering_id,
             alias=alias,
-            stages=tuple(stages),
-            stopped_at=stage,
-            stop_kind=kind,
-            stop_detail=detail,
         )
 
     if (
@@ -305,15 +338,15 @@ def explain(
         kind, detail = _DROPPED_DETAIL[DROPPED_PROVIDER_NOT_CONFIGURED]
         detail = detail.format(provider=provider)
         stages.append(Stage(STAGE_POLICY, STOPPED, detail))
-        return Explanation(
+        return _stopped(
             query=query,
+            stages=stages,
+            stage=STAGE_POLICY,
+            kind=DECISION,
+            detail=detail,
             health_key=health_key,
             offering_id=offering_id,
             alias=alias,
-            stages=tuple(stages),
-            stopped_at=STAGE_POLICY,
-            stop_kind=DECISION,
-            stop_detail=detail,
         )
 
     stages.append(Stage(STAGE_POLICY, PASSED, "Policy admits it."))
@@ -324,15 +357,15 @@ def explain(
     if key is not None and key in report.unlisted:
         detail = _DROPPED_DETAIL[DROPPED_GONE][1]
         stages.append(Stage(STAGE_HEALTH, STOPPED, detail))
-        return Explanation(
+        return _stopped(
             query=query,
+            stages=stages,
+            stage=STAGE_HEALTH,
+            kind=FAULT,
+            detail=detail,
             health_key=health_key,
             offering_id=offering_id,
             alias=alias,
-            stages=tuple(stages),
-            stopped_at=STAGE_HEALTH,
-            stop_kind=FAULT,
-            stop_detail=detail,
         )
 
     excluded = bool(record is not None and record.excluded)
@@ -352,20 +385,20 @@ def explain(
     # --- Generated Config -------------------------------------------
     if key is None or key not in report.admitted:
         detail = (
-            "Policy admits it and Health State does not remove it, yet it is "
+            "Policy admits it and Health State does not Unlist it, yet it is "
             "absent from the Generated Config. The config on disk is older "
             "than this answer: run `deploy`."
         )
         stages.append(Stage(STAGE_CONFIG, STOPPED, detail))
-        return Explanation(
+        return _stopped(
             query=query,
+            stages=stages,
+            stage=STAGE_CONFIG,
+            kind=FAULT,
+            detail=detail,
             health_key=health_key,
             offering_id=offering_id,
             alias=alias,
-            stages=tuple(stages),
-            stopped_at=STAGE_CONFIG,
-            stop_kind=FAULT,
-            stop_detail=detail,
         )
 
     stages.append(Stage(STAGE_CONFIG, PASSED, f"Written as `{alias}`."))
@@ -398,15 +431,15 @@ def explain(
             "reloads on a write, so a write may be pending."
         )
         stages.append(Stage(STAGE_PROXY, STOPPED, detail))
-        return Explanation(
+        return _stopped(
             query=query,
+            stages=stages,
+            stage=STAGE_PROXY,
+            kind=FAULT,
+            detail=detail,
             health_key=health_key,
             offering_id=offering_id,
             alias=alias,
-            stages=tuple(stages),
-            stopped_at=STAGE_PROXY,
-            stop_kind=FAULT,
-            stop_detail=detail,
         )
 
     stages.append(Stage(STAGE_PROXY, PASSED, "The proxy serves this Alias."))

@@ -1589,3 +1589,28 @@ def test_an_allowance_that_kept_its_previous_reading_crosses_nothing(tmp_path):
 
     assert outcome.crossings == ()
     assert "provider:a" in outcome.kept_previous
+
+
+def test_a_declared_sub_allowance_slot_never_fires_a_crossing(tmp_path):
+    """The window this rule exists for. Measured 2026-07-29:
+    `provider:gemini` read `primary: 100%` while every admitted Route on
+    it read 0%, because that slot described two withheld Pro Offerings on
+    a plan the operator does not hold. A named slot leaves the parent's
+    worst-of computation (ADR 0013), so it cannot become the figure a
+    crossing fires on."""
+    path = tmp_path / "headroom.json"
+    lock = tmp_path / "headroom.lock"
+    sources = {"provider:a": "codexbar:a/"}
+    policy = Headroom(sources=sources, source_windows={"provider:a": {"primary": "a-pro"}})
+
+    refresh_headroom(
+        headroom_policy=policy, path=path, lock_path=lock,
+        runner=_fake_runner(json.dumps([_entry("a", used_percent=10)])), now=NOW,
+    )
+    outcome = refresh_headroom(
+        headroom_policy=policy, path=path, lock_path=lock,
+        runner=_fake_runner(json.dumps([_entry("a", used_percent=100)])), now=NOW,
+    )
+
+    assert outcome.crossings == ()
+    assert "provider:a" in outcome.updated

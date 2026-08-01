@@ -295,7 +295,32 @@ def test_the_walk_serialises_for_a_machine_reader():
     assert payload["stopped_at"] == STAGE_POLICY
     assert payload["stop_kind"] == DECISION
     assert payload["stages"][0]["verdict"] == PASSED
-    assert payload["stages"][-1]["verdict"] == STOPPED
+    assert payload["stages"][1]["verdict"] == STOPPED
+
+
+def test_a_stop_still_reports_every_stage_with_the_rest_unreached():
+    """A reader sees the whole path and where it ended. A stage after the
+    stop is UNKNOWN: the walk never reached it, so it is unmeasured
+    rather than good or bad."""
+    feed = _feed(_offering("cline:widget", pricing_kind="paid"))
+    policy = _policy(providers={"cline": {"mode": "all", "pricing": ["free"]}})
+
+    result = _walk("cline:widget", feed=feed, policy=policy)
+
+    assert [s.name for s in result.stages] == [
+        STAGE_FEED,
+        STAGE_POLICY,
+        STAGE_HEALTH,
+        STAGE_CONFIG,
+        STAGE_PROXY,
+    ]
+    assert [s.verdict for s in result.stages] == [
+        PASSED,
+        STOPPED,
+        UNKNOWN,
+        UNKNOWN,
+        UNKNOWN,
+    ]
 
 
 # --- the live proxy stage, at the CLI seam --------------------------------

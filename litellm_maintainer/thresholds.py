@@ -25,6 +25,14 @@ be permanently full while describing Offerings this operator may not
 call. Paging someone about capacity that was never theirs teaches them
 to ignore the channel.
 
+Two mechanisms enforce that rule, and a caller needs whichever it can
+supply. Passing `named_slots` to `binding_window` keeps a declared
+Sub-allowance out of the figure entirely, which is how
+`headroom.refresh_headroom` does it — it reads Policy and has no
+admitted set to intersect with. Passing `admitted_members` here catches
+the finer case, a PARENT window whose declared members are all withheld,
+and needs a caller that has run Selection. Supply it where you can.
+
 **Name the window.** The Binding Window is the worst of several, and
 which one is worst can change between two Readings. A crossing that does
 not say which window it crossed cannot be acted on.

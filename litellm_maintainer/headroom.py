@@ -918,6 +918,9 @@ def refresh_headroom(
                     reading=reading,
                     now=now,
                     maximum_staleness_hours=maximum_staleness_hours,
+                    named_slots=frozenset(
+                        headroom_policy.source_windows.get(allowance_id, {})
+                    ),
                 )
             )
             records[allowance_id] = HeadroomRecord(
@@ -955,6 +958,7 @@ def _binding_window_crossings(
     reading: CodexbarReading,
     now: datetime,
     maximum_staleness_hours: float,
+    named_slots: frozenset[str],
 ) -> tuple[Crossing, ...]:
     """Thresholds this Allowance's Binding Window crossed this refresh.
 
@@ -963,40 +967,68 @@ def _binding_window_crossings(
     `binding_window`, so a void window reads as absent on either side and
     fires nothing.
 
+    `named_slots` carries Policy's declared Sub-allowance slots, exactly
+    as `entitlements` passes them. A named slot leaves the parent's
+    worst-of computation (ADR 0013), so a window that governs a declared
+    Sub-allowance cannot become the figure a crossing fires on. This is
+    what keeps a slot describing Offerings the operator may not call from
+    paging about capacity that was never theirs.
+
     An Allowance with no stored Reading yet crosses nothing: there is no
     previous share to have moved from.
     """
     if previous is None:
         return ()
     before = binding_window(
-        previous.reading, now=now, maximum_staleness_hours=maximum_staleness_hours
+        previous.reading,
+        now=now,
+        maximum_staleness_hours=maximum_staleness_hours,
+        named_slots=named_slots,
     )
     after = binding_window(
-        reading, now=now, maximum_staleness_hours=maximum_staleness_hours
+        reading,
+        now=now,
+        maximum_staleness_hours=maximum_staleness_hours,
+        named_slots=named_slots,
     )
     if before is None or after is None:
         return ()
     return crossings(
         allowance_id=allowance_id,
-        window=_binding_window_name(reading, after),
+        window=_binding_window_name(reading, after, named_slots=named_slots),
         previous_percent=before.used_percent,
         used_percent=after.used_percent,
         updated_at=reading.updated_at,
     )
 
 
-def _binding_window_name(reading: CodexbarReading, window: BindingWindow) -> str:
-    """Which named slot the Binding Window came from.
+def _binding_window_name(
+    reading: CodexbarReading, window: BindingWindow, *, named_slots: frozenset[str]
+) -> str:
+    """Which slot the Binding Window came from.
 
     The Binding Window is the worst of several, and which one is worst
     can change between two Readings, so a crossing that does not name its
     slot cannot be acted on.
+
+    `binding_window` builds a fresh object and does not say which slot it
+    chose, so the slot is recovered by matching. Named only when the
+    match is UNAMBIGUOUS: two slots can carry the same share, and naming
+    whichever is listed first would name the wrong window, which is worse
+    than naming none. Ambiguity returns `"binding"`.
+
+    A named slot is skipped, because `binding_window` skipped it too.
+    Naming a slot the figure did not come from is the same error.
     """
-    for name in ("primary", "secondary", "tertiary"):
-        candidate = getattr(reading, name, None)
-        if candidate is not None and candidate.used_percent == window.used_percent:
-            return name
-    return "binding"
+    matches = [
+        name
+        for name in SLOT_NAMES
+        if name not in named_slots
+        and (candidate := getattr(reading, name, None)) is not None
+        and candidate.used_percent == window.used_percent
+        and candidate.window_minutes == window.window_minutes
+    ]
+    return matches[0] if len(matches) == 1 else "binding"
 
 
 def provider_id_from_source(source: str) -> str:

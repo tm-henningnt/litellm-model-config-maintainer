@@ -239,7 +239,7 @@ def status_lines(
         record = health.get(offering_id)
         lines.append(f"  {offering_id}: {_excluded_reason_line(record)}")
 
-    lines.append(f"Unlisted (removed from the config): {len(report.unlisted)}")
+    lines.append(f"Unlisted (absent from the config): {len(report.unlisted)}")
     for offering_id in sorted(report.unlisted):
         record = health.get(offering_id)
         lines.append(f"  {offering_id}: {_excluded_reason_line(record)}")

@@ -401,8 +401,8 @@ def _would_pass_selection_ignoring_visibility(
     return _admit_offering(offering, policy, [])
 
 
-def _is_unlisting(record) -> bool:
-    """State whether this Health State record removes the Offering.
+def _is_unlisting(record: OfferingHealth) -> bool:
+    """State whether this Health State record Unlists the Offering.
 
     Only a terminal fact does. Every write to the Generated Config
     restarts the proxy and ends the sessions in flight, so a measurement
