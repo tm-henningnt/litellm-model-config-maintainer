@@ -173,10 +173,37 @@ def test_status_distinguishes_excluded_from_withheld_candidate_and_sunsetting():
 
     lines = "\n".join(status_lines(policy=policy, health=health, report=report, now=NOW))
 
-    excluded_section = lines.split("Excluded:")[1].split("Withheld:")[0]
+    excluded_section = lines.split("Excluded (still served")[1].split("Unlisted (")[0]
     assert "groq:excluded-model" in excluded_section
     assert "other:withheld-model" not in excluded_section
     assert "provider:candidate-model" not in excluded_section
+
+
+def test_status_separates_an_unlisted_offering_from_an_excluded_one():
+    """An Excluded Offering is still served; an Unlisted one is gone
+    from the file. Reporting them in one list would call a served model
+    removed (ADR 0014)."""
+    policy = _empty_policy()
+    report = PlanReport(
+        excluded=("groq:excluded-model",),
+        unlisted=("groq:gone-model",),
+    )
+    health = {
+        "groq:excluded-model": OfferingHealth(
+            excluded=True, reason="gateway_error", bucket="self_healing"
+        ),
+        "groq:gone-model": OfferingHealth(
+            excluded=True, reason="identifier_gone", bucket="gone"
+        ),
+    }
+
+    lines = "\n".join(status_lines(policy=policy, health=health, report=report, now=NOW))
+
+    excluded_section = lines.split("Excluded (still served")[1].split("Unlisted (")[0]
+    unlisted_section = lines.split("Unlisted (")[1]
+    assert "groq:excluded-model" in excluded_section
+    assert "groq:gone-model" not in excluded_section
+    assert "groq:gone-model" in unlisted_section
 
 
 def test_status_distinguishes_candidate_from_withheld_excluded_and_sunsetting():

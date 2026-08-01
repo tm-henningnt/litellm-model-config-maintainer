@@ -858,10 +858,30 @@ def test_a_variant_shares_the_health_key_of_the_alias_it_widens():
     assert mapping["claude-opus-5[1m]"] == "claude-opus-5"
 
 
-def test_an_excluded_alias_takes_its_variant_out_of_the_generated_config():
-    """The failure this prevents: an exhausted Claude quota Excluded
-    `claude-opus-5` and left `claude-opus-5[1m]` offered -- the same
-    wire request to the same provider, certain to fail."""
+def test_an_unlisted_alias_takes_its_variant_out_of_the_generated_config():
+    """A Client-Facing Variant is the same wire request under a second
+    name, so it leaves the Generated Config exactly when the Alias it
+    widens does. Leaving one behind offers an Alias certain to fail."""
+    from litellm_maintainer.plan import plan
+
+    feed = _feed(_offering_raw("acme:model-a"))
+    policy = _policy(declared=_VARIANT_PAIR)
+    health = {
+        "claude-opus-5": OfferingHealth(
+            excluded=True, reason="identifier_gone", bucket="gone"
+        )
+    }
+
+    result = plan(feed=feed, policy=policy, health=health, now=NOW)
+
+    offered = [e["model_name"] for e in result.config["model_list"]]
+    assert "claude-opus-5" not in offered
+    assert "claude-opus-5[1m]" not in offered
+
+
+def test_an_excluded_alias_keeps_itself_and_its_variant_offered():
+    """An exclusion no longer removes an Alias, so the pair stays whole
+    and stops being recommended together (ADR 0014)."""
     from litellm_maintainer.plan import plan
 
     feed = _feed(_offering_raw("acme:model-a"))
@@ -875,8 +895,8 @@ def test_an_excluded_alias_takes_its_variant_out_of_the_generated_config():
     result = plan(feed=feed, policy=policy, health=health, now=NOW)
 
     offered = [e["model_name"] for e in result.config["model_list"]]
-    assert "claude-opus-5" not in offered
-    assert "claude-opus-5[1m]" not in offered
+    assert "claude-opus-5" in offered
+    assert "claude-opus-5[1m]" in offered
 
 
 def test_a_healthy_alias_keeps_its_variant_offered():

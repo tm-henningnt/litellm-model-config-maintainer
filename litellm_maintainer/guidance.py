@@ -296,23 +296,35 @@ class Route:
     # and the `model-routing` skill tells an agent to trust exactly that
     # field. See ADR 0010.
     exhausted: bool = False
+    # Whether Health State records this Offering Excluded. Such a Route
+    # stays `available`, because an exclusion no longer removes it from
+    # the Generated Config (ADR 0014). It must not be recommended: the
+    # maintainer called this Offering and was told no.
+    #
+    # Read this beside `available`, never instead of it. `available`
+    # answers "is the Alias in the file"; this answers "did it work".
+    excluded: bool = False
 
     @property
     def recommendable(self) -> bool:
         """Whether this Route may be handed to a caller as the answer.
 
-        Available AND not exhausted AND not demoted by a Headroom.
-        Excluding an exhausted Route from the config instead would give
-        the caller "model not found" in place of the provider's own
-        "your quota resets at 09:00", and for a Passthrough Auth
-        Offering nothing could ever clear it: no Probe is possible, so
-        only the clock can.
+        Available AND not Excluded AND not exhausted AND not demoted by
+        a Headroom. Removing a failing Route from the config instead
+        would give the caller "model not found" in place of the
+        provider's own "your quota resets at 09:00", and for a
+        Passthrough Auth Offering nothing could ever clear it: no Probe
+        is possible, so only the clock can.
 
         `demoted_by_headroom` is `False` by default and stays `False`
-        with `headroom.demote_at_full` off, so this reads exactly as it
-        did before ticket 08 in every Policy that has not opted in.
+        with `headroom.demote_at_full` off.
         """
-        return self.available and not self.exhausted and not self.demoted_by_headroom
+        return (
+            self.available
+            and not self.excluded
+            and not self.exhausted
+            and not self.demoted_by_headroom
+        )
 
     @property
     def not_recommended_because(self) -> str | None:
@@ -321,9 +333,12 @@ class Route:
         `None` when the Route is recommendable. Otherwise the first of
         three causes that applies, in this order:
 
-        `NOT_RECOMMENDED_HEALTH` -- the Offering is Excluded, so it is
-        not `available`. This is a fact about the Offering itself, not
-        about the calling client's own allowance.
+        `NOT_RECOMMENDED_HEALTH` -- the Offering is Excluded, or it is
+        Unlisted and therefore not `available`. This is a fact about the
+        Offering itself, not about the calling client's own allowance.
+        An Excluded Offering is still `available`, because an exclusion
+        no longer removes it from the Generated Config (ADR 0014), so
+        both facts map to this one cause.
 
         `NOT_RECOMMENDED_EXHAUSTED` -- a recorded quota exhaustion has
         not cleared (ADR 0010). This is a measured refusal: the
@@ -343,7 +358,7 @@ class Route:
         """
         if self.recommendable:
             return None
-        if not self.available:
+        if not self.available or self.excluded:
             return NOT_RECOMMENDED_HEALTH
         if self.exhausted:
             return NOT_RECOMMENDED_EXHAUSTED
@@ -383,6 +398,7 @@ class Route:
             "reason": self.reason,
             "refills_at": self.refills_at.isoformat() if self.refills_at else None,
             "exhausted": self.exhausted,
+            "excluded": self.excluded,
             "recommendable": self.recommendable,
             "not_recommended_because": self.not_recommended_because,
         }
@@ -934,6 +950,7 @@ def derive(
                 exhausted=route_is_exhausted(
                     record, now=now, maximum_staleness_hours=staleness_hours
                 ),
+                excluded=bool(record is not None and record.excluded),
             )
         )
         offering_by_model.setdefault(model_key, []).append(offering)
@@ -1023,6 +1040,7 @@ def derive(
                 exhausted=route_is_exhausted(
                     record, now=now, maximum_staleness_hours=staleness_hours
                 ),
+                excluded=bool(record is not None and record.excluded),
             )
         )
 

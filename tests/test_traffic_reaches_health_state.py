@@ -203,10 +203,14 @@ def test_a_proxy_recorded_failure_on_a_discovered_offering_excludes_it_from_the_
     assert record.reason == "gateway_error"
     assert "claude-openrouter-widget" not in next_health.offerings
 
+    # The failure reaches Health State and demotes the Offering. It does
+    # not remove it: a gateway error can clear on the next Probe, and a
+    # write here would restart the proxy for it (ADR 0014).
     result = plan(feed=feed, policy=policy, health=next_health.offerings, now=NOW)
     assert "openrouter:widget" in result.report.excluded
+    assert "openrouter:widget" not in result.report.unlisted
     names = [e["model_name"] for e in result.config["model_list"]]
-    assert names == ["claude-openrouter-gadget"]
+    assert sorted(names) == ["claude-openrouter-gadget", "claude-openrouter-widget"]
 
 
 # --- the seam, through the `probe` command --------------------------------

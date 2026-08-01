@@ -585,11 +585,13 @@ def test_run_folds_the_observation_journal_into_health_state(tmp_path: Path, mon
     record = written.offerings["claude-declared-test"]
     assert record.excluded is True
     assert record.reason == "gateway_error"
-    # And the Excluded Declared Offering leaves the Generated Config
-    # (story 19), while the healthy sibling stays.
+    # The Excluded Declared Offering keeps its entry. A gateway error can
+    # clear on the next Probe, and a write here would restart the proxy
+    # for it (ADR 0014). Both Aliases stay; only the recommendation
+    # changes.
     config = yaml.safe_load((tmp_path / "config.yaml").read_text())
     names = [e["model_name"] for e in config["model_list"]]
-    assert names == ["claude-declared-healthy"]
+    assert sorted(names) == ["claude-declared-healthy", "claude-declared-test"]
 
 
 def test_run_refuses_an_implausibly_short_feed_the_same_way_generate_does(tmp_path: Path):

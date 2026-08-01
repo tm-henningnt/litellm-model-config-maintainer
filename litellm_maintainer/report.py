@@ -60,6 +60,7 @@ def run_log_line(
         f"candidates={len(report.candidates)} "
         f"sunsetting={len(report.sunsetting)} "
         f"excluded={len(report.excluded)} "
+        f"unlisted={len(report.unlisted)} "
         f"withheld={len(report.withheld)} "
         f"notifications={notification_count}"
     )
@@ -233,8 +234,13 @@ def status_lines(
         alias = report.aliases.get(offering_id, "(Declared)")
         lines.append(f"  {offering_id} -> {alias}")
 
-    lines.append(f"Excluded: {len(report.excluded)}")
+    lines.append(f"Excluded (still served, not recommended): {len(report.excluded)}")
     for offering_id in sorted(report.excluded):
+        record = health.get(offering_id)
+        lines.append(f"  {offering_id}: {_excluded_reason_line(record)}")
+
+    lines.append(f"Unlisted (removed from the config): {len(report.unlisted)}")
+    for offering_id in sorted(report.unlisted):
         record = health.get(offering_id)
         lines.append(f"  {offering_id}: {_excluded_reason_line(record)}")
 
@@ -338,21 +344,27 @@ def status_document(
     An Excluded entry carries `reason`, `bucket` and `reset_at` as
     separate fields rather than one prose line, so a consumer never
     parses the sentence.
+
+    `excluded` and `unlisted` answer different questions. An Excluded
+    Offering is in the Generated Config and a caller can reach it; it is
+    not recommended. An Unlisted Offering is not in the file at all. See
+    ADR 0014.
     """
-    excluded = []
-    for offering_id in sorted(report.excluded):
+
+    def _health_entry(offering_id: str) -> dict[str, Any]:
         record = health.get(offering_id)
-        excluded.append(
-            {
-                "offering_id": offering_id,
-                "reason": record.reason if record else None,
-                "bucket": record.bucket if record else None,
-                "reset_at": (
-                    record.reset_at.isoformat() if record and record.reset_at else None
-                ),
-                "gone": bool(record and record.bucket == GONE),
-            }
-        )
+        return {
+            "offering_id": offering_id,
+            "reason": record.reason if record else None,
+            "bucket": record.bucket if record else None,
+            "reset_at": (
+                record.reset_at.isoformat() if record and record.reset_at else None
+            ),
+            "gone": bool(record and record.bucket == GONE),
+        }
+
+    excluded = [_health_entry(offering_id) for offering_id in sorted(report.excluded)]
+    unlisted = [_health_entry(offering_id) for offering_id in sorted(report.unlisted)]
 
     passthrough = []
     for alias in sorted(report.passthrough_auth_failures):
@@ -377,6 +389,7 @@ def status_document(
             for oid in sorted(report.admitted)
         ],
         "excluded": excluded,
+        "unlisted": unlisted,
         "passthrough_auth_failures": passthrough,
         "withheld": [
             {"offering_id": oid, "reason": policy.withheld.get(oid)}

@@ -362,7 +362,7 @@ def test_a_sunsetting_offering_that_stops_answering_is_excluded_by_the_ordinary_
     result = plan(feed=feed, policy=_policy(), health=health, now=NOW)
 
     assert "opencode-go:sunsetting-then-fails" not in result.report.admitted
-    assert "opencode-go:sunsetting-then-fails" in result.report.excluded
+    assert "opencode-go:sunsetting-then-fails" in result.report.unlisted
     assert "opencode-go:sunsetting-then-fails" not in result.report.sunsetting
 
 
@@ -508,7 +508,7 @@ def test_a_withheld_unscored_offering_is_not_reported_as_awaiting_approval():
     assert result.report.admitted == ()
 
 
-def test_an_excluded_unscored_offering_is_reported_as_excluded_not_as_a_candidate():
+def test_an_unlisted_unscored_offering_is_reported_as_unlisted_not_as_a_candidate():
     feed = _feed_with(
         _offering_raw(
             id="opencode-go:excluded-unscored",
@@ -527,7 +527,7 @@ def test_an_excluded_unscored_offering_is_reported_as_excluded_not_as_a_candidat
     }
     result = plan(feed=feed, policy=_policy(), health=health, now=NOW)
 
-    assert result.report.excluded == ("opencode-go:excluded-unscored",)
+    assert result.report.unlisted == ("opencode-go:excluded-unscored",)
     assert result.report.candidates == ()
 
 

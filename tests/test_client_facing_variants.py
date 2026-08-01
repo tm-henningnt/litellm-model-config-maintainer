@@ -239,7 +239,11 @@ def test_an_excluded_offering_contributes_no_variant():
     result = plan(
         feed=_feed_with(copy.deepcopy(offering)),
         policy=parse_policy(_policy_raw(client_facing_variants={})),
-        health={"opencode-go:wide": OfferingHealth(excluded=True, reason="gone")},
+        health={
+            "opencode-go:wide": OfferingHealth(
+                excluded=True, reason="identifier_gone", bucket="gone"
+            )
+        },
         now=None,  # type: ignore[arg-type]
     )
 

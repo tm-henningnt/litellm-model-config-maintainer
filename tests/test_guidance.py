@@ -586,6 +586,27 @@ def _claude_guidance(record):
     )
 
 
+def test_an_excluded_route_is_available_but_not_recommendable():
+    """ADR 0014. An Excluded Offering stays in the Generated Config, so
+    `available` is True and a caller can still reach it. It must not be
+    recommended: the maintainer called it and was told no."""
+    guidance = _claude_guidance(
+        OfferingHealth(
+            excluded=True,
+            reason="gateway_error",
+            bucket="self_healing",
+            last_attempt_at=NOW - timedelta(minutes=5),
+        )
+    )
+
+    row = guidance.rows[0]
+    route = row.routes[0]
+    assert route.available is True  # ADR 0014: still in the Generated Config
+    assert route.recommendable is False
+    assert route.not_recommended_because == NOT_RECOMMENDED_HEALTH
+    assert row.callable_now is False
+
+
 def test_an_exhausted_passthrough_route_is_available_but_not_callable_now():
     """The harm this fixes. A Passthrough Auth Offering is never
     Excluded on a quota exhaustion, so `available` stayed True and

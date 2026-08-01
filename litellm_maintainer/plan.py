@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from litellm_maintainer.classify import GONE
 from litellm_maintainer.feed import Feed, Offering
 from litellm_maintainer.limits import (
     LimitCollision,
@@ -85,9 +86,20 @@ class PlanReport:
     admitted Offering ids the Feed reports as leaving their provider's
     catalogue, kept because they still answer (CONTEXT.md,
     "Sunsetting"); report these on every run so the warning cannot be
-    missed once. `excluded` lists Offering ids Health State marks
-    excluded, left out by the ordinary path — a Sunsetting Offering
-    that stops answering ends up here, with no special case.
+    missed once.
+
+    `excluded` lists Offering ids Health State marks excluded. They
+    STAY in the Generated Config and a caller can still reach them; they
+    stop being recommended. `unlisted` lists Offering ids left out of
+    the Generated Config because Health State records them Gone. A
+    Withheld Offering is Unlisted too and is reported in `withheld`,
+    which names the operator's own reason.
+
+    A write to the Generated Config restarts the proxy and ends every
+    session in flight, so only a deliberate or terminal fact may drive
+    one — see ADR 0014. An Offering can therefore appear in `admitted`
+    and in `excluded` at once, which is correct: it is written into the
+    file and it is known not to answer.
 
     `aliases` maps each admitted Discovered Offering id to the Alias
     `naming.alias_for` chose for it. A Declared Offering is not in this
@@ -169,6 +181,7 @@ class PlanReport:
     candidates: tuple[str, ...] = ()
     sunsetting: tuple[str, ...] = ()
     excluded: tuple[str, ...] = ()
+    unlisted: tuple[str, ...] = ()
     passthrough_auth_failures: tuple[str, ...] = ()
     withheld: tuple[str, ...] = ()
     withheld_stale: tuple["WithheldStaleEntry", ...] = ()
@@ -367,6 +380,25 @@ def _would_pass_selection_ignoring_visibility(
     return _admit_offering(offering, policy, [])
 
 
+def _is_unlisting(record) -> bool:
+    """State whether this Health State record removes the Offering.
+
+    Only a terminal fact does. Every write to the Generated Config
+    restarts the proxy and ends the sessions in flight, so a measurement
+    that can change its mind must never drive one — see ADR 0014.
+
+    `gone` is the one bucket that qualifies. The identifier no longer
+    answers for this account, it carries no reset time, and nothing
+    clears it but the operator. Every other bucket describes a condition
+    that a later Probe can reverse, so the Offering stays written and
+    stops being recommended instead.
+
+    Withheld is the other cause of Unlisted, and it never reaches here:
+    Policy removes a Withheld Offering before Health State is read.
+    """
+    return record.bucket == GONE
+
+
 def _is_sunsetting(offering: Offering, record: OfferingHealth | None) -> bool:
     """Whether `offering` is Sunsetting: leaving its catalogue, still working.
 
@@ -445,6 +477,7 @@ def plan(
     candidates: list[str] = []
     sunsetting: list[str] = []
     excluded: list[str] = []
+    unlisted: list[str] = []
     pricing_contradictions: list[PricingContradiction] = []
     restorable_by_probe: list[str] = []
     # (primary Alias, variant Alias) for each Client-Facing Variant added.
@@ -513,8 +546,14 @@ def plan(
         # twin was Excluded -- an Alias certain to fail.
         record = health.get(declared.health_key)
         if record is not None and record.excluded:
+            if _is_unlisting(record):
+                unlisted.append(declared.alias)
+                continue
+            # Excluded and still written. The Offering keeps its entry,
+            # so a caller reaches the provider's own error instead of
+            # "model not found", and no write restarts the proxy for a
+            # condition that may clear on the next Probe (ADR 0014).
             excluded.append(declared.alias)
-            continue
         entry: dict[str, Any] = {
             "model_name": declared.alias,
             "litellm_params": dict(declared.litellm_params),
@@ -633,9 +672,16 @@ def plan(
             # that stops answering is Excluded here, with no special
             # case written for its death (spec, "Availability is a
             # warning, not a verdict").
+            #
+            # Excluded no longer removes the Offering. Only a terminal
+            # fact does, because every write restarts the proxy (ADR
+            # 0014). The Offering falls through to admission and stops
+            # being recommended instead.
             if record is not None and record.excluded:
+                if _is_unlisting(record):
+                    unlisted.append(offering.id)
+                    continue
                 excluded.append(offering.id)
-                continue
 
             if not _admit_offering(offering, policy, candidates):
                 continue
@@ -782,6 +828,7 @@ def plan(
         candidates=tuple(sorted(set(candidates))),
         sunsetting=tuple(sunsetting),
         excluded=tuple(excluded),
+        unlisted=tuple(unlisted),
         passthrough_auth_failures=passthrough_auth_failures,
         withheld=withheld,
         withheld_stale=withheld_stale,

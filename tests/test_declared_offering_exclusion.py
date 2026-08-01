@@ -1,12 +1,12 @@
-"""An Excluded Declared Offering leaves the Generated Config.
+"""What a Declared Offering's Health State does to the Generated Config.
+
+An Excluded Declared Offering stays in the Generated Config and stops
+being recommended. Only Gone removes one, because only Gone is terminal.
+See ADR 0014 and CONTEXT.md, "Unlisted".
 
 CONTEXT.md, "Passthrough Auth": a quota or authentication failure on a
-Passthrough Auth Offering never Excludes it, but "other failure kinds
-still Exclude it". `reduce` already records that exclusion; before this
-rule, `plan` passed every Declared Offering through whatever Health
-State said, so "Excluded" had no effect on a Declared Offering at all —
-story 19's removal never happened for the operator's ten direct vendor
-entries, and the exclusion appeared in no report section either.
+Passthrough Auth Offering never Excludes it. Other failure kinds still
+Exclude it, and an exclusion no longer removes it either.
 """
 
 from __future__ import annotations
@@ -44,7 +44,10 @@ def _policy(declared: list[dict]):
     )
 
 
-def test_an_excluded_declared_offering_leaves_the_generated_config_and_is_reported():
+def test_an_excluded_declared_offering_stays_in_the_generated_config():
+    """A write to the Generated Config restarts the proxy, so a
+    measurement that can change its mind must never drive one. The
+    Offering is reported Excluded and a caller can still reach it."""
     policy = _policy(
         [
             {"alias": "claude-direct-a", "litellm_params": {"model": "anthropic/a"}},
@@ -60,15 +63,63 @@ def test_an_excluded_declared_offering_leaves_the_generated_config_and_is_report
     result = plan(feed=EMPTY_FEED, policy=policy, health=health, now=NOW)
 
     names = [e["model_name"] for e in result.config["model_list"]]
-    assert names == ["claude-direct-b"]
+    assert names == ["claude-direct-a", "claude-direct-b"]
     assert "claude-direct-a" in result.report.excluded
+    assert "claude-direct-a" not in result.report.unlisted
+
+
+def test_a_health_exclusion_changes_no_byte_of_the_generated_config():
+    """The reason ADR 0014 exists. An identical config is not written,
+    so the proxy does not restart and no session dies for a measurement
+    that may reverse itself on the next Probe."""
+    policy = _policy(
+        [
+            {"alias": "claude-direct-a", "litellm_params": {"model": "anthropic/a"}},
+            {"alias": "claude-direct-b", "litellm_params": {"model": "anthropic/b"}},
+        ]
+    )
+    healthy = plan(feed=EMPTY_FEED, policy=policy, health={}, now=NOW)
+    excluded = plan(
+        feed=EMPTY_FEED,
+        policy=policy,
+        health={
+            "claude-direct-a": OfferingHealth(
+                excluded=True, reason="gateway_error", bucket="self_healing"
+            )
+        },
+        now=NOW,
+    )
+
+    assert excluded.config == healthy.config
+
+
+def test_a_gone_declared_offering_leaves_the_generated_config():
+    """Gone is terminal and never flaps, so it Unlists. The identifier
+    no longer answers for this account, and listing it helps nobody."""
+    policy = _policy(
+        [
+            {"alias": "claude-direct-a", "litellm_params": {"model": "anthropic/a"}},
+            {"alias": "claude-direct-b", "litellm_params": {"model": "anthropic/b"}},
+        ]
+    )
+    health = {
+        "claude-direct-a": OfferingHealth(
+            excluded=True, reason="identifier_gone", bucket="gone"
+        )
+    }
+
+    result = plan(feed=EMPTY_FEED, policy=policy, health=health, now=NOW)
+
+    names = [e["model_name"] for e in result.config["model_list"]]
+    assert names == ["claude-direct-b"]
+    assert "claude-direct-a" in result.report.unlisted
     assert "claude-direct-a" not in result.report.admitted
 
 
 def test_a_passthrough_auth_quota_failure_never_removes_the_declared_offering():
     """`reduce` leaves `excluded` False for a quota failure on a
     Passthrough Auth Offering, so the Offering stays offered and the
-    failure is reported, exactly as stories 32 and 33 ask."""
+    failure is reported."""
     policy = _policy(
         [
             {
@@ -94,9 +145,8 @@ def test_a_passthrough_auth_quota_failure_never_removes_the_declared_offering():
 
 def test_a_declared_offering_recovers_by_the_ordinary_path():
     """A Health State record whose exclusion has cleared (a later Probe
-    success, or a passed reset time — both `reduce`'s job) puts the
-    Declared Offering back in the Generated Config with no special
-    case."""
+    success, or a passed reset time — both `reduce`'s job) reports the
+    Declared Offering as neither Excluded nor Unlisted."""
     policy = _policy(
         [{"alias": "claude-direct-a", "litellm_params": {"model": "anthropic/a"}}]
     )
@@ -108,3 +158,5 @@ def test_a_declared_offering_recovers_by_the_ordinary_path():
 
     names = [e["model_name"] for e in result.config["model_list"]]
     assert names == ["claude-direct-a"]
+    assert result.report.excluded == ()
+    assert result.report.unlisted == ()

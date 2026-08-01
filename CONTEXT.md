@@ -300,12 +300,28 @@ human.
 _Avoid_: disabled, blocked
 
 **Excluded**:
-An Offering observed to be unusable, so the Generator leaves it out.
+An Offering observed to be unusable. It stops being recommended:
+`guidance` will not answer with it. It STAYS in Generated Config, so a
+caller that ignores guidance reads the provider's own error instead of
+"model not found" — see ADR 0014.
 Cleared automatically, by either of two paths: a later Probe succeeds,
 or a recorded reset time passes. The second path needs no Probe at all,
 which is what lets an Offering recover even when calling it is
 expensive, rate-limited, or impossible.
-_Avoid_: disabled, broken, failed
+_Avoid_: disabled, broken, failed, unlisted (Excluded is the judgement
+about the Offering; Unlisted is what the Generator did)
+
+**Unlisted**:
+An Offering absent from Generated Config, so no client can reach it.
+Exactly two facts cause it: Withheld and Gone. One is the operator's
+decision and the other is terminal. Neither oscillates.
+A write to Generated Config restarts the proxy and ends every session in
+flight. So a measurement that can change its mind must never drive one,
+and an Excluded Offering is therefore not Unlisted — see ADR 0014.
+Advice is enough where ignoring it costs an error. It is never enough
+where ignoring it costs money, which is why Withheld still Unlists.
+_Avoid_: removed (that word belongs to Gone), withdrawn (reads as
+Withheld), excluded (that is the judgement, not this consequence)
 
 **Candidate**:
 A Discovered Offering that clears Policy's structural filters but

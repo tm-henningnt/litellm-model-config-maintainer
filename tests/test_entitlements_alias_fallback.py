@@ -125,11 +125,32 @@ EXCLUDED = {
 }
 
 
-def test_the_real_report_does_not_carry_an_alias_for_an_excluded_offering():
-    """Pin the premise. If this ever changes, the fallback can go."""
+GONE = {
+    OFFERING_ID: OfferingHealth(
+        excluded=True,
+        reason="identifier_gone",
+        bucket="gone",
+    )
+}
+
+
+def test_the_real_report_carries_an_alias_for_an_excluded_offering():
+    """An Excluded Offering stays in the Generated Config (ADR 0014), so
+    it is admitted and the report derives its Alias. The fallback is not
+    what supplies the Alias here."""
     report, _ = _derive_through_real_plan(EXCLUDED)
 
     assert OFFERING_ID in report.excluded
+    assert report.aliases[OFFERING_ID] == "claude-or-coder-large"
+
+
+def test_the_real_report_carries_no_alias_for_an_unlisted_offering():
+    """Pin the premise the fallback rests on. An Unlisted Offering never
+    reaches admission, so the report holds no Alias for it. If this ever
+    changes, the fallback can go."""
+    report, _ = _derive_through_real_plan(GONE)
+
+    assert OFFERING_ID in report.unlisted
     assert OFFERING_ID not in report.aliases
 
 
