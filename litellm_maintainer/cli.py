@@ -283,9 +283,19 @@ def _needs_confirming(outcome) -> bool:
     """
     from litellm_maintainer.classify import (
         INCONCLUSIVE,
+        REASON_ALIAS_NOT_SERVED,
         REASON_AUTHENTICATION_FAILED,
         REASON_TIMEOUT,
     )
+
+    # `alias_not_served` is Inconclusive and must NOT be confirmed. A
+    # Probe calls the provider directly, bypassing the proxy, so it would
+    # answer "the Offering is healthy" — true, and about the wrong
+    # subject. The condition is that the proxy does not serve the Alias,
+    # and no Probe can see that. Confirming it would spend a call to
+    # learn nothing and would mask the one signal that names it.
+    if outcome.reason == REASON_ALIAS_NOT_SERVED:
+        return False
 
     return outcome.bucket == INCONCLUSIVE or outcome.reason in (
         REASON_TIMEOUT,

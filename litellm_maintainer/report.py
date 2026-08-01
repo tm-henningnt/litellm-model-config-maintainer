@@ -239,6 +239,18 @@ def status_lines(
         record = health.get(offering_id)
         lines.append(f"  {offering_id}: {_excluded_reason_line(record)}")
 
+    # The proxy's own view, and the only measurement of it there is. An
+    # Offering here is admitted and healthy, and the proxy still refused
+    # its Alias — the config it serves is older than this answer.
+    not_served = sorted(
+        (offering_id, record.alias_not_served_at)
+        for offering_id, record in health.items()
+        if record.alias_not_served_at is not None
+    )
+    lines.append(f"Refused by the proxy as not served: {len(not_served)}")
+    for offering_id, when in not_served:
+        lines.append(f"  {offering_id}: last refused {when.isoformat()}")
+
     lines.append(f"Unlisted (absent from the config): {len(report.unlisted)}")
     for offering_id in sorted(report.unlisted):
         record = health.get(offering_id)

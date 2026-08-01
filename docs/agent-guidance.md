@@ -182,6 +182,23 @@ burn rate instead: a subscription pool holds a finite allowance, and one
 model can draw on it 50 times faster than another for a few points of
 score.
 
+**What the field claims, exactly.** It is derived from `cost_basis` and
+reads nothing about the rate. It licenses one thing: rank Routes by this
+figure, never add it to an invoice. It does NOT claim the Offering is
+subscription-included — a `free` Route reads `true` here too, and its
+rate of 0 is its real bill.
+
+`true` beside a `null` rate carries no information, because there is no
+figure to rank. Read `cost_basis` for a claim about the Offering itself;
+this field only restates it.
+
+**This is the number that ranks Routes inside one Allowance.** Where an
+Allowance holds several Routes and they state different rates, that
+spread is the draw comparison — `provider:opencode-go` spans 0.28 to 15
+across 17 Routes. Where every rate in a pool reads `null`, no such
+comparison exists, and `draw_note` is the only thing that states it. See
+"How fast one Offering empties its Allowance".
+
 Price the output, not the task. Cost scales with tokens produced, so a
 short answer from a top model is cheap and a long one is not.
 

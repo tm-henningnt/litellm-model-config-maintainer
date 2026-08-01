@@ -43,6 +43,16 @@ REASON_GATEWAY_ERROR = "gateway_error"
 REASON_TIMEOUT = "timeout"
 REASON_IDENTIFIER_GONE = "identifier_gone"
 REASON_MALFORMED_RESPONSE = "malformed_response"
+# The proxy does not serve the Alias asked for. A fault in our own
+# pipeline, never the Offering's: the Generated Config on disk is older
+# than what this tool believes. Paired with `INCONCLUSIVE`, so it
+# Excludes nothing — removing a working Offering because our config is
+# stale would be the wrong repair entirely.
+#
+# It is the only measurement of the proxy's own view that exists. The
+# Prober calls providers DIRECTLY, bypassing the proxy, so no Probe can
+# ever produce this.
+REASON_ALIAS_NOT_SERVED = "alias_not_served"
 # Two different conditions, never one. `REASON_UNMEASURED` names an
 # attempt that measured nothing -- always paired with `INCONCLUSIVE`
 # (CONTEXT.md, "Inconclusive": avoid the word "unknown" for this
@@ -70,6 +80,7 @@ REASONS = (
     REASON_TIMEOUT,
     REASON_IDENTIFIER_GONE,
     REASON_MALFORMED_RESPONSE,
+    REASON_ALIAS_NOT_SERVED,
     REASON_UNMEASURED,
     REASON_UNRECOGNIZED_FAILURE,
 )
@@ -138,6 +149,20 @@ _REMOVAL_WORDS = ("unavailable for free", "use this slug instead", "model not fo
 # `needs_operator`, so behaviour does not change, but the REPORT would
 # send the operator to check a credential that is correct. The bucket
 # names the consequence; the reason must still name the real condition.
+# The PROXY's own refusal when it does not serve the Alias asked for.
+# Not a provider condition at all: the Offering is fine and the Generated
+# Config on disk is older than what this tool believes.
+#
+# Matched narrowly, on the proxy's own sentence. A provider saying
+# "invalid model" about ITS model id is a different condition, and
+# reading that as not-served would blame the proxy for a vendor refusal.
+# litellm's wording, measured 2026-07-31:
+#
+#   400: {'error': 'anthropic_messages: Invalid model name passed in
+#   model=<alias>. Call `/v1/models` to view available models for your
+#   key.'}
+_NOT_SERVED_WORDS = ("invalid model name passed in",)
+
 _ENTITLEMENT_WORDS = (
     "not supported on",
     "model_not_supported",
@@ -230,6 +255,12 @@ def classify(
         word in lower for word in _REMOVAL_WORDS
     ):
         return Outcome(bucket=GONE, reset_at=None, reason=REASON_IDENTIFIER_GONE)
+
+    # Checked before every provider rule. This is the proxy talking
+    # about itself, so no provider condition applies, and the Offering
+    # must not be Excluded for a fault in our own pipeline.
+    if any(word in lower for word in _NOT_SERVED_WORDS):
+        return Outcome(bucket=INCONCLUSIVE, reset_at=None, reason=REASON_ALIAS_NOT_SERVED)
 
     if any(word in lower for word in _ENTITLEMENT_WORDS):
         return Outcome(

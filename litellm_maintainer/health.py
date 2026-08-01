@@ -114,6 +114,7 @@ def _record_to_json(record: OfferingHealth) -> dict[str, Any]:
         "failure_count": record.failure_count,
         "probe_due": record.probe_due,
         "inconclusive_count": record.inconclusive_count,
+        "alias_not_served_at": _dt_to_json(record.alias_not_served_at),
     }
 
 
@@ -131,6 +132,7 @@ def _record_from_json(raw: dict[str, Any]) -> OfferingHealth:
         # counted as skipped and lost.
         probe_due=bool(raw.get("probe_due", False)),
         inconclusive_count=int(raw.get("inconclusive_count", 0)),
+        alias_not_served_at=_dt_from_json(raw.get("alias_not_served_at")),
     )
 
 

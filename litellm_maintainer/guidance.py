@@ -304,6 +304,15 @@ class Route:
     # Read this beside `available`, never instead of it. `available`
     # answers "is the Alias in the file"; this answers "did it work".
     excluded: bool = False
+    # When the PROXY last refused this Alias as one it does not serve.
+    # A measurement of our own pipeline, not of the Offering.
+    #
+    # There is no `served: true` beside it, and there will not be. The
+    # proxy states "not served" on a failed call and states nothing on a
+    # successful one, and the Prober bypasses the proxy, so nothing
+    # measures the positive. Judge this timestamp's age as you would a
+    # Reading's.
+    not_served_at: datetime | None = None
 
     @property
     def recommendable(self) -> bool:
@@ -366,11 +375,24 @@ class Route:
 
     @property
     def rate_is_list_price(self) -> bool:
-        """Whether the stated rate is a list price rather than a bill.
+        """Whether this rate is a burn to RANK, never a bill to sum.
 
-        True for a flat-rate Route: `pricing.py` writes the same
-        distinction into the Generated Config, because summing a
-        subscription's token rate into an invoice would be wrong.
+        Read what this does and does not claim, because a caller
+        classifying spend rests everything on it.
+
+        It is derived from `cost_basis` alone and reads nothing about the
+        rate field. It licenses one thing: rank Routes by this figure,
+        and never add it to an invoice. Summing a subscription's token
+        rate would bill a night that cost nothing.
+
+        It does NOT claim the Offering is subscription-included. A `free`
+        Route is `true` here too, and its rate of 0 is its actual bill —
+        over-broad, and harmless, because summing 0 harms nobody.
+
+        `true` beside a `null` rate carries no information: there is no
+        figure to rank. That is not a contradiction, because this field
+        restates `cost_basis`, and `cost_basis` is the field to read for
+        a claim about the Offering itself.
         """
         return self.cost_basis in (FREE, FLAT_RATE)
 
@@ -399,6 +421,9 @@ class Route:
             "refills_at": self.refills_at.isoformat() if self.refills_at else None,
             "exhausted": self.exhausted,
             "excluded": self.excluded,
+            "not_served_at": (
+                self.not_served_at.isoformat() if self.not_served_at else None
+            ),
             "recommendable": self.recommendable,
             "not_recommended_because": self.not_recommended_because,
         }
@@ -614,6 +639,34 @@ class ClientAdvisory:
 
 
 @dataclass(frozen=True)
+class Routeless:
+    """One Offering the Feed publishes that reached no Route.
+
+    A caller resolving a named Alias and finding nothing can otherwise
+    say only "not offered", and several different situations produce
+    that. `stage` names the one that blocked it, as `plan` recorded it.
+
+    `alias` is the Alias this Offering WOULD carry, where naming can
+    derive one, and `None` where it cannot. `refills_at` is a recorded
+    quota exhaustion's own reset time; `None` means no reset time was
+    stated, never that it returns immediately.
+    """
+
+    offering_id: str
+    stage: str
+    alias: str | None = None
+    refills_at: datetime | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "offering_id": self.offering_id,
+            "stage": self.stage,
+            "alias": self.alias,
+            "refills_at": self.refills_at.isoformat() if self.refills_at else None,
+        }
+
+
+@dataclass(frozen=True)
 class Guidance:
     """A whole guidance answer, as a caller receives it."""
 
@@ -624,6 +677,7 @@ class Guidance:
     derived_at: datetime | None = None
     prefer: str | None = None
     warnings: tuple[str, ...] = ()
+    routeless: tuple[Routeless, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -634,6 +688,7 @@ class Guidance:
             "feed_generated_at": self.feed_generated_at,
             "warnings": list(self.warnings),
             "client_advisory": self.advisory.as_dict(),
+            "routeless": [r.as_dict() for r in self.routeless],
             "rows": [r.as_dict() for r in self.rows],
         }
 
@@ -951,6 +1006,7 @@ def derive(
                     record, now=now, maximum_staleness_hours=staleness_hours
                 ),
                 excluded=bool(record is not None and record.excluded),
+                not_served_at=record.alias_not_served_at if record is not None else None,
             )
         )
         offering_by_model.setdefault(model_key, []).append(offering)
@@ -1041,6 +1097,7 @@ def derive(
                     record, now=now, maximum_staleness_hours=staleness_hours
                 ),
                 excluded=bool(record is not None and record.excluded),
+                not_served_at=record.alias_not_served_at if record is not None else None,
             )
         )
 
@@ -1131,7 +1188,52 @@ def derive(
         derived_at=now,
         prefer=prefer,
         warnings=warnings,
+        routeless=_routeless(policy=policy, report=report, health=health),
     )
+
+
+# Stages that drop the Feed in bulk rather than one Offering on its own
+# merits. Every provider filter rejects hundreds, so listing them buries
+# the answer `routeless` exists to give.
+_BULK_STAGES = frozenset(
+    {
+        "feed_visibility",
+        "feed_baseline",
+        "provider_models",
+        "provider_pricing",
+    }
+)
+
+
+def _routeless(*, policy, report, health) -> tuple[Routeless, ...]:
+    """Offerings the Feed publishes that reached no Route.
+
+    Carries the ones Policy could plausibly have admitted. A bulk Feed or
+    provider filter rejects hundreds at a time, and a list holding those
+    answers nothing — see `_BULK_STAGES`. `explain` still names the stage
+    for any Offering by id, bulk-dropped or not, so nothing is hidden;
+    this list is the subset worth reading without asking.
+    """
+    entries: list[Routeless] = []
+    for offering_id, stage in sorted(report.dropped.items()):
+        if stage in _BULK_STAGES:
+            continue
+        record = health.get(offering_id)
+        alias = report.aliases.get(offering_id)
+        if alias is None:
+            try:
+                alias = naming.alias_for(policy, offering_id)
+            except Exception:  # noqa: BLE001 - an Alias we cannot derive is reported as None
+                alias = None
+        entries.append(
+            Routeless(
+                offering_id=offering_id,
+                stage=stage,
+                alias=alias,
+                refills_at=record.reset_at if record is not None else None,
+            )
+        )
+    return tuple(entries)
 
 
 def _narrow_to_window(

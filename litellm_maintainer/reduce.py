@@ -23,6 +23,7 @@ from datetime import datetime
 from litellm_maintainer.classify import (
     ANSWERED,
     INCONCLUSIVE,
+    REASON_ALIAS_NOT_SERVED,
     REASON_AUTHENTICATION_FAILED,
     REASON_QUOTA_EXHAUSTED,
     REASON_UNRECOGNIZED_FAILURE,
@@ -130,6 +131,17 @@ class OfferingHealth:
     only because the operator said so. A rising count on one key is the
     signal that `classify` is reading something wrong. An `answered`
     outcome resets it, because the Offering demonstrably works.
+
+    `alias_not_served_at` is when the PROXY last refused this Offering's
+    Alias as one it does not serve. It says nothing about the Offering
+    and everything about our own pipeline: the Generated Config on disk
+    was older than what this tool believed. It never Excludes.
+
+    Stored as a time, not a flag, because nothing observes the opposite.
+    The proxy states "not served" on a failed call and states nothing at
+    all on a successful one, and the Prober bypasses the proxy entirely,
+    so no measurement can ever set a flag back to False. A reader judges
+    the timestamp's age the way it judges a Reading's.
     """
 
     excluded: bool = False
@@ -141,6 +153,7 @@ class OfferingHealth:
     failure_count: int = 0
     probe_due: bool = False
     inconclusive_count: int = 0
+    alias_not_served_at: datetime | None = None
 
 
 _EMPTY_RECORD = OfferingHealth()
@@ -385,9 +398,22 @@ def _apply_outcome(
 ) -> OfferingHealth:
     """Fold one Outcome, at one time, onto one record."""
     if outcome.bucket == INCONCLUSIVE:
-        # Health is untouched: an Inconclusive attempt measured nothing.
-        # `inconclusive_count` is the one exception, and it exists to
-        # make a silent misclassification visible. See `OfferingHealth`.
+        # Health is untouched: an Inconclusive attempt measured nothing
+        # ABOUT THE OFFERING. `inconclusive_count` is one exception, and
+        # it exists to make a silent misclassification visible.
+        #
+        # `alias_not_served` is the other. It measured nothing about the
+        # Offering and a great deal about our own pipeline: the proxy
+        # refused an Alias the Generated Config was supposed to carry.
+        # Recorded as a timestamp so a caller can judge its age, and
+        # never as an exclusion — the Offering is fine and removing it
+        # would be the wrong repair. See `OfferingHealth`.
+        if outcome.reason == REASON_ALIAS_NOT_SERVED:
+            return replace(
+                record,
+                inconclusive_count=record.inconclusive_count + 1,
+                alias_not_served_at=at,
+            )
         return replace(record, inconclusive_count=record.inconclusive_count + 1)
 
     # Any applied event measured this Offering, so it is no longer due

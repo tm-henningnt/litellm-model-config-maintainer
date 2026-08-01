@@ -355,3 +355,62 @@ def test_a_model_list_without_a_data_list_reports_unknown(monkeypatch):
 
     assert served is None
     assert "data" in note
+
+
+# --- guidance publishes what reached no Route -----------------------------
+
+
+def test_guidance_lists_a_withheld_offering_as_routeless_with_its_alias():
+    """A caller resolving a named Alias and finding nothing can otherwise
+    say only "not offered"."""
+    from litellm_maintainer.guidance import derive
+
+    feed = _feed(_offering("cline:widget"))
+    policy = _policy(withheld={"cline:widget": "subscription ending"})
+    report = plan(feed=feed, policy=policy, health={}, now=NOW).report
+
+    guidance = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+
+    entry = next(r for r in guidance.routeless if r.offering_id == "cline:widget")
+    assert entry.stage == "withheld"
+    assert entry.alias == "claude-cline-widget"
+    assert entry.refills_at is None
+
+
+def test_a_bulk_filter_stays_out_of_the_routeless_list():
+    """A pricing filter rejects hundreds at a time. Listing them buries
+    the answer the list exists to give; `explain` still names the stage
+    for any Offering by id."""
+    from litellm_maintainer.guidance import derive
+
+    feed = _feed(_offering("cline:widget", pricing_kind="paid"))
+    policy = _policy(providers={"cline": {"mode": "all", "pricing": ["free"]}})
+    report = plan(feed=feed, policy=policy, health={}, now=NOW).report
+
+    guidance = derive(feed=feed, policy=policy, health={}, report=report, now=NOW)
+
+    assert guidance.routeless == ()
+    assert report.dropped["cline:widget"] == "provider_pricing"
+
+
+def test_routeless_carries_a_recorded_reset_time():
+    """`refills_at` says when it returns. `None` means no reset time was
+    stated, never that it returns immediately."""
+    from datetime import timedelta
+
+    from litellm_maintainer.guidance import derive
+
+    feed = _feed(_offering("cline:widget"))
+    policy = _policy(withheld={"cline:widget": "billing unclear"})
+    refills = NOW + timedelta(hours=4)
+    health = {
+        "cline:widget": OfferingHealth(
+            excluded=False, reason="quota_exhausted", bucket="self_healing", reset_at=refills
+        )
+    }
+    report = plan(feed=feed, policy=policy, health=health, now=NOW).report
+
+    guidance = derive(feed=feed, policy=policy, health=health, report=report, now=NOW)
+
+    entry = next(r for r in guidance.routeless if r.offering_id == "cline:widget")
+    assert entry.refills_at == refills
