@@ -557,3 +557,29 @@ def test_staleness_is_judged_on_last_success_at_never_on_last_attempt_at():
     result = plan(feed=feed, policy=_policy(), health=health, now=NOW)
 
     assert "opencode-go:fresh-attempt-no-success" not in result.report.sunsetting
+
+
+def test_an_unscored_excluded_offering_is_a_candidate_and_is_not_called_served():
+    """`excluded` states "in the config and not recommended". An unscored
+    Offering stops at the Candidate gate, so it never reaches the config,
+    and naming it Excluded would report a served Offering that is not
+    served. It is still a Candidate: the operator's decision is live, and
+    its health is a separate axis that will change."""
+    feed = _feed_with(
+        _offering_raw(
+            id="opencode-go:unscored-and-failing",
+            provider_model_id="unscored-and-failing",
+            coding_score=None,
+        )
+    )
+    health = {
+        "opencode-go:unscored-and-failing": OfferingHealth(
+            excluded=True, reason="gateway_error", bucket="self_healing"
+        )
+    }
+
+    result = plan(feed=feed, policy=_policy(), health=health, now=NOW)
+
+    assert result.report.candidates == ("opencode-go:unscored-and-failing",)
+    assert result.report.excluded == ()
+    assert result.report.admitted == ()

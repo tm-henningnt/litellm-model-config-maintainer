@@ -714,16 +714,25 @@ def plan(
             # fact does, because every write restarts the proxy (ADR
             # 0014). The Offering falls through to admission and stops
             # being recommended instead.
+            is_excluded = False
             if record is not None and record.excluded:
                 if _is_unlisting(record):
                     unlisted.append(offering.id)
                     dropped[offering.id] = DROPPED_GONE
                     continue
-                excluded.append(offering.id)
+                is_excluded = True
 
             if not _admit_offering(offering, policy, candidates):
                 dropped[offering.id] = DROPPED_UNSCORED
                 continue
+
+            # Recorded only now, because `excluded` states "in the config
+            # and not recommended". An unscored Offering stops at the
+            # Candidate gate above and never reaches the config, so
+            # naming it here would report a served Offering that is not
+            # served — the false claim ADR 0014 exists to prevent.
+            if is_excluded:
+                excluded.append(offering.id)
 
             alias = alias_for(policy, offering.id)
 
