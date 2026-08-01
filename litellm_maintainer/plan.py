@@ -48,6 +48,26 @@ from litellm_maintainer.translate import (
 # carries only `available`. `available` is never a leaving status.
 _LEAVING_AVAILABILITY_STATUSES = frozenset({"deprecated", "retired"})
 
+# Why Selection dropped one Discovered Offering. `PlanReport.dropped`
+# maps an Offering id to exactly one of these, and `explain` turns it
+# into a sentence naming the construct responsible.
+#
+# Stable tokens a caller may branch on. `plan` records the FIRST reason
+# that applies, because Selection stops at the first one: an Offering
+# barred by two filters names the filter that ran first.
+DROPPED_PROVIDER_NOT_CONFIGURED = "provider_not_configured"
+DROPPED_NO_TRANSLATION_RULE = "no_translation_rule"
+DROPPED_UNTRANSLATABLE = "untranslatable_offering"
+DROPPED_VISIBILITY = "feed_visibility"
+DROPPED_BASELINE = "feed_baseline"
+DROPPED_PROVIDER_MODELS = "provider_models"
+DROPPED_PROVIDER_PRICING = "provider_pricing"
+DROPPED_PLAN_EDITION = "provider_plan_edition"
+DROPPED_WITHHELD = "withheld"
+DROPPED_SUPERSEDED = "superseded_by_declared"
+DROPPED_GONE = "gone"
+DROPPED_UNSCORED = "unscored_candidate"
+
 # A baseline capability filter, applied regardless of provider mode.
 # An Offering must carry `tool_use`. An Offering carrying any of these
 # excluded capabilities does not appear, whatever else it carries. This
@@ -182,6 +202,7 @@ class PlanReport:
     sunsetting: tuple[str, ...] = ()
     excluded: tuple[str, ...] = ()
     unlisted: tuple[str, ...] = ()
+    dropped: dict[str, str] = field(default_factory=dict)
     passthrough_auth_failures: tuple[str, ...] = ()
     withheld: tuple[str, ...] = ()
     withheld_stale: tuple["WithheldStaleEntry", ...] = ()
@@ -478,6 +499,8 @@ def plan(
     sunsetting: list[str] = []
     excluded: list[str] = []
     unlisted: list[str] = []
+    # Offering id -> the token naming why Selection dropped it.
+    dropped: dict[str, str] = {}
     pricing_contradictions: list[PricingContradiction] = []
     restorable_by_probe: list[str] = []
     # (primary Alias, variant Alias) for each Client-Facing Variant added.
@@ -595,6 +618,13 @@ def plan(
             # No translation rule registered for this provider. It
             # contributes nothing rather than raising; see
             # `litellm_maintainer.translate.TRANSLATION_RULES`.
+            #
+            # Record every Offering it would have carried. This drops a
+            # whole provider at once and says nothing anywhere else, so
+            # without the record `explain` can only report that the
+            # Offering is missing, never why.
+            for offering in feed.offerings_for(provider_id):
+                dropped[offering.id] = DROPPED_NO_TRANSLATION_RULE
             continue
 
         provider = feed.providers.get(provider_id)
@@ -639,12 +669,16 @@ def plan(
                     )
                 ):
                     restorable_by_probe.append(offering.id)
+                dropped[offering.id] = DROPPED_VISIBILITY
                 continue
             if not _passes_baseline(offering):
+                dropped[offering.id] = DROPPED_BASELINE
                 continue
             if allowed_ids is not None and offering.id not in allowed_ids:
+                dropped[offering.id] = DROPPED_PROVIDER_MODELS
                 continue
             if allowed_pricing is not None and offering.pricing_kind not in allowed_pricing:
+                dropped[offering.id] = DROPPED_PROVIDER_PRICING
                 continue
             if not _passes_plan_edition(offering, rule.plan_edition):
                 # The operator's subscription edition does not include
@@ -653,18 +687,21 @@ def plan(
                 # `pricing.subscription.plan_editions`, rather than by a
                 # hand-written Withheld line that goes stale when the
                 # roster changes.
+                dropped[offering.id] = DROPPED_PLAN_EDITION
                 continue
             if offering.id in policy.withheld:
                 # Reported separately by `_compute_withheld`, read
                 # straight from Policy against the Feed (correction 10)
                 # so no earlier gate can pre-empt it. This `continue`
                 # still keeps a Withheld Offering out of admission.
+                dropped[offering.id] = DROPPED_WITHHELD
                 continue
             if offering.id in superseded_ids:
                 # A Declared Offering names this one as the Discovered
                 # Offering it supersedes. Suppressed: it does not reach
                 # admission, so it cannot collide with the Declared
                 # entry, and it is neither reported nor excluded.
+                dropped[offering.id] = DROPPED_SUPERSEDED
                 continue
 
             # The ordinary Excluded path. It applies uniformly, whether
@@ -680,10 +717,12 @@ def plan(
             if record is not None and record.excluded:
                 if _is_unlisting(record):
                     unlisted.append(offering.id)
+                    dropped[offering.id] = DROPPED_GONE
                     continue
                 excluded.append(offering.id)
 
             if not _admit_offering(offering, policy, candidates):
+                dropped[offering.id] = DROPPED_UNSCORED
                 continue
 
             alias = alias_for(policy, offering.id)
@@ -729,6 +768,12 @@ def plan(
                     policy_envelope_key=rule.response_envelope_key,
                 )
             except UnknownProviderError:
+                # The Feed describes this provider too thinly to build a
+                # call from. Recorded rather than dropped in silence:
+                # the Offering clears every Policy filter and then
+                # disappears, which reads as a Policy fault and is not
+                # one.
+                dropped[offering.id] = DROPPED_UNTRANSLATABLE
                 continue
 
             model_info, contradiction = cost_model_info(offering, litellm_params)
@@ -829,6 +874,7 @@ def plan(
         sunsetting=tuple(sunsetting),
         excluded=tuple(excluded),
         unlisted=tuple(unlisted),
+        dropped=dict(dropped),
         passthrough_auth_failures=passthrough_auth_failures,
         withheld=withheld,
         withheld_stale=withheld_stale,

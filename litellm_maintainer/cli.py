@@ -1915,6 +1915,134 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def fetch_served_aliases(
+    base_url: str, *, credential: str | None = None, timeout: float = 5.0
+) -> tuple[frozenset[str] | None, str]:
+    """Return the Alias set the running proxy serves, and a note.
+
+    `(None, why)` when the proxy cannot be asked. An absent answer is
+    NOT a negative answer: reading a refused call as "the Alias is not
+    served" is the error `explain` exists to catch, so this never
+    returns an empty set for a failure.
+
+    `credential` is the proxy's own inbound master key, which
+    `/v1/models` requires. The note carries a status code and never a
+    header value, so no key can reach the transcript.
+    """
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    url = f"{base_url.rstrip('/')}/v1/models"
+    request = urllib.request.Request(url)  # noqa: S310
+    if credential:
+        request.add_header("Authorization", f"Bearer {credential}")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+            payload = _json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return None, f"the proxy answered HTTP {exc.code} for /v1/models"
+    except Exception as exc:  # noqa: BLE001 - any transport failure is UNKNOWN, never absent
+        return None, f"the proxy could not be reached ({type(exc).__name__})"
+
+    entries = payload.get("data")
+    if not isinstance(entries, list):
+        return None, "the proxy's /v1/models answer carried no 'data' list"
+    aliases = {
+        entry.get("id")
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    }
+    return frozenset(aliases), ""
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    """Name the stage that stopped one Offering reaching a client.
+
+    Read-only. It writes no file and changes no Health State. It makes
+    one call to the running proxy unless `--no-proxy` is passed, and a
+    failed call reports that stage UNKNOWN rather than absent.
+
+    Exit 0 whenever the walk completed, including when the walk found a
+    stop. A stop is an answer, not a failure of the command. Exit 1 only
+    when the Policy or the Feed could not be read.
+    """
+    import json as _json
+
+    from litellm_maintainer.explain import DECISION, PASSED, STOPPED, UNKNOWN, explain
+    from litellm_maintainer.paths import health_path
+
+    env_path = Path(args.env) if args.env else _default_env_path()
+    mapping = build_redaction_map(env_path)
+    home = Path(args.home) if args.home else None
+
+    loaded = _load_read_inputs(args, mapping)
+    if loaded is None:
+        return 1
+    policy, feed, _health, report, warnings, _now = loaded
+
+    health_state = read_health(health_path(home))
+
+    served: frozenset[str] | None = None
+    proxy_note = "not asked (--no-proxy)"
+    if not args.no_proxy:
+        # The proxy's own inbound credential, exactly as `smoke` sends
+        # it. No provider key belongs here: this call reaches the proxy
+        # and never a provider.
+        master_key = _credential_resolver(env_path)("LITELLM_MASTER_KEY")
+        served, proxy_note = fetch_served_aliases(
+            args.proxy_base, credential=master_key
+        )
+
+    result = explain(
+        query=args.target,
+        feed=feed,
+        policy=policy,
+        health=health_state.offerings,
+        report=report,
+        served_aliases=served,
+        proxy_note=proxy_note,
+    )
+
+    if args.json:
+        document = result.as_dict()
+        document["warnings"] = list(warnings)
+        print(redact(_json.dumps(document, indent=2), mapping))
+        return 0
+
+    for warning in warnings:
+        print(redact(f"warning: {warning}", mapping))
+
+    marks = {PASSED: "ok  ", STOPPED: "STOP", UNKNOWN: "????"}
+    print(redact(f"explain {result.query}", mapping))
+    if result.alias:
+        print(redact(f"  alias: {result.alias}", mapping))
+    print("")
+    for stage in result.stages:
+        print(redact(f"  [{marks.get(stage.verdict, stage.verdict)}] {stage.name}", mapping))
+        if stage.detail:
+            print(redact(f"         {stage.detail}", mapping))
+    print("")
+
+    if result.stopped_at is None:
+        if result.recommended:
+            print("Reaches a client, and recommended.")
+        else:
+            print("Reaches a client, and NOT recommended.")
+        for note in result.notes:
+            print(redact(f"  {note}", mapping))
+        return 0
+
+    kind = "Decision" if result.stop_kind == DECISION else "Fault"
+    print(redact(f"Stopped at {result.stopped_at} — {kind}.", mapping))
+    print(redact(f"  {result.stop_detail}", mapping))
+    if result.stop_kind == DECISION:
+        print("  Nothing is broken. Change the construct above, or agree with it.")
+    else:
+        print("  This needs a repair.")
+    return 0
+
+
 def cmd_smoke(args: argparse.Namespace) -> int:
     """Check one Offering per distinct translation rule, through the proxy.
 
@@ -3175,6 +3303,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--env", default=None, help="Path to a .env-style file to redact from output"
     )
     rollback_parser.set_defaults(func=cmd_rollback)
+
+    explain_parser = subparsers.add_parser(
+        "explain", help="Name the stage that stopped one Offering reaching a client"
+    )
+    explain_parser.add_argument("target", help="An Offering id or an Alias")
+    explain_parser.add_argument(
+        "--feed", default=None, help="Path to the Feed document (default: the instance directory)"
+    )
+    explain_parser.add_argument(
+        "--policy", default=None, help="Path to the Policy file (default: the instance directory)"
+    )
+    explain_parser.add_argument(
+        "--home", default=None, help="Instance directory (default: $LITELLM_MAINTAINER_HOME)"
+    )
+    explain_parser.add_argument(
+        "--proxy-base",
+        default="http://localhost:4000",
+        help="The running proxy's base URL, asked for its model list (default: %(default)s)",
+    )
+    explain_parser.add_argument(
+        "--no-proxy",
+        action="store_true",
+        help="Skip the live proxy check. That stage then reports unknown.",
+    )
+    explain_parser.add_argument(
+        "--env", default=None, help="Path to a .env-style file to redact from output"
+    )
+    explain_parser.add_argument(
+        "--json", action="store_true", help="Print the walk as JSON"
+    )
+    explain_parser.set_defaults(func=cmd_explain)
 
     status_parser = subparsers.add_parser(
         "status", help="Print what is offered, Excluded, Withheld, Sunsetting, and awaiting approval"
