@@ -1511,3 +1511,81 @@ def test_an_all_accounts_call_answers_about_its_own_provider_alone():
     assert not failed and not errors
     by_provider = [r.identity.provider_id for r in document.readings]
     assert sorted(by_provider) == ["claude", "codex"]
+
+
+# --- A Binding Window crossing a threshold ---
+
+
+def test_a_refresh_reports_the_threshold_a_window_crossed(tmp_path):
+    """Pacing becomes event-driven: the refresh says the figure MOVED,
+    which no poll of the current level can."""
+    path = tmp_path / "headroom.json"
+    lock = tmp_path / "headroom.lock"
+    sources = {"provider:a": "codexbar:a/"}
+
+    refresh_headroom(
+        headroom_policy=Headroom(sources=sources), path=path, lock_path=lock,
+        runner=_fake_runner(json.dumps([_entry("a", used_percent=10)])), now=NOW,
+    )
+    outcome = refresh_headroom(
+        headroom_policy=Headroom(sources=sources), path=path, lock_path=lock,
+        runner=_fake_runner(json.dumps([_entry("a", used_percent=97)])), now=NOW,
+    )
+
+    assert [c.threshold for c in outcome.crossings] == [80.0, 95.0]
+    assert all(c.allowance_id == "provider:a" for c in outcome.crossings)
+
+
+def test_a_first_reading_crosses_nothing(tmp_path):
+    """There is no previous share to have moved from, and an absent
+    Reading is unmeasured rather than 0%."""
+    path = tmp_path / "headroom.json"
+    outcome = refresh_headroom(
+        headroom_policy=Headroom(sources={"provider:a": "codexbar:a/"}),
+        path=path,
+        lock_path=tmp_path / "headroom.lock",
+        runner=_fake_runner(json.dumps([_entry("a", used_percent=99)])),
+        now=NOW,
+    )
+
+    assert outcome.crossings == ()
+
+
+def test_a_window_resting_above_a_threshold_crosses_nothing_on_refresh(tmp_path):
+    path = tmp_path / "headroom.json"
+    lock = tmp_path / "headroom.lock"
+    sources = {"provider:a": "codexbar:a/"}
+
+    refresh_headroom(
+        headroom_policy=Headroom(sources=sources), path=path, lock_path=lock,
+        runner=_fake_runner(json.dumps([_entry("a", used_percent=81)])), now=NOW,
+    )
+    outcome = refresh_headroom(
+        headroom_policy=Headroom(sources=sources), path=path, lock_path=lock,
+        runner=_fake_runner(json.dumps([_entry("a", used_percent=84)])), now=NOW,
+    )
+
+    assert outcome.crossings == ()
+
+
+def test_an_allowance_that_kept_its_previous_reading_crosses_nothing(tmp_path):
+    """Nothing moved, so nothing crossed. An error must not read as a
+    change of share."""
+    path = tmp_path / "headroom.json"
+    lock = tmp_path / "headroom.lock"
+    sources = {"provider:a": "codexbar:a/"}
+
+    refresh_headroom(
+        headroom_policy=Headroom(sources=sources), path=path, lock_path=lock,
+        runner=_fake_runner(json.dumps([_entry("a", used_percent=10)])), now=NOW,
+    )
+    outcome = refresh_headroom(
+        headroom_policy=Headroom(sources=sources), path=path, lock_path=lock,
+        runner=_fake_runner(
+            json.dumps([_entry("a", error={"kind": "provider", "code": 1, "message": "down"})])
+        ),
+        now=NOW,
+    )
+
+    assert outcome.crossings == ()
+    assert "provider:a" in outcome.kept_previous

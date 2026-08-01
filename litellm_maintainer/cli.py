@@ -1129,6 +1129,7 @@ def cmd_headroom_refresh(args: argparse.Namespace) -> int:
                 policy.headroom.command, timeout=policy.headroom.timeout_seconds
             ),
             now=datetime.now(timezone.utc),
+            maximum_staleness_hours=policy.schedule.maximum_staleness_hours,
         )
     except LockBusy as busy:
         print(redact(f"Headroom State not written: {busy}", mapping), file=sys.stderr)
@@ -1137,6 +1138,15 @@ def cmd_headroom_refresh(args: argparse.Namespace) -> int:
     print(redact(outcome.message, mapping))
     for failure in outcome.failures:
         print(redact(f"  {failure}", mapping), file=sys.stderr)
+
+    # A crossing is the whole point of refreshing on a schedule: it says
+    # the figure MOVED, which no poll of the current level can. Delivered
+    # through `notify_all`, the one path that redacts before it sends.
+    if outcome.crossings:
+        from litellm_maintainer.notify import notify_all
+        from litellm_maintainer.thresholds import crossing_messages
+
+        notify_all(crossing_messages(outcome.crossings), mapping=mapping)
     return 0
 
 

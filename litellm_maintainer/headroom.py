@@ -40,8 +40,14 @@ from litellm_maintainer.codexbar import (
 )
 from litellm_maintainer.lock import maintainer_lock
 from litellm_maintainer.policy import Headroom
+from litellm_maintainer.thresholds import Crossing, crossings
 
 _SCHEMA_VERSION = 1
+
+# Used only to decide whether a window is still live when detecting a
+# threshold crossing. The caller passes the Policy figure; this default
+# exists so a caller that reports no crossings needs no schedule.
+_DEFAULT_STALENESS_HOURS = 24.0
 
 DEFAULT_TIMEOUT_SECONDS = 40.0
 
@@ -788,6 +794,10 @@ class RefreshOutcome:
     updated: tuple[str, ...] = ()
     kept_previous: tuple[str, ...] = ()
     failures: tuple[str, ...] = ()
+    # Thresholds a Binding Window crossed since the previous Reading.
+    # Reported, never acted on here: this module writes Headroom State
+    # and delivers no notification.
+    crossings: tuple[Crossing, ...] = ()
 
 
 def refresh_headroom(
@@ -797,6 +807,7 @@ def refresh_headroom(
     lock_path: Path,
     runner: CodexbarRunner,
     now: datetime,
+    maximum_staleness_hours: float = _DEFAULT_STALENESS_HOURS,
 ) -> RefreshOutcome:
     """Run one `headroom refresh`: ask codexbar, merge, and write.
 
@@ -867,6 +878,7 @@ def refresh_headroom(
         updated: list[str] = []
         kept: list[str] = []
         ambiguous_failures: list[str] = []
+        crossed: list[Crossing] = []
         for allowance_id, source in headroom_policy.sources.items():
             if provider_id_from_source(source) in failed_providers:
                 # The ONE call that would have covered this Allowance's
@@ -899,6 +911,15 @@ def refresh_headroom(
                 # updates.
                 kept.append(allowance_id)
                 continue
+            crossed.extend(
+                _binding_window_crossings(
+                    allowance_id=allowance_id,
+                    previous=previous.records.get(allowance_id),
+                    reading=reading,
+                    now=now,
+                    maximum_staleness_hours=maximum_staleness_hours,
+                )
+            )
             records[allowance_id] = HeadroomRecord(
                 allowance_id=allowance_id, source=source, reading=reading, read_at=read_at
             )
@@ -923,7 +944,59 @@ def refresh_headroom(
             + tuple(ambiguous_failures)
             + call_errors
         ),
+        crossings=tuple(crossed),
     )
+
+
+def _binding_window_crossings(
+    *,
+    allowance_id: str,
+    previous: HeadroomRecord | None,
+    reading: CodexbarReading,
+    now: datetime,
+    maximum_staleness_hours: float,
+) -> tuple[Crossing, ...]:
+    """Thresholds this Allowance's Binding Window crossed this refresh.
+
+    Compares the Binding Window of the Reading just taken against the
+    Binding Window of the one stored before it. Both sides go through
+    `binding_window`, so a void window reads as absent on either side and
+    fires nothing.
+
+    An Allowance with no stored Reading yet crosses nothing: there is no
+    previous share to have moved from.
+    """
+    if previous is None:
+        return ()
+    before = binding_window(
+        previous.reading, now=now, maximum_staleness_hours=maximum_staleness_hours
+    )
+    after = binding_window(
+        reading, now=now, maximum_staleness_hours=maximum_staleness_hours
+    )
+    if before is None or after is None:
+        return ()
+    return crossings(
+        allowance_id=allowance_id,
+        window=_binding_window_name(reading, after),
+        previous_percent=before.used_percent,
+        used_percent=after.used_percent,
+        updated_at=reading.updated_at,
+    )
+
+
+def _binding_window_name(reading: CodexbarReading, window: BindingWindow) -> str:
+    """Which named slot the Binding Window came from.
+
+    The Binding Window is the worst of several, and which one is worst
+    can change between two Readings, so a crossing that does not name its
+    slot cannot be acted on.
+    """
+    for name in ("primary", "secondary", "tertiary"):
+        candidate = getattr(reading, name, None)
+        if candidate is not None and candidate.used_percent == window.used_percent:
+            return name
+    return "binding"
 
 
 def provider_id_from_source(source: str) -> str:
