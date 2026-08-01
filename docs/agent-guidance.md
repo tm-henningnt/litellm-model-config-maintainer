@@ -225,13 +225,42 @@ Each route carries `alias`, `offering_id`, `provider_id`, `cost_basis`,
 `allowance_id`, `fair_use`, `tier`, `headroom`, `entitlement`, `available`,
 `rate_is_list_price`, `input_usd_per_1m_tokens`, `output_usd_per_1m_tokens`,
 `rate_source`, `context_tokens`, `max_output_tokens`, `wide_alias`,
-`exhausted`, `recommendable`, `not_recommended_because`, `reason`, and
-`refills_at`. `reason` and `refills_at` are set only when the Route
+`exhausted`, `excluded`, `recommendable`, `not_recommended_because`,
+`reason`, and `refills_at`. `reason` and `refills_at` are set only when the Route
 currently refuses. `headroom` is `null` unless a source measures this
 Route's Allowance; see "How drawn is this Route's allowance right now"
 above. `tier` is `null` unless the operator named one in Policy's
 `allowances` block; see "The Tier states what the Headroom is a share of"
 above.
+
+## `available` does not mean the Route works
+
+Warning: the proxy serves Offerings this tool knows to be failing. Read
+`recommendable` to choose a Route. `available` answers a different
+question and will mislead you.
+
+`available` states that the Alias is in the Generated Config, so the
+proxy resolves it. It does not state that a call succeeds.
+
+An Offering the maintainer called and was refused becomes Excluded. It
+KEEPS its entry in the config, because writing that file restarts the
+proxy and ends every session in flight, and a measurement that reverses
+itself must not do that. So the config is a superset of what answers.
+See ADR 0014.
+
+Two fields tell them apart:
+
+    available      the Alias is in the config; the proxy resolves it
+    recommendable  available AND not Excluded AND not exhausted AND
+                   not demoted by a Headroom
+
+A Route reading `available: true` beside `recommendable: false` is
+correct and common. Calling it is not an error either — you reach the
+provider's own message, such as an authentication error naming the
+vendor, rather than "model not found" from the proxy, which names
+nothing and invites a retry.
+
+`excluded` states the Excluded fact on its own, beside `exhausted`.
 
 `not_recommended_because` is `null` when `recommendable` is `true`.
 Otherwise it names one of three causes: `"health"` — the Offering is
@@ -352,9 +381,11 @@ what remains.
 ## Two usage patterns
 
 **An agent picks a model before dispatch.** Run `guidance --for coding
---json`, parse `rows`, and call the first `available` Route in the
-first row. On a failure, read the Route's `reason`, then move to the
-next Route in the same row before moving to the next row.
+--json`, parse `rows`, and call the first `recommendable` Route in the
+first `callable_now` row. On a failure, read the Route's `reason`, then
+move to the next Route in the same row before moving to the next row.
+
+Read `recommendable`, never `available`. See the section below.
 
 **A scheduled project task keeps project docs current.** Run
 `guidance --format markdown > docs/models.md` on the same schedule as
